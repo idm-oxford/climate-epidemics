@@ -136,10 +136,12 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     def get_data(self, *, download):
         captured.update(self._subset)
         assert not download
+        self._report_progress("Finding data on the server...")
         provider_started.set()
         assert finish_provider.wait(10)
         return xr.Dataset(
-            {"temperature": ("location", [15.2])}, coords={"location": ["Point"]}
+            {"temperature": ("location", [15.2])},
+            coords={"location": self._subset["locations"]},
         )
 
     monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", get_data)
@@ -158,7 +160,12 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
         task = asyncio.create_task(dialog._retrieve())
         try:
             assert await asyncio.to_thread(provider_started.wait, 10)
-            assert dialog._status.value == "Retrieving climate data…"
+            await asyncio.sleep(2 * retrieval._PROGRESS_INTERVAL)
+            # The step reported by the data source is shown, with the time taken.
+            assert dialog._status.value.startswith("Finding data on the server... (0:0")
+            assert dialog._status.tone == "info"
+            assert dialog._progress_bar.visible and dialog._progress_bar.value == -1
+            assert dialog._cancel.visible
             assert dialog._prepare.disabled
             await dialog._retrieve()
         finally:
@@ -169,7 +176,8 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     # The address found is shown so the user can check it is the intended place.
     assert dialog._status.value == f"Climate data ready. Location found: {address}."
     assert not dialog._prepare.disabled
-    assert captured["locations"] == ["Point"]
+    assert not dialog._cancel.visible and not dialog._progress_bar.visible
+    assert captured["locations"] == [location]
     assert captured["lats"] == [51.75]
     assert captured["lons"] == [-1.25]
     assert dialog._result is not None
@@ -434,17 +442,25 @@ def test_downloaded_source_files_removed(dialog, monkeypatch):
         assert isinstance(dataset.time_bnds.data, np.ndarray)
 
 
-def test_close_during_retrieval(dialog, monkeypatch):
-    """Test that a subset retrieved after the session closes is removed."""
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_close_during_retrieval(dialog, monkeypatch, cancelled):
+    """Test that closing the session cancels a retrieval, or removes its subset."""
     started, release = threading.Event(), threading.Event()
-    paths = []
+    outcomes = []
     prepare = retrieval._prepare_download
 
-    def prepare_download(request):
+    def prepare_download(request, progress):
         started.set()
         assert release.wait(10)
-        result = prepare(request)
-        paths.append(result.path)
+        if not cancelled:
+            # A retrieval that reports no more steps still finishes.
+            progress = retrieval._RetrievalProgress()
+        try:
+            result = prepare(request, progress)
+        except retrieval._RetrievalCancelled:
+            outcomes.append("cancelled")
+            raise
+        outcomes.append(result.path)
         return result
 
     monkeypatch.setattr(retrieval, "_prepare_download", prepare_download)
@@ -464,7 +480,64 @@ def test_close_during_retrieval(dialog, monkeypatch):
 
     _run_async(retrieve())
     assert dialog._result is None
-    assert not paths[0].exists()
+    if cancelled:
+        assert outcomes == ["cancelled"]
+    else:
+        assert not outcomes[0].exists()
+
+
+def test_cancel_retrieval(dialog, monkeypatch):
+    """Test cancelling a retrieval at its next step, and removing its files."""
+    started, release = threading.Event(), threading.Event()
+    directories = []
+
+    def get_data(self, *, download):
+        directories.append(self._save_dir.parent)
+        started.set()
+        assert release.wait(10)
+        self._report_progress("Downloading data...", 0.5)
+
+    monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", get_data)
+    dialog._latitude.value, dialog._longitude.value = 52, 1
+    dialog._cancel_retrieval()  # nothing to cancel
+
+    async def retrieve():
+        task = asyncio.create_task(dialog._retrieve())
+        assert await asyncio.to_thread(started.wait, 10)
+        dialog._cancel.clicks += 1
+        assert dialog._cancel.disabled
+        assert dialog._status.value.startswith("Cancelling after the current step...")
+        assert dialog._progress_bar.value == -1
+        release.set()
+        await task
+
+    _run_async(retrieve())
+    assert dialog._status.value == "Retrieval cancelled."
+    assert dialog._result is None
+    assert not dialog._prepare.disabled and not dialog._cancel.visible
+    assert not directories[0].exists()
+
+
+def test_retrieval_progress():
+    """Test recording a retrieval's steps, and the time and fraction shown."""
+    progress = retrieval._RetrievalProgress()
+    assert progress.summary() == ("Starting the retrieval... (0:00)", None)
+    progress.report("Downloading data...", 0.25)
+    progress._start -= 75
+    assert progress.summary() == ("Downloading data... (1:15)", 0.25)
+    progress.cancel()
+    assert progress.summary()[0].startswith("Cancelling after the current step...")
+    with pytest.raises(retrieval._RetrievalCancelled):
+        progress.report("Saving the NetCDF file...")
+
+
+def test_progress_fraction_shown(dialog):
+    """Test that the fraction of a step done is shown in the progress bar."""
+    progress = retrieval._RetrievalProgress()
+    progress.report("Downloading data...", 0.426)
+    dialog._show_progress(progress)
+    assert dialog._progress_bar.value == 43
+    assert dialog._status.value.startswith("Downloading data... (0:00)")
 
 
 def test_open_dataset_failure_releases_file(tmp_path):

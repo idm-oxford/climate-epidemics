@@ -4,6 +4,7 @@ import asyncio
 import logging
 import secrets
 import shutil
+import time
 from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
@@ -21,11 +22,14 @@ from climepi.app._local_files import open_netcdf
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
 from climepi.climdata._isimip import SubsetPendingError
+from climepi.climdata._utils import _compute_with_progress
 
 _LOG = logging.getLogger(__name__)
 # Refuse subsets larger than this before writing them, so an over-broad request
 # cannot fill the disk or stall the session.
 _MAX_SUBSET_BYTES = 2 * 1024**3
+# Seconds between updates of a retrieval's progress in the dialog.
+_PROGRESS_INTERVAL = 0.5
 # Retrieved files are served from this route (see DownloadHandler and run_app).
 DOWNLOAD_ROUTE = "climepi_download"
 _NO_COMMON_YEARS = (
@@ -229,6 +233,41 @@ class _SubsetUnavailable(ValueError):
     """A valid request that cannot be fulfilled with the selected data."""
 
 
+class _RetrievalCancelled(Exception):
+    """A retrieval stopped because it was cancelled."""
+
+
+class _RetrievalProgress:
+    """The current step of a retrieval, shared by its thread and the dialog."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._step: tuple[str, float | None] = ("Starting the retrieval...", None)
+        self._cancelled = False
+        self._start = time.monotonic()
+
+    def report(self, message: str, fraction: float | None = None) -> None:
+        """Record the current step, or stop the retrieval if it has been cancelled."""
+        with self._lock:
+            if self._cancelled:
+                raise _RetrievalCancelled
+            self._step = (message, fraction)
+
+    def cancel(self) -> None:
+        """Stop the retrieval when it next reports its progress."""
+        with self._lock:
+            self._cancelled = True
+
+    def summary(self) -> tuple[str, float | None]:
+        """Return the current step with the time elapsed, and the fraction done."""
+        with self._lock:
+            message, fraction = self._step
+            if self._cancelled:
+                message, fraction = "Cancelling after the current step...", None
+        minutes, seconds = divmod(int(time.monotonic() - self._start), 60)
+        return f"{message} ({minutes}:{seconds:02d})", fraction
+
+
 # Retrieved files that can be downloaded, by the unguessable token in their URL.
 _DOWNLOADS: dict[str, "_Download"] = {}
 
@@ -316,16 +355,21 @@ class DownloadHandler(tornado.web.RequestHandler):
             download.release()
 
 
-def _prepare_download(request: _SubsetRequest) -> _Download:
+def _prepare_download(
+    request: _SubsetRequest, progress: _RetrievalProgress
+) -> _Download:
     subset = request.subset.copy()
     address = ""
     if request.place:
+        progress.report("Finding the place...")
         try:
             point = geocode(request.place)
         except ValueError as exc:
             raise _SubsetUnavailable(
                 "Place not found. Try a more specific name or enter coordinates."
             ) from exc
+        # Name the location after the place, as climepi's sel_geo would.
+        subset["locations"] = [request.place]
         subset["lons"] = [point.longitude]
         subset["lats"] = [point.latitude]
         address = point.address
@@ -344,6 +388,7 @@ def _prepare_download(request: _SubsetRequest) -> _Download:
             subset=subset,
             save_dir=source_dir,
             max_subset_wait_time=120,
+            progress=progress.report,
         )
         with getter.get_data(download=not getter.remote_open_possible) as data:
             if any(data.sizes.get(axis, 1) == 0 for axis in ("time", "lat", "lon")):
@@ -356,10 +401,18 @@ def _prepare_download(request: _SubsetRequest) -> _Download:
                 )
             if request.place:
                 # Match sel_geo, which records the address found for a place name.
-                data = data.assign_coords(location=[request.place])
                 data["location"].attrs["geocoded_address"] = address
             # Materialize a single NetCDF even when a provider returns several files.
-            data.to_netcdf(path, engine="h5netcdf")
+            # This is when data opened remotely are downloaded.
+            step = (
+                "Downloading and saving data..."
+                if getter.remote_open_possible
+                else "Saving the NetCDF file..."
+            )
+            _compute_with_progress(
+                data.to_netcdf(path, engine="h5netcdf", compute=False),
+                lambda fraction: progress.report(step, fraction),
+            )
         if source_dir.exists():
             shutil.rmtree(source_dir)
     except BaseException:
@@ -375,6 +428,7 @@ class ClimateDownload:
         self._on_loaded = on_loaded
         self._sources = _base._data_getter_classes()
         self._result: _Download | None = None
+        self._progress: _RetrievalProgress | None = None
         self._working = False
         self._closed = False
         self._source = pn.widgets.Select(
@@ -452,6 +506,23 @@ class ClimateDownload:
             icon="cloud-download",
             on_click=self._retrieve,
         )
+        self._cancel = pn.widgets.Button(
+            label="Cancel",
+            color="danger",
+            variant="outline",
+            visible=False,
+            on_click=self._cancel_retrieval,
+        )
+        # The fraction of a step done, or an animation while it is unknown.
+        self._progress_bar = pn.indicators.Progress(
+            value=-1,
+            max=100,
+            bar_color="primary",
+            visible=False,
+            height=8,
+            margin=(6, 5, 0, 5),
+            sizing_mode="stretch_width",
+        )
         # A link to DownloadHandler streams the file, where Panel's FileDownload
         # would send it through the session's websocket and keep it in memory.
         self._download = pn.pane.HTML(
@@ -488,7 +559,8 @@ class ClimateDownload:
             self._place_fields,
             self._box_fields,
             pn.Column(
-                self._prepare,
+                pn.FlexBox(self._prepare, self._cancel, gap="0.75rem"),
+                self._progress_bar,
                 self._status,
                 self._actions,
                 margin=0,
@@ -628,6 +700,8 @@ class ClimateDownload:
         for widget in (*self._inputs, self._prepare, self._use):
             widget.disabled = working
         self._prepare.loading = working
+        self._cancel.param.update(visible=working, disabled=False)
+        self._progress_bar.param.update(visible=working, value=-1)
 
     def _clear_result(self, _event=None) -> None:
         if self._result is not None:
@@ -647,9 +721,15 @@ class ClimateDownload:
             return
         self._clear_result()
         self._set_working(True)
-        self._set_status("Retrieving climate data…", "info")
+        progress = self._progress = _RetrievalProgress()
+        work = asyncio.ensure_future(
+            asyncio.to_thread(_prepare_download, request, progress)
+        )
         try:
-            result = await asyncio.to_thread(_prepare_download, request)
+            while not work.done():
+                self._show_progress(progress)
+                await asyncio.wait({work}, timeout=_PROGRESS_INTERVAL)
+            result = work.result()
             if self._closed:
                 result.retire()
                 return
@@ -662,6 +742,9 @@ class ClimateDownload:
             self._actions.visible = True
             found = f" Location found: {result.address}." if result.address else ""
             self._set_status(f"Climate data ready.{found}", "success")
+        except _RetrievalCancelled:
+            if not self._closed:
+                self._set_status("Retrieval cancelled.", "neutral")
         except _SubsetUnavailable as exc:
             if not self._closed:
                 self._set_status(str(exc), "warning")
@@ -682,8 +765,22 @@ class ClimateDownload:
                     "danger",
                 )
         finally:
+            self._progress = None
             if not self._closed:
                 self._set_working(False)
+
+    def _show_progress(self, progress: _RetrievalProgress) -> None:
+        # Show the current step of a retrieval, with the time elapsed and a bar.
+        message, fraction = progress.summary()
+        self._set_status(message, "info")
+        self._progress_bar.value = -1 if fraction is None else round(100 * fraction)
+
+    def _cancel_retrieval(self, _event=None) -> None:
+        # Stop the retrieval at its next step, keeping the controls locked until then.
+        if self._progress is not None:
+            self._progress.cancel()
+            self._cancel.disabled = True
+            self._show_progress(self._progress)
 
     def _use_result(self, _event=None) -> None:
         if self._result is None or self._working or self._closed:
@@ -706,8 +803,10 @@ class ClimateDownload:
             self.modal.hide()
 
     def close(self) -> None:
-        """Release this session's download when no app operation is using it."""
+        """Stop any retrieval, and release the session's download once unused."""
         self._closed = True
+        if self._progress is not None:
+            self._progress.cancel()
         if self._result is not None:
             self._result.retire()
             self._result = None
