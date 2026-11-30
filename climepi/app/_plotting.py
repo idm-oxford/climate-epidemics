@@ -1,9 +1,10 @@
 """Plot settings, plot generation and the plot view of the climepi app."""
 
 import html
+import itertools
 from datetime import timedelta
 from functools import partial
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import panel as pn
@@ -12,18 +13,80 @@ import xarray as xr
 from panel.layout.base import ListLike
 
 from climepi._core import ClimEpiDatasetAccessor  # noqa
+from climepi._geocoding import geocode
 from climepi._xcdat import _infer_freq
 from climepi.app._background import SessionTask
+from climepi.app._code import Call, PlotRecipe, PlotRecord
 from climepi.app._components import (
     CONTROL_HELP,
     PlaceFinder,
     StatusMessage,
     parameter_controls,
 )
-from climepi.utils import get_data_var_and_bnds, list_non_bnd_data_vars
+from climepi.utils import list_non_bnd_data_vars
 
 # A cubic fit needs more than four observations to estimate residual variance.
 _MIN_FIT_TIMESTEPS = 5
+_ENSEMBLE_DIMS = ("scenario", "model", "realization")
+# Settings of the scenario, model and realization for using all their values, either
+# pooled (in an uncertainty interval, a decomposition or an ensemble statistic) or
+# plotted separately. Any other setting selects a single value.
+_POOLED = "<pooled>"
+_SEPARATE = "<separate>"
+_POOLED_LABELS = {
+    "time series": "All – in uncertainty interval",
+    "variance decomposition": "All – in decomposition",
+    "map": "All – ensemble statistic",
+}
+_SEPARATE_LABEL = "All – plot separately"
+_ENSEMBLE_STATS = ["mean", "std", "var", "lower", "upper"]
+_DIFFERENCE = "difference between years"
+# Groups plotted separately are told apart by line style if there are this few.
+_LINE_STYLES = ("solid", "dashed", "dotted", "dashdot")
+_TRAJECTORY_COLOR = "#1759a6"
+_CHART_SIZE = {"responsive": True, "height": 340}
+_TIME_AXIS = {**_CHART_SIZE, "xticks": 4}
+_FULL = "Full"
+_CUSTOM = "Custom"
+_AUTOMATIC = "Automatic"
+# The automatic color range of maps leaves out values south of this latitude, so that
+# Antarctica does not stretch the colors of, e.g., temperature maps.
+_COLOR_RANGE_MIN_LAT = -60
+_COLORMAPS = [
+    _AUTOMATIC,
+    "viridis",
+    "plasma",
+    "cividis",
+    "magma",
+    "Blues",
+    "YlOrRd",
+    "RdBu_r",
+    "coolwarm",
+    "BrBG",
+]
+# Settings that need the plot to be generated again, and display options that only
+# change how the generated data are drawn.
+_SETTINGS = (
+    "plot_type",
+    "data_var",
+    "location_string",
+    "location_selection",
+    "temporal_scope",
+    "year_range",
+    *_ENSEMBLE_DIMS,
+    "ensemble_stat",
+    "uncertainty_level",
+)
+_DISPLAY_OPTIONS = (
+    "color_range",
+    "color_min",
+    "color_max",
+    "colormap",
+    "mask_ocean",
+    "mask_lakes",
+    "y_min",
+    "y_max",
+)
 
 
 def _get_scope_dict(ds_in: xr.Dataset) -> dict[str, str]:
@@ -67,14 +130,15 @@ def _get_scope_dict(ds_in: xr.Dataset) -> dict[str, str]:
     }
 
 
-def _get_view_func(
-    ds_in: xr.Dataset, plot_settings: dict[str, Any]
-) -> pn.viewable.Viewable | pn.viewable.ServableMixin:
-    plotter = _Plotter(ds_in, plot_settings)
-    plotter.generate_plot()
-    view = plotter.view
-    assert view is not None
-    return view
+class _PlotOutput(NamedTuple):
+    view: pn.viewable.Viewable
+    record: PlotRecord
+
+
+def _get_view_func(plotter: "_Plotter", display: dict[str, Any]) -> _PlotOutput:
+    # Prepare the plotter's data (the first time only) and draw the plot.
+    plotter.prepare()
+    return plotter.render(display)
 
 
 _CAPITALIZED_LABEL_CSS = """
@@ -98,86 +162,63 @@ def _style_plot_widgets(widget_box: ListLike) -> None:
 
 
 class _Plotter:
-    """Class for generating plots."""
+    """
+    Prepare data for a plot, then draw it with the chosen display options.
+
+    Each step is recorded as a method call, so that the plot can be reproduced in
+    code.
+    """
 
     def __init__(self, ds_in: xr.Dataset, plot_settings: dict[str, Any]) -> None:
-        self.view: pn.viewable.Viewable | pn.viewable.ServableMixin | None = None
-        self._ds_base = ds_in
-        self._scope_dict_base = _get_scope_dict(ds_in)
-        self._plot_settings = plot_settings
-        self._ds_plot: xr.Dataset | None = None
+        if plot_settings["plot_type"] not in _POOLED_LABELS:
+            raise ValueError(f"Unsupported plot type: {plot_settings['plot_type']}")
+        self.plot_type: str = plot_settings["plot_type"]
+        self.steps: list[Call] = []
+        self._settings = plot_settings
+        self._scope = _get_scope_dict(ds_in)
+        self._ds = ds_in
+        self._prepared = False
         # Full address found when a typed location is geocoded.
         self._address = ""
+        # Dimensions with several values that are pooled or plotted separately, and
+        # how internal variability is characterized.
+        self._pooled: list[str] = []
+        self._separate: list[str] = []
+        self._method = "direct"
 
-    def generate_plot(self) -> None:
-        """Generate the plot."""
-        self._get_ds_plot()
-        assert self._ds_plot is not None
-        ds_plot = self._ds_plot.compute()
-        plot_settings = self._plot_settings
-        plot_type = plot_settings["plot_type"]
-        if plot_type not in ("map", "time series", "variance decomposition"):
-            raise ValueError(f"Unsupported plot type: {plot_type}")
-        if not np.isfinite(ds_plot[plot_settings["data_var"]]).any().item():
+    def prepare(self) -> None:
+        """Select and process the data to plot, unless this has been done."""
+        if self._prepared:
+            return
+        data_var = self._settings["data_var"]
+        bounds = [
+            name for name in ("lat_bnds", "lon_bnds", "time_bnds") if name in self._ds
+        ]
+        self._call("__getitem__", [data_var, *bounds])
+        self._select_location()
+        self._select_years()
+        for dim in _ENSEMBLE_DIMS:
+            choice = self._settings[dim]
+            if self._ds.sizes.get(dim, 1) > 1 and choice not in (_POOLED, _SEPARATE):
+                self._call("sel", **{dim: choice})
+        self._average_in_time()
+        self._group_ensemble()
+        self._call("compute")
+        if not np.isfinite(self._ds[data_var]).any().item():
             raise ValueError(
                 "This selection has no data to plot. Try a different location or year range."
             )
-        time_count = ds_plot.sizes.get("time", 0)
-        can_estimate_uncertainty = (
-            ds_plot.sizes.get("realization", 1) > 1 or time_count >= _MIN_FIT_TIMESTEPS
-        )
-        chart_size = {"responsive": True, "height": 340}
-        if plot_type == "map":
-            plot = ds_plot.climepi.plot_map(**chart_size)
-        elif plot_type == "time series":
-            time_axis = {**chart_size, "xticks": 4}
-            if time_count == 1:
-                # Bokeh can leave a datetime scatter's range collapsed to the point.
-                timestamp = ds_plot.indexes["time"][0]
-                days = {"daily": 1, "monthly": 31, "yearly": 365}
-                span = timedelta(days=days[plot_settings["temporal_scope"]] / 2)
-                plot = ds_plot.climepi.plot_time_series(
-                    xlim=(timestamp - span, timestamp + span),
-                    size=81,
-                    color="#1759a6",
-                    **time_axis,
-                )
-            elif not can_estimate_uncertainty:
-                plot = ds_plot.climepi.plot_time_series(**time_axis)
-            else:
-                uncertainty = ds_plot.climepi.plot_uncertainty_interval_decomposition(
-                    kwargs_baseline=time_axis, **time_axis
-                )
-                trajectory = ds_plot.rename(
-                    {
-                        key: f"example {key}"
-                        for key in ["realization", "model", "scenario"]
-                        if key in ds_plot
-                    }
-                ).climepi.plot_time_series(
-                    label="Example trajectory", color="#1759a6", **time_axis
-                )
-                plot = (uncertainty * trajectory).opts(legend_position="top_left")
-        else:
-            if time_count == 1:
-                raise ValueError(
-                    "Variance decomposition needs at least two timestamps. "
-                    "Choose a finer resolution or plot a time series."
-                )
-            if not can_estimate_uncertainty:
-                raise ValueError(
-                    "With one realization, variance decomposition needs at least "
-                    "five timestamps. Choose a finer resolution or plot a time series."
-                )
-            p1 = ds_plot.climepi.plot_variance_decomposition(
-                fraction=False, xticks=4, **chart_size
-            )
-            p2 = ds_plot.climepi.plot_variance_decomposition(
-                fraction=True, xticks=4, **chart_size
-            )
-            plot = (p1 + p2).cols(1).opts(shared_axes=False)
+        self._prepared = True
+
+    def render(self, display: dict[str, Any]) -> _PlotOutput:
+        """Draw the prepared data with the given display options."""
+        recipe = {
+            "map": self._map_recipe,
+            "time series": self._time_series_recipe,
+            "variance decomposition": self._variance_recipe,
+        }[self.plot_type](display)
         pane = pn.pane.HoloViews(
-            plot,
+            recipe.apply(self._ds),
             center=True,
             widget_location="bottom",
             widget_layout=pn.Row,
@@ -195,114 +236,284 @@ class _Plotter:
                 sizing_mode="stretch_width",
             )
             view = pn.Column(view, caption, margin=0, sizing_mode="stretch_width")
-        self.view = view
+        return _PlotOutput(view, PlotRecord(tuple(self.steps), recipe))
 
-    def _get_ds_plot(self) -> None:
-        self._ds_plot = self._ds_base
-        self._sel_data_var_ds_plot()
-        self._spatial_index_ds_plot()
-        self._temporal_index_ds_plot()
-        self._ensemble_index_ds_plot()
-        self._temporal_ops_ds_plot()
-        self._ensemble_ops_ds_plot()
+    def _call(self, method: str, *args: Any, **kwargs: Any) -> None:
+        # Apply a step to the data, and record it.
+        call = Call(method, args, kwargs)
+        self._ds = call.apply(self._ds)
+        self.steps.append(call)
 
-    def _sel_data_var_ds_plot(self) -> None:
-        data_var = self._plot_settings["data_var"]
-        ds_plot = self._ds_plot
-        assert ds_plot is not None
-        ds_plot = get_data_var_and_bnds(ds_plot, data_var)
-        self._ds_plot = ds_plot
-
-    def _spatial_index_ds_plot(self) -> None:
-        plot_type = self._plot_settings["plot_type"]
-        spatial_scope_base = self._scope_dict_base["spatial"]
-        ds_plot = self._ds_plot
-        assert ds_plot is not None
-        if spatial_scope_base == "single" or plot_type == "map":
-            pass
-        elif spatial_scope_base == "list":
-            location = self._plot_settings["location_selection"]
+    def _select_location(self) -> None:
+        spatial = self._scope["spatial"]
+        if self.plot_type == "map" or spatial == "single":
+            return
+        if spatial == "list":
+            location = self._settings["location_selection"]
             if location != "all":
-                ds_plot = ds_plot.sel(location=location)
-        elif spatial_scope_base == "grid" and plot_type in [
-            "time series",
-            "variance decomposition",
-        ]:
-            location = self._plot_settings["location_string"].strip()
-            if not location:
-                raise ValueError("Enter a location for this plot.")
-            ds_plot = ds_plot.climepi.sel_geo(location)
-            self._address = ds_plot["location"].attrs.get("geocoded_address", "")
-        else:
-            raise ValueError("Unsupported spatial base scope and plot type combination")
-        self._ds_plot = ds_plot
+                self._call("sel", location=location)
+            return
+        name = self._settings["location_string"].strip()
+        if not name:
+            raise ValueError("Enter a location for this plot.")
+        # Geocode here, so that the code selects the same point without doing so.
+        point = geocode(name)
+        self._address = point.address
+        self._call("climepi.sel_geo", name, lon=point.longitude, lat=point.latitude)
 
-    def _temporal_index_ds_plot(self) -> None:
-        temporal_scope = self._plot_settings["temporal_scope"]
-        year_range = self._plot_settings["year_range"]
-        ds_plot = self._ds_plot
-        assert ds_plot is not None
-        if temporal_scope == "difference between years":
-            if any(year not in ds_plot.time.dt.year.values for year in year_range):
-                raise ValueError(
-                    """Only years in the dataset can be used as a range with the
-                    'difference between years' temporal scope."""
+    def _select_years(self) -> None:
+        start, end = self._settings["year_range"]
+        if self._settings["temporal_scope"] != _DIFFERENCE:
+            self._call("sel", time=slice(str(start), str(end)))
+            return
+        years = self._ds.time.dt.year.values
+        if start == end or start not in years or end not in years:
+            raise ValueError(
+                "Choose two different years in the dataset to plot the difference "
+                "between them."
+            )
+        self._call("isel", time=Call("time.dt.year.isin", ([start, end],)))
+
+    def _average_in_time(self) -> None:
+        temporal_scope = self._settings["temporal_scope"]
+        base = self._scope["temporal"]
+        averages = {
+            "yearly": "climepi.yearly_average",
+            "monthly": "climepi.monthly_average",
+        }
+        if temporal_scope == _DIFFERENCE:
+            if base != "yearly":
+                self._call("climepi.yearly_average")
+            if "time_bnds" in self._ds:
+                self._call("drop_vars", "time_bnds")
+            self._call("diff", "time")
+            self._call("squeeze", "time", drop=True)
+        elif temporal_scope != base:
+            self._call(averages[temporal_scope])
+
+    def _group_ensemble(self) -> None:
+        # Find which dimensions are pooled or plotted separately, and whether internal
+        # variability is estimated from a fit to a single realization (only sensible
+        # for yearly data, where there is no seasonal cycle).
+        varying = [dim for dim in _ENSEMBLE_DIMS if self._ds.sizes.get(dim, 1) > 1]
+        self._pooled = [dim for dim in varying if self._settings[dim] == _POOLED]
+        self._separate = [dim for dim in varying if self._settings[dim] == _SEPARATE]
+        if (
+            "realization" not in varying
+            and self._settings["temporal_scope"] == "yearly"
+            and self._ds.sizes.get("time", 0) >= _MIN_FIT_TIMESTEPS
+        ):
+            self._method = "polyfit"
+        if self.plot_type == "map" and "realization" not in self._separate:
+            self._summarize_realizations()
+
+    def _summarize_realizations(self) -> None:
+        # Map an ensemble statistic of the realizations.
+        stat = self._settings["ensemble_stat"]
+        if "realization" in self._pooled or self._method == "polyfit":
+            self._call(
+                "climepi.ensemble_stats",
+                uncertainty_level=self._settings["uncertainty_level"],
+                internal_variability_method=self._method,
+            )
+            self._call("sel", stat=stat)
+        elif stat != "mean":
+            raise ValueError(
+                "With one realization, statistics other than the mean can only be "
+                "estimated for yearly data with at least five timestamps."
+            )
+        elif "realization" in self._ds.dims:
+            self._call("squeeze", "realization", drop=True)
+
+    def _groups(self) -> list[dict[str, Any]]:
+        # Combinations of the values of the dimensions plotted separately.
+        values = [self._ds[dim].values.tolist() for dim in self._separate]
+        return [
+            dict(zip(self._separate, combination, strict=True))
+            for combination in itertools.product(*values)
+        ]
+
+    def _time_series_recipe(self, display: dict[str, Any]) -> PlotRecipe:
+        ylim = (display["y_min"], display["y_max"])
+        post = [Call("opts", kwargs={"ylim": ylim})] if ylim != (None, None) else []
+        if self._ds.sizes.get("time", 0) == 1:
+            # Bokeh can leave a datetime scatter's range collapsed to the point.
+            timestamp = self._ds.indexes["time"][0]
+            days = {"daily": 1, "monthly": 31, "yearly": 365}
+            span = timedelta(days=days[self._settings["temporal_scope"]] / 2)
+            marker = {"size": 81, "color": _TRAJECTORY_COLOR}
+            xlim = (timestamp - span, timestamp + span)
+            plot = Call(
+                "climepi.plot_time_series",
+                display_kwargs={**_TIME_AXIS, **marker, "xlim": xlim},
+            )
+            return PlotRecipe([[plot]], post=post)
+        groups = self._groups()
+        few = len(groups) <= len(_LINE_STYLES)
+        if not self._pooled and self._method == "direct":
+            if self._separate and not few:
+                # Draw many lines identically, without a legend entry each.
+                lines = {
+                    "by": self._separate,
+                    "color": _TRAJECTORY_COLOR,
+                    "legend": False,
+                }
+                plot = Call(
+                    "climepi.plot_time_series", kwargs=lines, display_kwargs=_TIME_AXIS
                 )
-            ds_plot = ds_plot.isel(time=ds_plot.time.dt.year.isin(year_range))
-        else:
-            ds_plot = ds_plot.sel(time=slice(str(year_range[0]), str(year_range[1])))
-        self._ds_plot = ds_plot
+                return PlotRecipe([[plot]], post=post)
+            if not self._separate:
+                plot = Call("climepi.plot_time_series", display_kwargs=_TIME_AXIS)
+                return PlotRecipe([[plot]], post=post)
+            layers = [
+                [
+                    *self._select_group(group),
+                    Call(
+                        "climepi.plot_time_series",
+                        kwargs={
+                            **self._group_style(group, style),
+                            "color": _TRAJECTORY_COLOR,
+                        },
+                        display_kwargs=_TIME_AXIS,
+                    ),
+                ]
+                for group, style in zip(groups, _LINE_STYLES, strict=False)
+            ]
+            legend = Call("opts", kwargs={"legend_position": "top_left"})
+            return PlotRecipe(layers, post=[legend, *post])
+        layers = []
+        examples = {dim: f"example {dim}" for dim in self._pooled}
+        for index, group in enumerate(groups):
+            style = _LINE_STYLES[index] if few else "solid"
+            selection = self._select_group(group)
+            baseline = self._group_style(group, style, "Mean", few) if group else {}
+            band = {
+                "internal_variability_method": self._method,
+                "uncertainty_level": self._settings["uncertainty_level"],
+            }
+            if baseline:
+                band["kwargs_baseline"] = baseline
+            layers.append(
+                [
+                    *selection,
+                    Call(
+                        "climepi.plot_uncertainty_interval_decomposition",
+                        kwargs=band,
+                        display_kwargs={**_TIME_AXIS, "kwargs_baseline": _TIME_AXIS},
+                    ),
+                ]
+            )
+            trajectory = {"label": "Example trajectory", "color": _TRAJECTORY_COLOR}
+            if group:
+                trajectory = {
+                    **self._group_style(group, style, "Example trajectory", few),
+                    "color": _TRAJECTORY_COLOR,
+                }
+            rename = [Call("rename", (examples,))] if examples else []
+            layers.append(
+                [
+                    *selection,
+                    *rename,
+                    Call(
+                        "climepi.plot_time_series",
+                        kwargs=trajectory,
+                        display_kwargs=_TIME_AXIS,
+                    ),
+                ]
+            )
+        legend = Call("opts", kwargs={"legend_position": "top_left"})
+        return PlotRecipe(layers, post=[legend, *post])
 
-    def _ensemble_index_ds_plot(self) -> None:
-        ds_plot = self._ds_plot
-        assert ds_plot is not None
-        for dim in ("realization", "model", "scenario"):
-            if ds_plot.sizes.get(dim, 0) > 1 and self._plot_settings[dim] != "all":
-                ds_plot = ds_plot.sel({dim: self._plot_settings[dim]})
-        self._ds_plot = ds_plot
+    @staticmethod
+    def _select_group(group: dict[str, Any]) -> list[Call]:
+        return [Call("sel", kwargs=group)] if group else []
 
-    def _temporal_ops_ds_plot(self) -> None:
-        temporal_scope = self._plot_settings["temporal_scope"]
-        temporal_scope_base = self._scope_dict_base["temporal"]
-        ds_plot = self._ds_plot
-        assert ds_plot is not None
-        if temporal_scope not in ["difference between years", temporal_scope_base]:
-            ds_plot = ds_plot.climepi.temporal_group_average(frequency=temporal_scope)
-        if temporal_scope == "difference between years":
-            if temporal_scope_base != "yearly":
-                ds_plot = ds_plot.climepi.yearly_average()
-            if "time_bnds" in ds_plot:
-                ds_plot = ds_plot.drop_vars("time_bnds")
-            year_range = self._plot_settings["year_range"]
-            ds_plot = ds_plot.sel(time=str(year_range[1])).squeeze(
-                "time", drop=True
-            ) - ds_plot.sel(time=str(year_range[0])).squeeze("time", drop=True)
-        self._ds_plot = ds_plot
+    @staticmethod
+    def _group_style(
+        group: dict[str, Any], style: str, name: str = "", labeled: bool = True
+    ) -> dict[str, Any]:
+        # Line style and legend label of a separately plotted group's line. Many
+        # groups share one label, which the legend shows once.
+        label = ", ".join(str(value) for value in group.values())
+        if name:
+            label = f"{name} ({label})" if labeled else name
+        return {"label": label, "line_dash": style}
 
-    def _ensemble_ops_ds_plot(self) -> None:
-        plot_type = self._plot_settings["plot_type"]
-        ensemble_stat = self._plot_settings["ensemble_stat"]
-        ds_plot = self._ds_plot
-        assert ds_plot is not None
-        if plot_type == "map" and ensemble_stat != "individual realization(s)":
-            if (
-                ds_plot.sizes.get("time", 0) < _MIN_FIT_TIMESTEPS
-                and ds_plot.sizes.get("realization", 1) <= 1
-            ):
-                if ensemble_stat != "mean":
-                    raise ValueError(
-                        "This map has one realization and too few timestamps to "
-                        "estimate uncertainty. Choose Mean or individual realizations."
-                    )
-                if "realization" in ds_plot.dims:
-                    ds_plot = ds_plot.squeeze("realization", drop=True)
-            else:
-                ds_plot = ds_plot.climepi.ensemble_stats().sel(stat=ensemble_stat)
-        self._ds_plot = ds_plot
+    def _map_recipe(self, display: dict[str, Any]) -> PlotRecipe:
+        kwargs: dict[str, Any] = {}
+        difference = self._settings["temporal_scope"] == _DIFFERENCE
+        color_range = display["color_range"]
+        clim = None
+        if color_range == _AUTOMATIC:
+            clim = self._automatic_color_range(symmetric=difference)
+        elif color_range == _CUSTOM:
+            clim = display["color_min"], display["color_max"]
+            if None in clim or not clim[0] < clim[1]:
+                raise ValueError(
+                    "Enter a minimum below the maximum for a custom color range."
+                )
+        if clim is not None:
+            kwargs["clim"] = clim
+        colormap = display["colormap"]
+        if colormap == _AUTOMATIC and difference:
+            # Show increases and decreases in contrasting colors, centered on zero.
+            kwargs["cmap"] = "RdBu_r"
+            if clim is None:
+                kwargs["symmetric"] = True
+        elif colormap not in (_AUTOMATIC, "viridis"):
+            kwargs["cmap"] = colormap
+        for feature in ("mask_ocean", "mask_lakes"):
+            if not display[feature]:
+                kwargs[feature] = False
+        plot = Call("climepi.plot_map", kwargs=kwargs, display_kwargs=_CHART_SIZE)
+        return PlotRecipe([[plot]])
+
+    def _automatic_color_range(self, symmetric: bool) -> tuple[float, float] | None:
+        # The 2nd to 98th percentiles of the values mapped (in every frame) north of
+        # 60° S, rounded to three significant figures, or None if they do not span a
+        # range.
+        values = self._ds[self._settings["data_var"]]
+        values = values.where(values.lat >= _COLOR_RANGE_MIN_LAT).values
+        values = values[np.isfinite(values)]
+        if not values.size:
+            return None
+        low, high = np.percentile(values, [2, 98])
+        if symmetric:
+            high = max(abs(low), abs(high))
+            low = -high
+        low, high = float(f"{low:.3g}"), float(f"{high:.3g}")
+        return (low, high) if low < high else None
+
+    def _variance_recipe(self, _display: dict[str, Any]) -> PlotRecipe:
+        if self._ds.sizes.get("time", 0) == 1:
+            raise ValueError(
+                "Variance decomposition needs at least two timestamps. "
+                "Choose a finer resolution or plot a time series."
+            )
+        if not self._pooled and self._method == "direct":
+            raise ValueError(
+                "Nothing varies in this selection. Include several realizations, "
+                "models or scenarios, or use yearly data with at least five timestamps."
+            )
+        layers = [
+            [
+                Call(
+                    "climepi.plot_variance_decomposition",
+                    kwargs={
+                        "fraction": fraction,
+                        "internal_variability_method": self._method,
+                    },
+                    display_kwargs=_TIME_AXIS,
+                )
+            ]
+            for fraction in (False, True)
+        ]
+        post = [Call("cols", (1,)), Call("opts", kwargs={"shared_axes": False})]
+        return PlotRecipe(layers, combine="+", post=post)
 
 
 class _PlotController(param.Parameterized):
-    """Plot controller class."""
+    """Plot settings for a dataset, and the plot generated from them."""
 
     plot_type = param.ObjectSelector(precedence=1)
     data_var = param.ObjectSelector(precedence=1)
@@ -313,30 +524,58 @@ class _PlotController(param.Parameterized):
     scenario = param.ObjectSelector(precedence=1)
     model = param.ObjectSelector(precedence=1)
     realization = param.ObjectSelector(precedence=1)
-    ensemble_stat = param.ObjectSelector(precedence=1)
+    ensemble_stat = param.ObjectSelector(
+        default="mean", objects=_ENSEMBLE_STATS, precedence=1
+    )
+    uncertainty_level = param.Integer(default=90, bounds=(50, 99), precedence=1)
     plot_initiator = param.Event(precedence=1)
     plot_generated = param.Boolean(default=False, precedence=-1)
     plot_generating = param.Boolean(default=False, precedence=-1)
     plot_status = param.String(default="Plot not yet generated", precedence=1)
+    # Display options, applied to the plot shown without generating it again.
+    color_range = param.ObjectSelector(
+        default=_AUTOMATIC, objects=[_AUTOMATIC, _FULL, _CUSTOM], precedence=1
+    )
+    color_min = param.Number(default=None, allow_None=True, precedence=-1)
+    color_max = param.Number(default=None, allow_None=True, precedence=-1)
+    colormap = param.ObjectSelector(
+        default=_AUTOMATIC, objects=_COLORMAPS, precedence=1
+    )
+    mask_ocean = param.Boolean(default=True, precedence=1)
+    mask_lakes = param.Boolean(default=True, precedence=1)
+    y_min = param.Number(default=None, allow_None=True, precedence=1)
+    y_max = param.Number(default=None, allow_None=True, precedence=1)
+    display_status = param.String(default="", precedence=-1)
 
     def __init__(
         self,
         ds_in: xr.Dataset | None = None,
         *,
         task: SessionTask | None = None,
+        automatic_color_range: bool = True,
         **params: Any,
     ) -> None:
         super().__init__(**params)
+        if not automatic_color_range:
+            # Bounded quantities, such as suitability, read best on their full range.
+            self.param.color_range.default = _FULL
         self._task = task if task is not None else SessionTask()
         self._plot_revision = 0
         self.view = pn.Row(margin=0, sizing_mode="stretch_width")
         self.controls = pn.Row(margin=0, sizing_mode="stretch_width")
+        # The plot shown, and a record of how it was made.
+        self._plotter: _Plotter | None = None
+        self.plot_record: PlotRecord | None = None
+        self._redraw_pending = False
         self._generate_button = pn.widgets.Button(
             label="Generate plot",
             color="primary",
             margin=(6, 0),
             sizing_mode="stretch_width",
             disabled=self._task.param.busy,
+        )
+        self._generate_button.on_click(
+            lambda _event: self.param.trigger("plot_initiator")
         )
         self._location_finder = PlaceFinder(
             label="Location",
@@ -345,6 +584,38 @@ class _PlotController(param.Parameterized):
             margin=(6, 0),
             sizing_mode="stretch_width",
         )
+        self.display_controls = pn.Card(
+            parameter_controls(
+                self,
+                {
+                    "color_range": {
+                        "label": "Color range",
+                        "description": "Automatic covers most values (the 2nd to 98th "
+                        "percentiles) north of 60° S, so that Antarctica does not "
+                        "stretch the colors.",
+                    },
+                    "color_min": {"label": "Color minimum"},
+                    "color_max": {"label": "Color maximum"},
+                    "colormap": {"label": "Colormap"},
+                    "mask_ocean": {"label": "Mask oceans"},
+                    "mask_lakes": {"label": "Mask lakes"},
+                    "y_min": {"label": "y-axis minimum (blank for automatic)"},
+                    "y_max": {"label": "y-axis maximum (blank for automatic)"},
+                },
+            ),
+            StatusMessage(
+                value=self.param.display_status,
+                tone="warning",
+                margin=(6, 0, 0, 0),
+                sizing_mode="stretch_width",
+            ),
+            title="Display options",
+            collapsed=True,
+            visible=False,
+            margin=(12, 0, 0, 0),
+            sizing_mode="stretch_width",
+        )
+        self._task.param.watch(self._redraw_when_idle, "busy")
         self._ds_base: xr.Dataset | None = None
         self._scope_dict_base: dict[str, Any] | None = None
         self.initialize(ds_in)
@@ -353,11 +624,12 @@ class _PlotController(param.Parameterized):
     def initialize(self, ds_in: xr.Dataset | None = None) -> None:
         """Initialize the plot controller."""
         scope = _get_scope_dict(ds_in) if ds_in is not None else None
-        self.view.clear()
+        self._clear_view()
         self.controls.clear()
         self._revert_plot_status()
         self._ds_base = ds_in
         self._scope_dict_base = scope
+        self.param.update({name: self.param[name].default for name in _DISPLAY_OPTIONS})
         if ds_in is None:
             return
         self._initialize_params()
@@ -373,13 +645,32 @@ class _PlotController(param.Parameterized):
             "realization": {"label": "Realization"},
             "ensemble_stat": {
                 "label": "Ensemble statistic",
-                "description": "Estimated if there is only one realization.",
+                "description": "With one realization, estimated from a trend fitted "
+                "to yearly data.",
             },
-            "plot_initiator": self._generate_button,
         }
+        advanced = pn.Card(
+            parameter_controls(
+                self,
+                {
+                    "uncertainty_level": {
+                        "widget_type": pn.widgets.IntInput,
+                        "label": "Uncertainty level (%)",
+                        "description": "Coverage of uncertainty intervals, and of the "
+                        "lower and upper ensemble statistics.",
+                    }
+                },
+            ),
+            title="Advanced options",
+            collapsed=True,
+            margin=(6, 0),
+            sizing_mode="stretch_width",
+        )
         self.controls.append(
             pn.Column(
                 parameter_controls(self, widgets),
+                advanced,
+                self._generate_button,
                 StatusMessage(
                     value=self.param.plot_status,
                     margin=(6, 0, 0, 0),
@@ -390,125 +681,87 @@ class _PlotController(param.Parameterized):
             )
         )
 
-    @param.depends()
     def _initialize_params(self) -> None:
         ds_base = self._ds_base
-        scope_dict_base = self._scope_dict_base
-        assert ds_base is not None
-        assert scope_dict_base is not None
-        # Plot type choices
-        if scope_dict_base["spatial"] == "grid":
-            # A map needs no location, so it works as soon as a grid is loaded.
-            plot_type_choices = ["map", "time series", "variance decomposition"]
-        elif scope_dict_base["spatial"] in ["single", "list"]:
-            plot_type_choices = ["time series", "variance decomposition"]
-        else:
-            raise ValueError(
-                f"Unrecognised spatial scope: {scope_dict_base['spatial']}"
-            )
-        self.param.plot_type.objects = plot_type_choices
-        self.param.plot_type.default = plot_type_choices[0]
-        # Data variable choices
-        data_var_choices = list_non_bnd_data_vars(ds_base)
-        self.param.data_var.objects = data_var_choices
-        self.param.data_var.default = data_var_choices[0]
-        # Location choices
-        if scope_dict_base["spatial"] == "list":
-            location_values = ["all", *ds_base.location.values.tolist()]
-            self.param.location_selection.objects = location_values
-            self.param.location_selection.default = location_values[0]
-        # Temporal resolution choices
-        if scope_dict_base["temporal"] == "yearly":
-            temporal_scope_choices = ["yearly"]
-        elif scope_dict_base["temporal"] == "monthly":
-            temporal_scope_choices = ["yearly", "monthly"]
-        elif scope_dict_base["temporal"] == "daily":
-            temporal_scope_choices = ["yearly", "monthly", "daily"]
-        else:
-            raise ValueError(
-                f"Unrecognised temporal scope: {scope_dict_base['temporal']}"
-            )
-        data_years = np.unique(ds_base.time.dt.year.values)
-        self.param.temporal_scope.objects = temporal_scope_choices
-        self.param.temporal_scope.default = (
-            scope_dict_base["temporal"] if data_years.size == 1 else "yearly"
-        )
-        # Year range choices
-        self.param.year_range.bounds = (
-            data_years[0],
-            data_years[-1],
-        )
-        self.param.year_range.default = (
-            data_years[0],
-            data_years[-1],
-        )
-        self.param.year_range.precedence = 1 if data_years.size > 1 else -1
-        data_year_diffs = np.diff(data_years)
-        if data_year_diffs.size > 0 and np.all(data_year_diffs == data_year_diffs[0]):
-            self.param.year_range.step = data_year_diffs[0]
-        else:
-            self.param.year_range.step = 1
-        for dimension, scope_key in (
-            ("scenario", "scenario"),
-            ("model", "model"),
-            ("realization", "ensemble"),
-        ):
-            selector = self.param[dimension]
-            scope = scope_dict_base[scope_key]
-            if scope == "multiple":
-                selector.objects = ["all", *ds_base[dimension].values.tolist()]
-                selector.default = "all"
-                selector.precedence = 1
-            elif scope == "single":
-                selector.objects = []
-                selector.default = None
-                selector.precedence = -1
-            else:
-                raise ValueError(f"Unrecognised {scope_key} scope: {scope}")
-        # Ensemble stat choices
-        ensemble_stat_choices = [
-            "mean",
-            "std",
-            "var",
-            "lower",
-            "upper",
-            "individual realization(s)",
-        ]
-        self.param.ensemble_stat.objects = ensemble_stat_choices
-        self.param.ensemble_stat.default = ensemble_stat_choices[0]
-        # Set parameters to defaults
-        for par in [
+        scope = self._scope_dict_base
+        assert ds_base is not None and scope is not None
+        # A map needs no location, so it works as soon as a grid is loaded.
+        self._set_choices(
             "plot_type",
-            "data_var",
-            "location_string",
-            "location_selection",
+            ["map", "time series", "variance decomposition"]
+            if scope["spatial"] == "grid"
+            else ["time series", "variance decomposition"],
+        )
+        self._set_choices("data_var", list_non_bnd_data_vars(ds_base))
+        if scope["spatial"] == "list":
+            self._set_choices(
+                "location_selection", ["all", *ds_base.location.values.tolist()]
+            )
+        resolutions = ["yearly", "monthly", "daily"]
+        years = np.unique(ds_base.time.dt.year.values)
+        self._set_choices(
             "temporal_scope",
-            "year_range",
-            "scenario",
-            "model",
-            "realization",
-            "ensemble_stat",
-        ]:
-            setattr(self, par, self.param[par].default)
-        # Update variable parameter choices and precedence
+            resolutions[: resolutions.index(scope["temporal"]) + 1],
+            default=scope["temporal"] if years.size == 1 else "yearly",
+        )
+        year_range = self.param.year_range
+        year_range.bounds = year_range.default = (years[0], years[-1])
+        year_range.precedence = 1 if years.size > 1 else -1
+        steps = np.unique(np.diff(years))
+        year_range.step = steps[0] if steps.size == 1 else 1
+        for dim in _ENSEMBLE_DIMS:
+            self.param[dim].precedence = 1 if ds_base.sizes.get(dim, 0) > 1 else -1
+        # The ensemble choices depend on the plot type, so set it first.
+        self.plot_type = self.param.plot_type.default
+        self._update_ensemble_choices()
+        self.param.update({name: self.param[name].default for name in _SETTINGS})
         self._update_variable_param_choices()
         self._update_precedence()
+
+    def _set_choices(self, name: str, choices: list[Any], default: Any = None) -> None:
+        selector = self.param[name]
+        selector.objects = choices
+        selector.default = choices[0] if default is None else default
+
+    @param.depends("plot_type", watch=True)
+    def _update_ensemble_choices(self) -> None:
+        # Offer pooling or plotting all values of each varying ensemble dimension, as
+        # the plot type allows, as well as each value.
+        ds_base = self._ds_base
+        if ds_base is None:
+            return
+        for dim in _ENSEMBLE_DIMS:
+            selector = self.param[dim]
+            if ds_base.sizes.get(dim, 0) <= 1:
+                selector.objects, selector.default = [], None
+                continue
+            modes = {}
+            if self.plot_type != "map" or dim == "realization":
+                modes[_POOLED_LABELS[self.plot_type]] = _POOLED
+            if self.plot_type != "variance decomposition":
+                modes[_SEPARATE_LABEL] = _SEPARATE
+            values = {str(value): value for value in ds_base[dim].values.tolist()}
+            selector.objects = {**modes, **values}
+            selector.default = next(iter(modes.values()))
+            if getattr(self, dim) not in [*modes.values(), *values.values()]:
+                setattr(self, dim, selector.default)
 
     @param.depends("plot_initiator", watch=True)
     def _update_view(self) -> None:
         ds_base = self._ds_base
         if self.plot_generated or self._task.busy or ds_base is None:
             return
-        self.view.clear()  # figure sizing issue if not done before generating new plot
+        self._clear_view()  # figure sizing issue if not done before generating
         revision = self._plot_revision
         self.plot_status = "Generating plot..."
         self.plot_generating = True
+        settings = {name: getattr(self, name) for name in _SETTINGS}
 
-        def apply(view) -> None:
+        def apply(output: _PlotOutput) -> None:
             self.plot_generating = False
             if self._plot_revision != revision:
                 return
-            self.view.append(view)
+            self._show(plotter, output)
             self.plot_status = "Plot generated"
             self.plot_generated = True
 
@@ -517,55 +770,97 @@ class _PlotController(param.Parameterized):
             if self._plot_revision == revision:
                 self.plot_status = f"Plot generation failed: {exc}"
 
-        self._task.run(
-            partial(_get_view_func, ds_base, self.param.values()), apply, fail
-        )
+        plotter = _Plotter(ds_base, settings)
+        self._task.run(partial(_get_view_func, plotter, self._display()), apply, fail)
+
+    def _display(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in _DISPLAY_OPTIONS}
+
+    def _show(self, plotter: _Plotter, output: _PlotOutput) -> None:
+        # Show a plot, keeping how it was made for redrawing and for code.
+        self.view.clear()
+        self.view.append(output.view)
+        self._plotter = plotter
+        self.plot_record = output.record
+        self.display_status = ""
+        self._update_display_precedence()
+
+    def _clear_view(self) -> None:
+        self.view.clear()
+        self._plotter = None
+        self.plot_record = None
+        self._update_display_precedence()
+
+    @param.depends(*_DISPLAY_OPTIONS, watch=True)
+    def _redraw(self) -> None:
+        # Draw the plot shown again with the current display options.
+        self._update_display_precedence()
+        plotter = self._plotter
+        if plotter is None:
+            return
+        if self.color_range == _CUSTOM and None in (self.color_min, self.color_max):
+            self.display_status = "Enter a minimum and a maximum for the color range."
+            return
+        if self._task.busy:
+            self._redraw_pending = True
+            return
+
+        def apply(output: _PlotOutput) -> None:
+            if plotter is self._plotter:
+                self._show(plotter, output)
+
+        def fail(exc: Exception) -> None:
+            if plotter is self._plotter:
+                self.display_status = f"Could not update the plot: {exc}"
+
+        self._task.run(partial(_get_view_func, plotter, self._display()), apply, fail)
+
+    def _redraw_when_idle(self, event: param.parameterized.Event) -> None:
+        # Apply display options changed while another operation was running.
+        if not event.new and self._redraw_pending:
+            self._redraw_pending = False
+            self._redraw()
+
+    def _update_display_precedence(self) -> None:
+        # Show the display options for the type of plot shown.
+        shown = self._plotter.plot_type if self._plotter is not None else None
+        for name in ("color_range", "colormap", "mask_ocean", "mask_lakes"):
+            self.param[name].precedence = 1 if shown == "map" else -1
+        custom = shown == "map" and self.color_range == _CUSTOM
+        for name in ("color_min", "color_max"):
+            self.param[name].precedence = 1 if custom else -1
+        for name in ("y_min", "y_max"):
+            self.param[name].precedence = 1 if shown == "time series" else -1
+        self.display_controls.visible = shown in ("map", "time series")
 
     @param.depends("plot_type", watch=True)
     def _update_variable_param_choices(self) -> None:
-        difference = "difference between years"
         selector = self.param.temporal_scope
         years = self.param.year_range.bounds
         if self.plot_type == "map" and years is not None and years[0] != years[1]:
-            if difference not in selector.objects:
-                selector.objects = [*selector.objects, difference]
-        elif difference in selector.objects:
-            if self.temporal_scope == difference:
+            if _DIFFERENCE not in selector.objects:
+                selector.objects = [*selector.objects, _DIFFERENCE]
+        elif _DIFFERENCE in selector.objects:
+            if self.temporal_scope == _DIFFERENCE:
                 self.temporal_scope = selector.default
             selector.objects = [
-                choice for choice in selector.objects if choice != difference
+                choice for choice in selector.objects if choice != _DIFFERENCE
             ]
 
-    @param.depends("plot_type", watch=True)
+    @param.depends("plot_type", "realization", watch=True)
     def _update_precedence(self) -> None:
-        scope_dict_base = self._scope_dict_base
-        assert scope_dict_base is not None
-        if scope_dict_base["spatial"] == "grid" and self.plot_type != "map":
-            self.param.location_string.precedence = 1
-        else:
-            self.param.location_string.precedence = -1
-        if scope_dict_base["spatial"] == "list":
-            self.param.location_selection.precedence = 1
-        else:
-            self.param.location_selection.precedence = -1
-        if self.plot_type == "map":
-            self.param.ensemble_stat.precedence = 1
-        else:
-            self.param.ensemble_stat.precedence = -1
+        scope = self._scope_dict_base
+        assert scope is not None
+        grid_series = scope["spatial"] == "grid" and self.plot_type != "map"
+        self.param.location_string.precedence = 1 if grid_series else -1
+        self.param.location_selection.precedence = (
+            1 if scope["spatial"] == "list" else -1
+        )
+        statistic = self.plot_type == "map" and self.realization in (None, _POOLED)
+        self.param.ensemble_stat.precedence = 1 if statistic else -1
         self._revert_plot_status()
 
-    @param.depends(
-        "data_var",
-        "location_string",
-        "location_selection",
-        "temporal_scope",
-        "year_range",
-        "scenario",
-        "model",
-        "realization",
-        "ensemble_stat",
-        watch=True,
-    )
+    @param.depends(*_SETTINGS[1:], watch=True)
     def _revert_plot_status(self) -> None:
         # Revert the plot status (but retain plot view). Some degeneracy here as this
         # can be called multiple times when changing a single parameter.

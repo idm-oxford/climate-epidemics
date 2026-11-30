@@ -145,7 +145,9 @@ class Controller(param.Parameterized):
         self._epi_revision = 0
         super().__init__(**params)
         self.clim_plot_controller = _PlotController(task=self._task)
-        self.epi_plot_controller = _PlotController(task=self._task)
+        self.epi_plot_controller = _PlotController(
+            task=self._task, automatic_color_range=False
+        )
         self.param.clim_example_name.objects = (
             clim_dataset_example_names or climdata.EXAMPLE_NAMES
         )

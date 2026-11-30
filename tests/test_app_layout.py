@@ -61,7 +61,9 @@ def test_plot_workspace_shows_generation():
     controller = Controller()
     controller.controls = pn.Row()
     controller.view = pn.Row()
+    controller.display_controls = pn.Card()
     workspace = layout.plot_workspace(controller, "Load data first.")
+    assert workspace[1][2] is controller.display_controls
     prompt = workspace[1][0]
     heading, spinner = prompt[0][1], prompt[0][0]
     instructions = prompt[1]

@@ -1,9 +1,11 @@
 """Unit tests for the _plotting module of the app subpackage."""
 
+from datetime import timedelta
 from unittest.mock import patch
 
 import dask
 import holoviews as hv
+import holoviews.testing as hvt
 import netCDF4  # noqa (avoids warning https://github.com/pydata/xarray/issues/7259)
 import numpy as np
 import numpy.testing as npt
@@ -11,14 +13,17 @@ import panel as pn
 import pytest
 import xarray as xr
 import xarray.testing as xrt
-import holoviews.testing as hvt
 from geopy.location import Location
 
 import climepi  # noqa
 import climepi.app._plotting as app_plotting
+from climepi.app._background import SessionTask
 from climepi.testing.fixtures import generate_dataset
 
 dask.config.set(scheduler="synchronous")  # enforce synchronous scheduler
+
+POOLED = app_plotting._POOLED
+SEPARATE = app_plotting._SEPARATE
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +44,7 @@ def offline_geocoding():
     def geocode(query, **kwargs):
         return Location(query, coordinates[query.lower()], {})
 
-    with patch("climepi._core.geocode", side_effect=geocode):
+    with patch("climepi.app._plotting.geocode", side_effect=geocode):
         yield
 
 
@@ -47,13 +52,92 @@ original_plot_map = climepi.ClimEpiDatasetAccessor.plot_map
 
 
 def _plot_map(self, *args, **kwargs):
-    """
-    Run dataset.climepi.plot_map method but imposing rasterize=False.
-
-    This is needed because the default rasterize=True option seems to cause an error
-    when in debug mode.
-    """
+    # Draw maps without rasterizing, which fails in debug mode.
     return original_plot_map(self, *args, **{**kwargs, "rasterize": False})
+
+
+@pytest.fixture(autouse=True)
+def unrasterized_maps():
+    """Draw maps without rasterizing, in the app and in recorded code alike."""
+    with patch.object(climepi.ClimEpiDatasetAccessor, "plot_map", new=_plot_map):
+        yield
+
+
+def _settings(**overrides):
+    # Plot settings, with defaults for a yearly time series at a named location.
+    return {
+        "plot_type": "time series",
+        "data_var": "temperature",
+        "location_string": "SCG",
+        "location_selection": "all",
+        "temporal_scope": "yearly",
+        "year_range": (2000, 2005),
+        "scenario": POOLED,
+        "model": POOLED,
+        "realization": POOLED,
+        "ensemble_stat": "mean",
+        "uncertainty_level": 90,
+        **overrides,
+    }
+
+
+def _display(**overrides):
+    # Display options, with the defaults of the climate data tab.
+    return {
+        "color_range": app_plotting._AUTOMATIC,
+        "color_min": None,
+        "color_max": None,
+        "colormap": app_plotting._AUTOMATIC,
+        "mask_ocean": True,
+        "mask_lakes": True,
+        "y_min": None,
+        "y_max": None,
+        **overrides,
+    }
+
+
+def _yearly(extra_dims=None):
+    # Six years of yearly data (2000 to 2005), enough to fit a trend.
+    first = generate_dataset(extra_dims=extra_dims)
+    later = first.assign_coords(time=first.time + timedelta(days=3 * 365))
+    later["time_bnds"] = first.time_bnds + timedelta(days=3 * 365)
+    return xr.concat([first, later], dim="time", data_vars="minimal")
+
+
+def _plot(ds, display=None, **settings):
+    # Prepare and draw a plot as the app does.
+    plotter = app_plotting._Plotter(ds, _settings(**settings))
+    output = app_plotting._get_view_func(plotter, _display(**(display or {})))
+    return plotter, output
+
+
+def _shown(output):
+    # The HoloViews object shown in a plot view.
+    return output.view.select(pn.pane.HoloViews)[0].object
+
+
+def _labels(plot):
+    # Labels of the elements of an overlay.
+    return {element.label for element in plot}
+
+
+def _map_values(plot):
+    # Values drawn on a map (or each map of a HoloMap), without its coastlines and
+    # other features, which HoloViews cannot compare.
+    maps = plot.items() if isinstance(plot, hv.HoloMap) else [((), plot)]
+    return {key: overlay.get(0).dimension_values(2) for key, overlay in maps}
+
+
+def _check_code(ds, plotter, output):
+    # Run the recorded code, checking it gives the app's data and plot.
+    namespace = {"ds": ds}
+    exec(output.record.code("ds", "ds_plot"), namespace)
+    xrt.assert_identical(namespace["ds_plot"], plotter._ds)
+    plot, shown = namespace["plot"], _shown(output)
+    if plotter.plot_type == "map":
+        npt.assert_equal(_map_values(plot), _map_values(shown))
+    else:
+        hvt.assert_element_equal(plot, shown)
 
 
 @pytest.mark.parametrize("temporal", ["daily", "monthly", "yearly"])
@@ -64,417 +148,517 @@ def _plot_map(self, *args, **kwargs):
 def test_get_scope_dict(temporal, spatial, ensemble, scenario, model):
     """Unit test for the _get_scope_dict function."""
     ds = generate_dataset(
-        data_var="temperature",
         frequency=temporal,
-        extra_dims={"realization": 3, "scenario": 2, "model": 2},
+        extra_dims={
+            "realization": 3 if ensemble == "multiple" else 1,
+            "scenario": 2 if scenario == "multiple" else 1,
+            "model": 2 if model == "multiple" else 1,
+        },
     )
     if spatial == "single":
-        ds = ds.isel(lat=0, lon=0)
+        ds = ds.isel(lat=[0], lon=[0])
     elif spatial == "list":
-        ds = ds.climepi.sel_geo(["lords", "gabba"])
-    if ensemble == "single":
-        ds = ds.isel(realization=0, drop=True)
-    if scenario == "single":
-        ds = ds.isel(scenario=0)
-    if model == "single":
-        ds = ds.isel(model=[0])
-    result = app_plotting._get_scope_dict(ds)
-    expected = {
+        ds = ds.climepi.sel_geo(["Lords", "SCG"])
+    assert app_plotting._get_scope_dict(ds) == {
         "temporal": temporal,
         "spatial": spatial,
         "ensemble": ensemble,
         "scenario": scenario,
         "model": model,
     }
-    assert result == expected
 
 
-def test_get_view_func():
-    """
-    Unit test for the _get_view_func function.
-
-    Since the function is a wrapper around the generate_plot method of the _Plotter
-    class, we only check that the function returns the same result as applying the
-    generate_plot method to a _Plotter instance.
-    """
+def test_get_scope_dict_unusable_data():
+    """Test that _get_scope_dict rejects data the app cannot plot."""
     ds = generate_dataset(data_var="temperature", frequency="monthly")
-    plot_settings = {
-        "plot_type": "time series",
-        "data_var": "temperature",
-        "temporal_scope": "monthly",
-        "year_range": [2000, 2001],
-        "location_string": "SCG",
-        "realization": "not used",
-        "ensemble_stat": "not used",
-        "model": "not used",
-        "scenario": "not used",
-    }
-    result = app_plotting._get_view_func(ds, plot_settings)
-
-    # Check that the result is the same as the view attribute of a _Plotter instance
-    # with the same inputs after calling the generate_plot method
-    plotter = app_plotting._Plotter(ds_in=ds, plot_settings=plot_settings)
-    plotter.generate_plot()
-    expected = plotter.view
-    result_plot = result.select(pn.pane.HoloViews)[0].object
-    assert isinstance(result_plot, hv.Overlay)
-    hvt.assert_element_equal(result_plot, expected.select(pn.pane.HoloViews)[0].object)
-    # The geocoded address is shown under the plot.
-    assert result[1].object == "Location found: SCG"
+    with pytest.raises(ValueError, match="nonempty time, latitude and longitude"):
+        app_plotting._get_scope_dict(ds.isel(lat=[]))
+    with pytest.raises(ValueError, match="No climate or suitability variables"):
+        app_plotting._get_scope_dict(ds.drop_vars("temperature"))
+    single = ds.isel(time=[0]).drop_vars("time_bnds")
+    assert app_plotting._get_scope_dict(single)["temporal"] == "yearly"
+    assert app_plotting._get_scope_dict(ds.isel(time=[0]))["temporal"] == "monthly"
+    hourly = ds.drop_vars("time_bnds").assign_coords(
+        time=xr.date_range("2000-01-01", periods=ds.sizes["time"], freq="h")
+    )
+    with pytest.raises(ValueError, match="daily, monthly or yearly"):
+        app_plotting._get_scope_dict(hourly)
 
 
 class TestPlotter:
     """Unit tests for the _Plotter class."""
 
     def test_init(self):
-        """Unit test for the __init__ method."""
-        ds_in = generate_dataset(
-            data_var="temperature", frequency="monthly", extra_dims={"realization": 3}
-        )
-        plot_settings = {"swing": "miss"}
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        assert plotter.view is None
-        xrt.assert_identical(plotter._ds_base, ds_in)
-        assert plotter._scope_dict_base == {
-            "temporal": "monthly",
-            "spatial": "grid",
-            "ensemble": "multiple",
-            "scenario": "single",
-            "model": "single",
-        }
-        assert plotter._plot_settings == plot_settings
-        assert plotter._ds_plot is None
+        """Test the __init__ method, which rejects unsupported plot types."""
+        ds = generate_dataset()
+        plotter = app_plotting._Plotter(ds, _settings())
+        assert plotter.plot_type == "time series"
+        assert plotter.steps == []
+        with pytest.raises(ValueError, match="Unsupported plot type: pie"):
+            app_plotting._Plotter(ds, _settings(plot_type="pie"))
 
-    @patch(
-        "climepi.app._plotting.ClimEpiDatasetAccessor.plot_map",
-        new=_plot_map,
-    )
+    def test_prepare(self):
+        """Test the prepare method, which records each step it applies."""
+        ds = generate_dataset(
+            data_var=["temperature", "precipitation"],
+            frequency="monthly",
+            extra_dims={"realization": [0, 1, 2], "model": ["a", "b"]},
+        )
+        plotter = app_plotting._Plotter(
+            ds, _settings(year_range=(2000, 2000), realization=1, model=SEPARATE)
+        )
+        plotter.prepare()
+        assert [step.code() for step in plotter.steps] == [
+            '[["temperature", "lat_bnds", "lon_bnds", "time_bnds"]]',
+            '.climepi.sel_geo("SCG", lon=151.2247, lat=-33.8915)',
+            '.sel(time=slice("2000", "2000"))',
+            ".sel(realization=1)",
+            ".climepi.yearly_average()",
+            ".compute()",
+        ]
+        expected = (
+            ds[["temperature", "lat_bnds", "lon_bnds", "time_bnds"]]
+            .climepi.sel_geo("SCG", lon=151.2247, lat=-33.8915)
+            .sel(time="2000", realization=1)
+            .climepi.yearly_average()
+        )
+        xrt.assert_identical(plotter._ds, expected.compute())
+        assert plotter._separate == ["model"]
+        assert plotter._pooled == []
+        assert plotter._method == "direct"
+        # Preparing again does nothing.
+        plotter.prepare()
+        assert len(plotter.steps) == 6
+
+    def test_prepare_monthly_average(self):
+        """Test averaging daily data to monthly values."""
+        ds = generate_dataset(frequency="daily").isel(lat=[0], lon=[0])
+        plotter, output = _plot(
+            ds, temporal_scope="monthly", year_range=(2000, 2000), location_string=""
+        )
+        assert plotter.steps[-2].method == "climepi.monthly_average"
+        _check_code(ds, plotter, output)
+
+    @pytest.mark.parametrize("location", ["all", "SCG"])
+    def test_prepare_location_list(self, location):
+        """Test selecting a location from a list, or keeping all of them."""
+        ds = generate_dataset().climepi.sel_geo(["Lords", "SCG"])
+        plotter = app_plotting._Plotter(
+            ds, _settings(location_selection=location, year_range=(2000, 2002))
+        )
+        plotter.prepare()
+        selected = [step for step in plotter.steps if "location" in step.kwargs]
+        assert len(selected) == (location != "all")
+        assert ("location" in plotter._ds.dims) == (location == "all")
+
+    def test_prepare_single_point_and_map(self):
+        """Test that single points and maps need no location, unlike grid series."""
+        point = generate_dataset().isel(lat=[0], lon=[0])
+        for ds, plot_type in ((point, "time series"), (generate_dataset(), "map")):
+            plotter = app_plotting._Plotter(
+                ds, _settings(plot_type=plot_type, location_string="")
+            )
+            plotter.prepare()
+            assert not any("sel_geo" in step.method for step in plotter.steps)
+        plotter = app_plotting._Plotter(
+            generate_dataset(), _settings(location_string=" ")
+        )
+        with pytest.raises(ValueError, match="Enter a location"):
+            plotter.prepare()
+
+    @pytest.mark.parametrize("frequency", ["yearly", "monthly"])
+    def test_difference_between_years(self, frequency):
+        """Test mapping the difference between two years, averaging if needed."""
+        ds = generate_dataset(frequency=frequency, extra_dims={"realization": 3})
+        plotter, output = _plot(
+            ds,
+            plot_type="map",
+            temporal_scope="difference between years",
+            year_range=(2000, 2001),
+        )
+        yearly = ds.climepi.yearly_average() if frequency == "monthly" else ds
+        expected = yearly.sel(time="2001").squeeze("time", drop=True) - yearly.sel(
+            time="2000"
+        ).squeeze("time", drop=True)
+        npt.assert_allclose(
+            plotter._ds.temperature,
+            expected.temperature.mean("realization").transpose(
+                *plotter._ds.temperature.dims
+            ),
+        )
+        methods = [step.method for step in plotter.steps]
+        assert ("climepi.yearly_average" in methods) == (frequency == "monthly")
+        _check_code(ds, plotter, output)
+        for years in ((2000, 2000), (2000, 2003)):
+            with pytest.raises(ValueError, match="two different years"):
+                _plot(
+                    ds,
+                    plot_type="map",
+                    temporal_scope="difference between years",
+                    year_range=years,
+                )
+
+    def test_difference_without_time_bounds(self):
+        """Test the difference between years for data without time bounds."""
+        ds = generate_dataset().drop_vars("time_bnds")
+        plotter, output = _plot(
+            ds,
+            plot_type="map",
+            temporal_scope="difference between years",
+            year_range=(2000, 2002),
+        )
+        assert not any(step.method == "drop_vars" for step in plotter.steps)
+        _check_code(ds, plotter, output)
+
     @pytest.mark.parametrize(
-        "plot_type",
-        ["time series", "map", "variance decomposition", "unsupported_type"],
+        "frequency,temporal_scope,realizations,realization,method",
+        [
+            ("yearly", "yearly", 1, None, "polyfit"),
+            ("monthly", "yearly", 1, None, "direct"),  # only two years
+            ("monthly", "monthly", 1, None, "direct"),
+            ("yearly", "yearly", 3, POOLED, "direct"),
+            ("yearly", "yearly", 3, SEPARATE, "direct"),
+            ("yearly", "yearly", 3, 1, "polyfit"),
+        ],
     )
-    def test_generate_plot(self, plot_type):
-        """Unit test for the generate_plot method."""
-        ds_in = generate_dataset(
-            data_var="temperature", frequency="monthly", extra_dims={"realization": 3}
+    def test_internal_variability_method(
+        self, frequency, temporal_scope, realizations, realization, method
+    ):
+        """Test that only yearly series of one realization are fitted."""
+        ds = (
+            _yearly({"realization": realizations})
+            if frequency == "yearly"
+            else generate_dataset(
+                frequency="monthly", extra_dims={"realization": realizations}
+            )
         )
-        plot_settings = {
-            "plot_type": plot_type,
-            "data_var": "temperature",
-            "temporal_scope": "monthly",
-            "year_range": [2000, 2001],
-            "location_string": "SCG",
-            "realization": "all",
-            "model": "not used",
-            "scenario": "not used",
-            "ensemble_stat": "mean",
-        }
+        plotter = app_plotting._Plotter(
+            ds, _settings(temporal_scope=temporal_scope, realization=realization)
+        )
+        plotter.prepare()
+        assert plotter._method == method
 
-        # Mock ds.climepi.plot_map to set rasterize=False (true causes failure )
-
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        if plot_type == "unsupported_type":
-            # Check error handling for unsupported plot type (patch _get_ds_plot to
-            # avoid that method raising an error first)
-            with patch.object(plotter, "_get_ds_plot", autospec=True):
-                plotter._ds_plot = xr.Dataset()
-                with pytest.raises(
-                    ValueError, match="Unsupported plot type: unsupported_type"
-                ):
-                    plotter.generate_plot()
-                return
-        plotter.generate_plot()
-        view_panel = plotter.view.select(pn.pane.HoloViews)[0]
-        assert not view_panel.linked_axes
-        assert view_panel.widget_location == "bottom"
-        assert view_panel.center
-        plot_obj = view_panel.object
-        if plot_type == "map":
-            assert isinstance(plot_obj, hv.HoloMap)
-            assert plot_obj.kdims == [hv.Dimension("time")]
-            plot_obj_last = plot_obj.last
-            assert isinstance(plot_obj_last, hv.Overlay)
-            assert plot_obj_last.keys() == [
-                ("QuadMesh", "I"),
-                ("Coastline", "I"),
-                ("Borders", "I"),
-                ("Ocean", "I"),
-                ("Lakes", "I"),
-            ]
-        elif plot_type == "time series":
-            assert isinstance(plot_obj, hv.Overlay)
-            assert plot_obj.keys() == [
-                ("Area", "Internal_variability"),
-                ("Curve", "Mean"),
-                ("Curve", "Example_trajectory"),
-            ]
-        elif plot_type == "variance decomposition":
-            assert isinstance(plot_obj, hv.Layout)
-            assert not plot_obj.opts["shared_axes"]
-            assert (
-                list(plot_obj.NdOverlay.I.data.keys())
-                == list(plot_obj.NdOverlay.II.data.keys())
-                == [
-                    ("Internal variability",),
-                    ("Model uncertainty",),
-                    ("Scenario uncertainty",),
-                ]
-            )
-            # Second fractional plot should show all variance being from internal
-            # variability
-            npt.assert_allclose(
-                plot_obj.NdOverlay.II.data[("Internal variability",)].data[
-                    "Internal variability"
-                ],
-                1,
-            )
+    @pytest.mark.parametrize(
+        "dataset,realization,stat,expected",
+        [
+            ("pooled", POOLED, "std", "direct"),
+            ("fitted", None, "upper", "polyfit"),
+            ("monthly", None, "mean", "squeezed"),
+            ("monthly", None, "std", "error"),
+            ("no realization", None, "mean", "unchanged"),
+            ("pooled", SEPARATE, "mean", "separate"),
+        ],
+    )
+    def test_map_statistics(self, dataset, realization, stat, expected):
+        """Test mapping ensemble statistics, computed or estimated where possible."""
+        ds = {
+            "pooled": lambda: _yearly({"realization": [0, 1, 2]}),
+            "fitted": lambda: _yearly({"realization": 1}),
+            "monthly": lambda: generate_dataset(
+                frequency="monthly", extra_dims={"realization": 1}
+            ),
+            "no realization": lambda: generate_dataset(frequency="monthly"),
+        }[dataset]()
+        settings = _settings(
+            plot_type="map",
+            realization=realization,
+            ensemble_stat=stat,
+            temporal_scope="monthly" if dataset == "monthly" else "yearly",
+        )
+        plotter = app_plotting._Plotter(ds, settings)
+        if expected == "error":
+            with pytest.raises(ValueError, match="statistics other than the mean"):
+                plotter.prepare()
+            return
+        output = app_plotting._get_view_func(plotter, _display())
+        methods = [step.method for step in plotter.steps]
+        if expected in ("direct", "polyfit"):
+            index = methods.index("climepi.ensemble_stats")
+            assert plotter.steps[index].kwargs == {
+                "uncertainty_level": 90,
+                "internal_variability_method": expected,
+            }
+            assert plotter.steps[index + 1].kwargs == {"stat": stat}
         else:
-            raise ValueError("Unexpected plot type provided to test.")
+            assert "climepi.ensemble_stats" not in methods
+        assert ("squeeze" in methods) == (expected == "squeezed")
+        assert ("realization" in plotter._ds.dims) == (expected == "separate")
+        _check_code(ds, plotter, output)
+
+    def test_no_data(self):
+        """Test that a selection without data is explained."""
+        ds = generate_dataset()
+        ds["temperature"] = ds["temperature"] * np.nan
+        with pytest.raises(ValueError, match="no data to plot"):
+            _plot(ds, plot_type="map")
+
+    def test_render_shows_address(self):
+        """Test that the address found for a typed location is shown."""
+        _, output = _plot(generate_dataset(), year_range=(2000, 2002))
+        assert output.view[1].object == "Location found: SCG"
+        _, output = _plot(generate_dataset().isel(lat=[0], lon=[0]))
+        assert not output.view.select(pn.pane.HTML)
 
     @pytest.mark.parametrize("frequency", ["daily", "yearly"])
     def test_time_series_with_one_timestamp(self, frequency):
         """Plot a single annual point from either daily data or an annual result."""
-        dataset = generate_dataset(
-            frequency=frequency,
-            extra_dims={"scenario": 1, "model": 1, "realization": 1},
-            random=False,
-        ).isel(lat=[0], lon=[0])
-        if frequency == "yearly":
-            dataset = dataset.isel(time=[0])
-        controller = app_plotting._PlotController(dataset)
-        assert controller.temporal_scope == frequency
+        ds = generate_dataset(frequency=frequency, random=False).isel(lat=[0], lon=[0])
+        plotter, output = _plot(ds, display={"y_min": 0}, year_range=(2000, 2000))
+        plot = _shown(output)
+        assert isinstance(plot, hv.Scatter)
+        npt.assert_allclose(plot.dimension_values("temperature"), [1.0])
+        plot_options = plot.opts.get("plot").kwargs
+        assert plot_options["xlim"][0] < plot_options["xlim"][1]
+        assert plot_options["ylim"] == (0, None)
+        _check_code(ds, plotter, output)
 
-        controller.temporal_scope = "yearly"
-        controller.param.trigger("plot_initiator")
-
-        assert controller.plot_status == "Plot generated"
-        scatter = controller.view.select(pn.pane.HoloViews)[0].object
-        assert isinstance(scatter, hv.Scatter)
-        assert len(scatter.dimension_values("time")) == 1
-        npt.assert_allclose(scatter.dimension_values("temperature"), [1.0])
-        left, right = scatter.opts.get("plot").kwargs["xlim"]
-        assert left < right
-
-    def test_short_single_realization_series_keeps_observed_values(self):
-        """Draw the series without a fit when there are too few observations."""
-        dataset = generate_dataset(frequency="monthly", extra_dims={"realization": 1})
-        dataset = dataset.isel(time=slice(0, 2), lat=[0], lon=[0])
-        controller = app_plotting._PlotController(dataset)
-        controller.param.trigger("plot_initiator")
-
-        plot = controller.view.select(pn.pane.HoloViews)[0].object
-        assert isinstance(plot, hv.Curve)
-        npt.assert_allclose(
-            plot.dimension_values("temperature"), dataset.temperature.values.ravel()
-        )
-
-    def test_single_timestamp_variance_error(self):
-        """Explain why a one-point selection cannot draw a variance series."""
-        dataset = generate_dataset().isel(time=[0], lat=[0], lon=[0])
-        controller = app_plotting._PlotController(dataset)
-        controller.plot_type = "variance decomposition"
-        with pytest.raises(ValueError, match="needs at least two timestamps"):
-            controller.param.trigger("plot_initiator")
-
-    def test_single_realization_change_map(self):
-        """Keep the observed change when a change map has one ensemble member."""
-        dataset = generate_dataset(extra_dims={"realization": 1}, random=False)
-        controller = app_plotting._PlotController(dataset)
-        controller.plot_type = "map"
-        controller.temporal_scope = "difference between years"
-        plotter = app_plotting._Plotter(dataset, controller.param.values())
-        plotter._get_ds_plot()
-        assert "time" not in plotter._ds_plot.dims
-        assert "realization" not in plotter._ds_plot.dims
-        npt.assert_allclose(plotter._ds_plot.temperature, 0)
-
-    def test_get_ds_plot(self):
-        """Unit test for the _get_ds_plot method."""
-        ds_in = generate_dataset(
-            data_var=["temperature", "precipitation"],
-            frequency="monthly",
-            extra_dims={
-                "realization": [0, 1, 2],
-                "model": ["a", "b"],
-                "scenario": ["x", "y"],
-            },
-        )
-        plot_settings = {
-            "plot_type": "time series",
-            "data_var": "temperature",
-            "temporal_scope": "yearly",
-            "year_range": [2000, 2000],
-            "location_string": "SCG",
-            "realization": 1,
-            "model": "a",
-            "scenario": "y",
-            "ensemble_stat": "unused",
-        }
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        plotter._get_ds_plot()
-        xrt.assert_identical(
-            plotter._ds_plot,
-            ds_in[["temperature", "time_bnds", "lat_bnds", "lon_bnds"]]
-            .climepi.sel_geo("SCG")
-            .isel(time=ds_in.time.dt.year == 2000)
-            .sel(realization=1, model="a", scenario="y")
-            .climepi.yearly_average(),
-        )
-
-    def test_sel_data_var_ds_plot(self):
-        """Unit test for the _sel_data_var_ds_plot method."""
-        ds_in = generate_dataset(data_var=["temperature", "precipitation"])
-        plot_settings = {"data_var": "precipitation"}
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        plotter._ds_plot = ds_in
-        plotter._sel_data_var_ds_plot()
-        xrt.assert_identical(
-            plotter._ds_plot,
-            ds_in[["precipitation", "time_bnds", "lat_bnds", "lon_bnds"]],
-        )
-
-    @pytest.mark.parametrize("plot_type", ["time series", "map", "fake type"])
-    @pytest.mark.parametrize("spatial_scope_base", ["single", "list", "grid"])
-    def test_spatial_index_ds_plot(self, plot_type, spatial_scope_base):
-        """Unit test for the _spatial_index_ds_plot method."""
-        ds_in = generate_dataset(data_var="temperature")
-        if spatial_scope_base == "single":
-            ds_in = ds_in.isel(lat=0, lon=0)
-        elif spatial_scope_base == "list":
-            ds_in = ds_in.climepi.sel_geo(["Lords", "SCG"])
-        plot_settings = {
-            "plot_type": plot_type,
-            "location_selection": "Lords",  # only used for time series+list
-            "location_string": "Gabba",  # only used for time series+grid
-        }
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        plotter._ds_plot = ds_in
-        if plot_type == "fake type" and spatial_scope_base == "grid":
-            with pytest.raises(ValueError, match="Unsupported"):
-                plotter._spatial_index_ds_plot()
-            return
-        plotter._spatial_index_ds_plot()
-        if plot_type in ["time series", "fake type"] and spatial_scope_base == "single":
-            xrt.assert_identical(plotter._ds_plot, ds_in)
-        elif plot_type in ["time series", "fake type"] and spatial_scope_base == "list":
-            xrt.assert_identical(plotter._ds_plot, ds_in.sel(location="Lords"))
-        elif plot_type == "time series" and spatial_scope_base == "grid":
-            xrt.assert_identical(plotter._ds_plot, ds_in.climepi.sel_geo("Gabba"))
-        elif plot_type == "map":
-            xrt.assert_identical(plotter._ds_plot, ds_in)
-        else:
-            raise ValueError(
-                "Unexpected combination of plot_type and spatial_scope_base provided "
-                f"to test: {plot_type}, {spatial_scope_base}"
-            )
-
-    @pytest.mark.parametrize("temporal_scope", ["yearly", "difference between years"])
-    @pytest.mark.parametrize("year_range", [[2000, 2001], [2000, 2002], [2000, 2003]])
-    def test_temporal_index_ds_plot(self, temporal_scope, year_range):
-        """Unit test for the _temporal_index_ds_plot method."""
-        ds_in = generate_dataset(data_var="temperature", frequency="yearly")
-        assert list(ds_in.time.dt.year.values) == [2000, 2001, 2002]
-        plot_settings = {"temporal_scope": temporal_scope, "year_range": year_range}
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        plotter._ds_plot = ds_in
-        if temporal_scope == "difference between years" and year_range == [
-            2000,
-            2003,
-        ]:
-            with pytest.raises(ValueError, match="Only years in the dataset"):
-                plotter._temporal_index_ds_plot()
-            return
-        plotter._temporal_index_ds_plot()
-        if year_range == [2000, 2001]:
-            xrt.assert_identical(plotter._ds_plot, ds_in.isel(time=[0, 1]))
-        elif temporal_scope == "yearly" and year_range in [[2000, 2002], [2000, 2003]]:
-            xrt.assert_identical(plotter._ds_plot, ds_in)
-        elif temporal_scope == "difference between years" and year_range == [
-            2000,
-            2002,
-        ]:
-            xrt.assert_identical(plotter._ds_plot, ds_in.isel(time=[0, 2]))
-        else:
-            raise ValueError(
-                "Unexpected combination of temporal_scope and year_range provided to "
-                f"test: {temporal_scope}, {year_range}"
-            )
-
-    @pytest.mark.parametrize("dim", ["realization", "model", "scenario"])
-    @pytest.mark.parametrize("scope_base", ["single", "multiple"])
-    @pytest.mark.parametrize("sel_plot", ["single", "all"])
-    def test_ensemble_model_scenario_index_ds_plot(self, dim, scope_base, sel_plot):
-        """Select scenario, model and realization coordinates consistently."""
-        ds_in = generate_dataset(
-            data_var="temperature", extra_dims={dim: ["a", "b", "c"]}
-        )
-        if scope_base == "single":
-            ds_in = ds_in.isel(**{dim: 0})
-        plot_settings = dict.fromkeys(("model", "scenario", "realization"), "all")
-        if sel_plot == "single":
-            plot_settings[dim] = "b"
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        plotter._ds_plot = ds_in
-        plotter._ensemble_index_ds_plot()
-        expected = (
-            ds_in.sel({dim: "b"})
-            if scope_base == "multiple" and sel_plot == "single"
-            else ds_in
-        )
-        xrt.assert_identical(plotter._ds_plot, expected)
-
-    @pytest.mark.parametrize("temporal_scope", ["yearly", "difference between years"])
-    @pytest.mark.parametrize("temporal_scope_base", ["monthly", "yearly"])
-    def test_temporal_ops_ds_plot(self, temporal_scope, temporal_scope_base):
-        """Unit test for the _temporal_ops_ds_plot method."""
-        ds_in = generate_dataset(data_var="temperature", frequency=temporal_scope_base)
-        if temporal_scope == "difference between years":
-            ds_in = ds_in.isel(time=ds_in.time.dt.year.isin([2000, 2001]))
-        plot_settings = {"temporal_scope": temporal_scope, "year_range": [2000, 2001]}
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        plotter._ds_plot = ds_in
-        plotter._temporal_ops_ds_plot()
-        if temporal_scope == "yearly" and temporal_scope_base == "monthly":
-            xrt.assert_identical(plotter._ds_plot, ds_in.climepi.yearly_average())
-        elif temporal_scope == "yearly" and temporal_scope_base == "yearly":
-            xrt.assert_identical(plotter._ds_plot, ds_in)
-        elif temporal_scope == "difference between years":
-            assert "time" not in plotter._ds_plot
-            assert "time_bnds" not in plotter._ds_plot
-            ds_yearly = ds_in.climepi.yearly_average()
-            npt.assert_equal(
-                plotter._ds_plot["temperature"].values,
-                ds_yearly.isel(time=1)["temperature"].values
-                - ds_yearly.isel(time=0)["temperature"].values,
-            )
-        else:
-            raise ValueError(
-                "Unexpected combination of temporal_scope and temporal_scope_base "
-                f"provided to test: {temporal_scope}, {temporal_scope_base}"
-            )
-
-    @pytest.mark.parametrize("plot_type", ["time series", "map"])
     @pytest.mark.parametrize(
-        "ensemble_stat", ["mean", "std", "min", "max", "individual realization(s)"]
+        "extra_dims,settings,labels",
+        [
+            # Nothing varies, and too few years to fit a trend.
+            (None, {"year_range": (2000, 2002)}, None),
+            # One realization, with a fitted trend.
+            (
+                {"realization": 1},
+                {},
+                {"Internal variability", "Mean", "Example trajectory"},
+            ),
+            # Pooled models and realizations.
+            (
+                {"model": 2, "realization": 3},
+                {},
+                {
+                    "Model uncertainty",
+                    "Internal variability",
+                    "Mean",
+                    "Example trajectory",
+                },
+            ),
+            # Separate scenarios, with pooled realizations.
+            (
+                {"scenario": ["ssp1", "ssp2"], "realization": 3},
+                {"scenario": SEPARATE},
+                {
+                    "Internal variability",
+                    "Mean (ssp1)",
+                    "Example trajectory (ssp1)",
+                    "Mean (ssp2)",
+                    "Example trajectory (ssp2)",
+                },
+            ),
+            # Separate realizations, with nothing pooled.
+            ({"realization": 2}, {"realization": SEPARATE}, {"0", "1"}),
+        ],
     )
-    def test_ensemble_ops_ds_plot(self, plot_type, ensemble_stat):
-        """Unit test for the _ensemble_ops_ds_plot method."""
-        ds_in = generate_dataset(data_var="temperature", extra_dims={"realization": 3})
-        plot_settings = {"plot_type": plot_type, "ensemble_stat": ensemble_stat}
-        plotter = app_plotting._Plotter(ds_in=ds_in, plot_settings=plot_settings)
-        plotter._ds_plot = ds_in
-        plotter._ensemble_ops_ds_plot()
-        if plot_type == "time series" or ensemble_stat == "individual realization(s)":
-            xrt.assert_identical(plotter._ds_plot, ds_in)
-        elif plot_type == "map":
-            xrt.assert_identical(
-                plotter._ds_plot, ds_in.climepi.ensemble_stats().sel(stat=ensemble_stat)
-            )
+    def test_time_series(self, extra_dims, settings, labels):
+        """Test time series of each kind, and that their code reproduces them."""
+        ds = _yearly(extra_dims).climepi.sel_geo("SCG")
+        plotter, output = _plot(ds, location_string="", **settings)
+        plot = _shown(output)
+        if labels is None:
+            assert isinstance(plot, hv.Curve)
         else:
-            raise ValueError(
-                "Unexpected combination of plot_type and ensemble_stat provided to "
-                f"test: {plot_type}, {ensemble_stat}"
+            assert labels <= _labels(plot)
+        _check_code(ds, plotter, output)
+
+    def test_time_series_line_styles(self):
+        """Test that a few separate groups have their own line styles and labels."""
+        ds = _yearly({"scenario": ["ssp1", "ssp2"], "realization": 3})
+        ds = ds.climepi.sel_geo("SCG")
+        plotter, output = _plot(
+            ds, display={"y_min": 0, "y_max": 2}, location_string="", scenario=SEPARATE
+        )
+        layers = output.record.recipe.layers
+        assert len(layers) == 4
+        band, trajectory = layers[2][-1], layers[3][-1]
+        assert band.kwargs["kwargs_baseline"] == {
+            "label": "Mean (ssp2)",
+            "line_dash": "dashed",
+        }
+        assert trajectory.kwargs == {
+            "label": "Example trajectory (ssp2)",
+            "line_dash": "dashed",
+            "color": "#1759a6",
+        }
+        assert layers[3][-2].args == ({"realization": "example realization"},)
+        assert [call.kwargs for call in output.record.recipe.post] == [
+            {"legend_position": "top_left"},
+            {"ylim": (0, 2)},
+        ]
+        _check_code(ds, plotter, output)
+
+    def test_time_series_many_groups(self):
+        """Test that many separate groups are drawn alike, without their own labels."""
+        ds = _yearly({"scenario": 2, "realization": 5}).climepi.sel_geo("SCG")
+        plotter, output = _plot(ds, location_string="", realization=SEPARATE)
+        layers = output.record.recipe.layers
+        assert len(layers) == 10
+        assert all(
+            layer[-1].kwargs["kwargs_baseline"]
+            == {"label": "Mean", "line_dash": "solid"}
+            for layer in layers[::2]
+        )
+        assert {layer[-1].kwargs["label"] for layer in layers[1::2]} == {
+            "Example trajectory"
+        }
+        # With nothing pooled, one call draws all the lines.
+        single = ds.sel(scenario=0)
+        plotter, output = _plot(single, location_string="", realization=SEPARATE)
+        assert [layer[-1].kwargs for layer in output.record.recipe.layers] == [
+            {"by": ["realization"], "color": "#1759a6", "legend": False}
+        ]
+        assert isinstance(_shown(output), hv.NdOverlay)
+        _check_code(single, plotter, output)
+
+    def test_variance_decomposition(self):
+        """Test variance decomposition plots, and the selections they need."""
+        ds = _yearly({"model": 2, "realization": 3}).climepi.sel_geo("SCG")
+        plotter, output = _plot(
+            ds, location_string="", plot_type="variance decomposition"
+        )
+        plot = _shown(output)
+        assert isinstance(plot, hv.Layout)
+        assert not plot.opts["shared_axes"]
+        _check_code(ds, plotter, output)
+        fitted = _yearly({"realization": 1}).climepi.sel_geo("SCG")
+        _, output = _plot(
+            fitted, location_string="", plot_type="variance decomposition"
+        )
+        npt.assert_allclose(
+            _shown(output)
+            .NdOverlay.II.data[("Internal variability",)]
+            .data["Internal variability"],
+            1,
+        )
+        with pytest.raises(ValueError, match="at least two timestamps"):
+            _plot(
+                ds.isel(time=[0]),
+                location_string="",
+                plot_type="variance decomposition",
+                year_range=(2000, 2000),
             )
+        with pytest.raises(ValueError, match="Nothing varies"):
+            _plot(
+                generate_dataset(frequency="monthly").climepi.sel_geo("SCG"),
+                location_string="",
+                plot_type="variance decomposition",
+                temporal_scope="monthly",
+            )
+
+    @pytest.mark.parametrize(
+        "display,temporal_scope,expected",
+        [
+            ({}, "yearly", {"clim": "automatic"}),
+            ({"color_range": app_plotting._FULL}, "yearly", {}),
+            (
+                {"color_range": app_plotting._CUSTOM, "color_min": 0, "color_max": 2},
+                "yearly",
+                {"clim": (0, 2)},
+            ),
+            (
+                {"color_range": app_plotting._FULL},
+                "difference between years",
+                {"cmap": "RdBu_r", "symmetric": True},
+            ),
+            (
+                {"color_range": app_plotting._CUSTOM, "color_min": -1, "color_max": 1},
+                "difference between years",
+                {"clim": (-1, 1), "cmap": "RdBu_r"},
+            ),
+            (
+                {"colormap": "viridis", "mask_lakes": False},
+                "difference between years",
+                {"clim": "automatic", "mask_lakes": False},
+            ),
+            (
+                {"colormap": "Blues", "mask_ocean": False},
+                "yearly",
+                {"clim": "automatic", "cmap": "Blues", "mask_ocean": False},
+            ),
+        ],
+    )
+    def test_map_display_options(self, display, temporal_scope, expected):
+        """Test that display options become plot_map arguments."""
+        ds = generate_dataset()
+        plotter, output = _plot(
+            ds,
+            display=display,
+            plot_type="map",
+            temporal_scope=temporal_scope,
+            year_range=(2000, 2002),
+        )
+        if expected.get("clim") == "automatic":
+            expected["clim"] = plotter._automatic_color_range(
+                symmetric=temporal_scope == "difference between years"
+            )
+        assert output.record.recipe.layers[0][-1].kwargs == expected
+        _check_code(ds, plotter, output)
+
+    def test_automatic_color_range(self):
+        """Test that the automatic color range leaves out Antarctica."""
+        ds = generate_dataset(random=False)  # latitudes -90, -88.75, 88.75 and 90
+        ds["temperature"] = ds.temperature.where(ds.lat > 0, -50.0).copy()
+        ds["temperature"].loc[{"lat": 90}] = 30.0
+        ds["temperature"].loc[{"lat": 88.75}] = 10.0
+        plotter, _ = _plot(ds, plot_type="map")
+        assert plotter._automatic_color_range(symmetric=False) == (10.0, 30.0)
+        assert plotter._automatic_color_range(symmetric=True) == (-30.0, 30.0)
+        # Percentiles are rounded to three significant figures.
+        ds["temperature"].loc[{"lat": 90}] = 12.34567
+        plotter, _ = _plot(ds, plot_type="map")
+        assert plotter._automatic_color_range(symmetric=False) == (10.0, 12.3)
+        # Without a range north of 60° S, the full range is used.
+        ds["temperature"].loc[{"lat": 90}] = 10.0
+        plotter, output = _plot(ds, plot_type="map")
+        assert plotter._automatic_color_range(symmetric=False) is None
+        assert output.record.recipe.layers[0][-1].kwargs == {}
+        antarctic = ds.isel(lat=[0, 1])
+        plotter, output = _plot(antarctic, plot_type="map")
+        assert plotter._automatic_color_range(symmetric=False) is None
+
+    @pytest.mark.parametrize("limits", [(None, 1), (2, 1)])
+    def test_map_custom_range_errors(self, limits):
+        """Test that an incomplete or reversed custom color range is explained."""
+        display = {
+            "color_range": app_plotting._CUSTOM,
+            "color_min": limits[0],
+            "color_max": limits[1],
+        }
+        with pytest.raises(ValueError, match="minimum below the maximum"):
+            _plot(generate_dataset(), display=display, plot_type="map")
+
+    @pytest.mark.parametrize(
+        "plot_type,dims,settings",
+        [
+            ("time series", {"scenario": 2, "model": 2, "realization": 3}, {}),
+            (
+                "time series",
+                {"scenario": 2, "model": 2, "realization": 3},
+                {"model": SEPARATE, "scenario": 1},
+            ),
+            ("time series", {"model": 2}, {"temporal_scope": "monthly"}),
+            ("variance decomposition", {"scenario": 2, "realization": 3}, {}),
+            ("map", {"scenario": ["a", "b"], "realization": 3}, {"scenario": SEPARATE}),
+            (
+                "map",
+                {"model": ["m1", "m2"], "realization": [0, 1, 2]},
+                {"realization": SEPARATE},
+            ),
+        ],
+    )
+    def test_recorded_code_reproduces_plots(self, plot_type, dims, settings):
+        """Test that the recorded code reproduces the app's data and plot."""
+        ds = generate_dataset(frequency="monthly", extra_dims=dims)
+        if plot_type != "map":
+            ds = ds.climepi.sel_geo("Lords")
+        plotter, output = _plot(
+            ds,
+            plot_type=plot_type,
+            location_string="",
+            year_range=(2000, 2001),
+            **settings,
+        )
+        _check_code(ds, plotter, output)
 
 
 class TestPlotController:
@@ -483,11 +667,8 @@ class TestPlotController:
     @pytest.mark.parametrize("ds_provided", [True, False])
     def test_init(self, ds_provided):
         """Unit test for the __init__ method."""
-        if ds_provided:
-            ds_in = generate_dataset(data_var="temperature", frequency="monthly")
-            plot_controller = app_plotting._PlotController(ds_in=ds_in)
-        else:
-            plot_controller = app_plotting._PlotController()
+        ds_in = generate_dataset(frequency="monthly") if ds_provided else None
+        plot_controller = app_plotting._PlotController(ds_in=ds_in)
         for attr, value in [
             ("plot_type", "map" if ds_provided else None),
             ("data_var", "temperature" if ds_provided else None),
@@ -498,192 +679,109 @@ class TestPlotController:
             ("scenario", None),
             ("model", None),
             ("realization", None),
-            ("ensemble_stat", "mean" if ds_provided else None),
-            ("plot_initiator", False),
+            ("ensemble_stat", "mean"),
+            ("uncertainty_level", 90),
+            ("color_range", app_plotting._AUTOMATIC),
             ("plot_generated", False),
             ("plot_status", "Plot not yet generated"),
-            ("_ds_base", ds_in if ds_provided else None),
-            (
-                "_scope_dict_base",
-                app_plotting._get_scope_dict(ds_in) if ds_provided else None,
-            ),
+            ("_ds_base", ds_in),
+            ("plot_record", None),
         ]:
-            assert getattr(plot_controller, attr) == value, (
-                f"Unexpected value for {attr}: expected {value}, "
-                f"got {getattr(plot_controller, attr)}"
-            )
+            assert getattr(plot_controller, attr) == value, attr
         assert len(plot_controller.view) == 0
         assert len(plot_controller.controls) == (1 if ds_provided else 0)
+        assert not plot_controller.display_controls.visible
+        full = app_plotting._PlotController(ds_in=ds_in, automatic_color_range=False)
+        assert full.color_range == app_plotting._FULL
 
     @pytest.mark.parametrize("ds_option", ["provide", "replace", "remove"])
     def test_initialize(self, ds_option):
         """Unit test for the initialize method."""
+        plot_controller = app_plotting._PlotController()
         if ds_option in ["replace", "remove"]:
-            ds_old = generate_dataset(data_var="temperature", frequency="monthly")
-            plot_controller = app_plotting._PlotController(ds_in=ds_old)
-            plot_controller.location_string = "SCG"
-            plot_controller._update_view()
+            plot_controller.initialize(generate_dataset(frequency="monthly"))
+            plot_controller.param.trigger("plot_initiator")
+            plot_controller.colormap = "Blues"
             assert len(plot_controller.view) == 1
-        elif ds_option == "provide":
-            plot_controller = app_plotting._PlotController()
+            assert plot_controller.plot_record is not None
+        if ds_option == "remove":
+            plot_controller.initialize()
+            assert plot_controller._ds_base is None
+            assert len(plot_controller.controls) == 0
         else:
-            raise ValueError(f"Unexpected ds_option: {ds_option} provided to test.")
-        if ds_option in ["provide", "replace"]:
             ds_new = generate_dataset(data_var="precipitation", frequency="daily")
             plot_controller.initialize(ds_new)
             assert plot_controller._ds_base is ds_new
-            assert plot_controller._scope_dict_base == app_plotting._get_scope_dict(
-                ds_new
-            )
             assert plot_controller.data_var == "precipitation"
-            assert plot_controller.year_range == (  # daily dataset has only one year
-                2000,
-                2000,
-            )
-            assert plot_controller.location_string == ""
+            assert plot_controller.year_range == (2000, 2000)
             plot_controller._location_finder.value = "Tokyo"
             assert plot_controller.location_string == "Tokyo"
             assert len(plot_controller.controls) == 1
-            assert plot_controller.controls[0][0].widgets is not None
-            assert len(plot_controller.view) == 0
-        elif ds_option == "remove":
-            plot_controller.initialize()
-            assert plot_controller._ds_base is None
-            assert plot_controller._scope_dict_base is None
-            assert len(plot_controller.controls) == 0
-            assert len(plot_controller.view) == 0
-        else:
-            raise ValueError(f"Unexpected ds_option: {ds_option} provided to test.")
+        assert len(plot_controller.view) == 0
+        assert plot_controller.plot_record is None
+        assert plot_controller.colormap == app_plotting._AUTOMATIC
 
     @pytest.mark.parametrize(
-        "temporal_scope_base,spatial_scope_base,scenario_scope_base,"
-        "model_scope_base,ensemble_scope_base",
+        "temporal,spatial,dims",
         [
-            ("daily", "list", "single", "single", "single"),
-            ("monthly", "grid", "multiple", "multiple", "multiple"),
-            ("yearly", "list", "single", "single", "multiple"),
-            ("fake option", "list", "single", "single", "single"),
-            ("daily", "fake option", "single", "single", "single"),
-            ("daily", "list", "fake option", "single", "single"),
-            ("daily", "list", "single", "fake option", "single"),
-            ("daily", "list", "single", "single", "fake option"),
+            ("daily", "list", {}),
+            ("monthly", "grid", {"scenario": 2, "model": 2, "realization": 3}),
+            ("yearly", "list", {"realization": 3}),
         ],
     )
-    def test_initialize_params(
-        self,
-        temporal_scope_base,
-        spatial_scope_base,
-        scenario_scope_base,
-        model_scope_base,
-        ensemble_scope_base,
-    ):
+    def test_initialize_params(self, temporal, spatial, dims):
         """Unit test for the _initialize_params method."""
         ds_in = generate_dataset(
             data_var=["precipitation", "temperature"],
-            frequency=temporal_scope_base
-            if temporal_scope_base != "fake option"
-            else "daily",
-            extra_dims={
-                "scenario": 2 if scenario_scope_base == "multiple" else 1,
-                "model": 2 if model_scope_base == "multiple" else 1,
-                "realization": 3 if ensemble_scope_base == "multiple" else 1,
-            },
+            frequency=temporal,
+            extra_dims=dims or None,
         )
-        if temporal_scope_base == "yearly":
+        if temporal == "yearly":
             ds_in = ds_in.isel(time=ds_in.time.dt.year.isin([2000, 2002]))
-        if spatial_scope_base == "list":
+        if spatial == "list":
             ds_in = ds_in.climepi.sel_geo(["Lords", "SCG"])
-
-        scope_dict = app_plotting._get_scope_dict(ds_in)
-
-        if temporal_scope_base == "fake option":
-            scope_dict["temporal"] = "fake option"
-        if spatial_scope_base == "fake option":
-            scope_dict["spatial"] = "fake option"
-        if scenario_scope_base == "fake option":
-            scope_dict["scenario"] = "fake option"
-        if model_scope_base == "fake option":
-            scope_dict["model"] = "fake option"
-        if ensemble_scope_base == "fake option":
-            scope_dict["ensemble"] = "fake option"
-
-        plot_controller = app_plotting._PlotController()
-        plot_controller._ds_base = ds_in
-        plot_controller._scope_dict_base = scope_dict
-
-        if "fake option" in [
-            temporal_scope_base,
-            spatial_scope_base,
-            scenario_scope_base,
-            model_scope_base,
-            ensemble_scope_base,
-        ]:
-            with pytest.raises(ValueError, match="Unrecognised"):
-                plot_controller._initialize_params()
-            return
-
-        plot_controller._initialize_params()
-
-        for attr, value in [
-            ("plot_type", "map" if spatial_scope_base == "grid" else "time series"),
-            ("data_var", "precipitation"),
-            ("location_string", ""),
-            ("location_selection", "all" if spatial_scope_base == "list" else None),
-            ("temporal_scope", "daily" if temporal_scope_base == "daily" else "yearly"),
-            ("scenario", "all" if scenario_scope_base == "multiple" else None),
-            ("model", "all" if model_scope_base == "multiple" else None),
-            ("realization", "all" if ensemble_scope_base == "multiple" else None),
-            ("ensemble_stat", "mean"),
-        ]:
-            assert getattr(plot_controller, attr) == value, (
-                f"Unexpected value for {attr}: expected {value}, "
-                f"got {getattr(plot_controller, attr)}"
-            )
-        if temporal_scope_base == "yearly":
-            assert set(ds_in.time.dt.year.values) == {2000, 2002}
+        plot_controller = app_plotting._PlotController(ds_in)
+        assert plot_controller.plot_type == (
+            "map" if spatial == "grid" else "time series"
+        )
+        assert plot_controller.data_var == "precipitation"
+        assert plot_controller.temporal_scope == (
+            "daily" if temporal == "daily" else "yearly"
+        )
+        for dim in ("scenario", "model", "realization"):
+            expected = None
+            if dim in dims:
+                pooled = spatial != "grid" or dim == "realization"
+                expected = POOLED if pooled else SEPARATE
+            assert getattr(plot_controller, dim) == expected
+            assert plot_controller.param[dim].precedence == (1 if dim in dims else -1)
+        if temporal == "yearly":
             assert plot_controller.year_range == (2000, 2002)
             assert plot_controller.param.year_range.step == 2
             assert plot_controller.param.temporal_scope.objects == ["yearly"]
-        elif temporal_scope_base == "monthly":
-            assert set(ds_in.time.dt.year.values) == {2000, 2001}
-            assert plot_controller.year_range == (2000, 2001)
+        elif temporal == "monthly":
             assert plot_controller.param.year_range.step == 1
-            # The map default for this gridded case adds a between-years option.
             assert plot_controller.param.temporal_scope.objects == [
                 "yearly",
                 "monthly",
                 "difference between years",
             ]
-        elif temporal_scope_base == "daily":
-            assert set(ds_in.time.dt.year.values) == {2000}
-            assert plot_controller.year_range == (2000, 2000)
-            assert plot_controller.param.year_range.step == 1
+        else:
+            assert plot_controller.param.year_range.precedence == -1
             assert plot_controller.param.temporal_scope.objects == [
                 "yearly",
                 "monthly",
                 "daily",
             ]
-        else:
-            raise ValueError(
-                f"Unexpected temporal_scope_base: {temporal_scope_base} provided."
-            )
-        if spatial_scope_base == "list":
+        if spatial == "list":
             assert plot_controller.param.location_selection.objects == [
                 "all",
                 "Lords",
                 "SCG",
             ]
             assert plot_controller.param.location_selection.precedence == 1
-            assert plot_controller.param.location_string.precedence == -1
-        elif spatial_scope_base == "grid":
-            assert plot_controller.param.location_selection.precedence == -1
-            assert plot_controller.param.location_string.precedence == -1
-        else:
-            raise ValueError(
-                f"Unexpected spatial_scope_base: {spatial_scope_base} provided."
-            )
         assert plot_controller.param.ensemble_stat.precedence == (
-            1 if spatial_scope_base == "grid" else -1
+            1 if spatial == "grid" else -1
         )
 
     def test_one_year_monthly_dataset_defaults_to_monthly(self):
@@ -693,15 +791,49 @@ class TestPlotController:
         assert controller.temporal_scope == "monthly"
         assert controller.param.temporal_scope.objects == ["yearly", "monthly"]
 
+    def test_update_ensemble_choices(self):
+        """Test the ensemble choices offered for each plot type."""
+        ds = generate_dataset(extra_dims={"scenario": ["a", "b"], "realization": 2})
+        plot_controller = app_plotting._PlotController(ds)
+        assert list(plot_controller.param.scenario.names) == [
+            app_plotting._SEPARATE_LABEL,
+            "a",
+            "b",
+        ]
+        assert list(plot_controller.param.realization.names) == [
+            "All – ensemble statistic",
+            app_plotting._SEPARATE_LABEL,
+            "0",
+            "1",
+        ]
+        plot_controller.plot_type = "time series"
+        assert plot_controller.scenario == SEPARATE  # still available
+        assert list(plot_controller.param.scenario.names)[:2] == [
+            "All – in uncertainty interval",
+            app_plotting._SEPARATE_LABEL,
+        ]
+        plot_controller.plot_type = "variance decomposition"
+        assert plot_controller.scenario == POOLED  # reset
+        assert list(plot_controller.param.scenario.names) == [
+            "All – in decomposition",
+            "a",
+            "b",
+        ]
+        plot_controller.scenario = "b"
+        plot_controller.plot_type = "map"
+        assert plot_controller.scenario == "b"
+        assert plot_controller.param.model.objects == []
+        plot_controller.initialize()
+        plot_controller._update_ensemble_choices()  # nothing to do without data
+        assert plot_controller.scenario == "b"
+
     def test_update_view(self):
         """
         Unit test for the _update_view method.
 
         The method is triggered through the "plot_initiator" event parameter.
         """
-        ds_in = generate_dataset(
-            data_var="temperature", frequency="monthly"
-        ).climepi.sel_geo("SCG")
+        ds_in = generate_dataset(frequency="monthly").climepi.sel_geo("SCG")
         plot_controller = app_plotting._PlotController(ds_in=ds_in)
         plot_controller.view.append("some_view")
         generating = []
@@ -709,32 +841,18 @@ class TestPlotController:
             lambda event: generating.append(event.new), "plot_generating"
         )
 
-        plot_controller.param.trigger("plot_initiator")
+        plot_controller._generate_button.clicks += 1
 
         assert generating == [True, False]
         assert len(plot_controller.view) == 1
+        _, output = _plot(ds_in, location_string="", year_range=(2000, 2001))
         hvt.assert_element_equal(
-            plot_controller.view.select(pn.pane.HoloViews)[0].object,
-            app_plotting._get_view_func(
-                ds_in=ds_in,
-                plot_settings={
-                    "plot_type": "time series",
-                    "data_var": "temperature",
-                    "temporal_scope": "yearly",
-                    "year_range": [2000, 2001],
-                    "location_selection": "not used",
-                    "location_string": "not used",
-                    "realization": "not used",
-                    "ensemble_stat": "not used",
-                    "model": "not used",
-                    "scenario": "not used",
-                },
-            )
-            .select(pn.pane.HoloViews)[0]
-            .object,
+            plot_controller.view.select(pn.pane.HoloViews)[0].object, _shown(output)
         )
         assert plot_controller.plot_generated
         assert plot_controller.plot_status == "Plot generated"
+        assert plot_controller.plot_record == output.record
+        assert plot_controller.display_controls.visible
 
         # Check that the view is reused if the plot has already been generated
         view = plot_controller.view[0]
@@ -752,6 +870,91 @@ class TestPlotController:
             assert len(plot_controller.view) == 0
             assert not plot_controller.plot_generated
             assert plot_controller.plot_status == "Plot generation failed: Some error"
+
+    def test_redraw(self):
+        """Test that display options redraw the plot without generating it again."""
+        plot_controller = app_plotting._PlotController(generate_dataset())
+        plot_controller.colormap = "Blues"  # nothing shown yet
+        assert len(plot_controller.view) == 0
+        plot_controller.param.trigger("plot_initiator")
+        plotter = plot_controller._plotter
+        steps = list(plotter.steps)
+        kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
+        assert kwargs["cmap"] == "Blues"
+        plot_controller.color_range = app_plotting._FULL
+        assert plot_controller._plotter is plotter
+        assert plotter.steps == steps
+        assert "clim" not in plot_controller.plot_record.recipe.layers[0][-1].kwargs
+        assert plot_controller.plot_generated
+
+        # Incomplete and reversed custom ranges are explained, keeping the plot.
+        view = plot_controller.view[0]
+        plot_controller.color_range = app_plotting._CUSTOM
+        assert plot_controller.display_status == (
+            "Enter a minimum and a maximum for the color range."
+        )
+        assert plot_controller.param.color_min.precedence == 1
+        plot_controller.color_min = -1
+        assert plot_controller.view[0] is view
+        with pytest.raises(ValueError, match="minimum below the maximum"):
+            plot_controller.color_max = -2
+        assert plot_controller.display_status.startswith("Could not update the plot")
+        assert plot_controller.view[0] is view
+        plot_controller.color_max = 2
+        assert plot_controller.display_status == ""
+        kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
+        assert kwargs["clim"] == (-1, 2)
+
+    def test_redraw_waits_for_other_operations(self, server_document):
+        """Test that display options changed during an operation apply afterwards."""
+        task = SessionTask()
+        plot_controller = app_plotting._PlotController(generate_dataset(), task=task)
+        plot_controller.param.trigger("plot_initiator")
+        server_document.tick()
+        first = plot_controller.view[0]
+        # Change the colormap while another operation runs.
+        task.run(lambda: None, lambda _: None, lambda _: None)
+        plot_controller.colormap = "Blues"
+        assert plot_controller._redraw_pending
+        server_document.tick()  # the operation finishes, and the redraw starts
+        assert not plot_controller._redraw_pending
+        server_document.tick()
+        assert plot_controller.view[0] is not first
+        kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
+        assert kwargs["cmap"] == "Blues"
+
+    def test_redraw_result_ignored_for_other_plot(self, server_document):
+        """Test that a redraw is not shown once the plot drawn has been replaced."""
+        plot_controller = app_plotting._PlotController(generate_dataset())
+        plot_controller.param.trigger("plot_initiator")
+        server_document.tick()
+        record = plot_controller.plot_record
+        plot_controller.colormap = "Blues"
+        plot_controller._plotter = None
+        server_document.tick()
+        assert plot_controller.plot_record is record
+        plot_controller.initialize(generate_dataset())
+        plot_controller.param.trigger("plot_initiator")
+        server_document.tick()
+        plot_controller.param.update(color_min=2, color_max=1)
+        server_document.tick()
+        plot_controller.color_range = app_plotting._CUSTOM  # fails
+        plot_controller._plotter = None
+        server_document.tick()
+        assert plot_controller.display_status == ""
+
+    def test_update_display_precedence(self):
+        """Test the display options offered for the plot shown."""
+        plot_controller = app_plotting._PlotController(
+            _yearly({"realization": 2}).climepi.sel_geo("SCG")
+        )
+        plot_controller.param.trigger("plot_initiator")
+        assert plot_controller.display_controls.visible
+        assert plot_controller.param.y_min.precedence == 1
+        assert plot_controller.param.color_range.precedence == -1
+        plot_controller.plot_type = "variance decomposition"
+        plot_controller.param.trigger("plot_initiator")
+        assert not plot_controller.display_controls.visible
 
     def test_update_variable_param_choices(self):
         """
@@ -783,94 +986,38 @@ class TestPlotController:
         """
         Unit test for the _update_precedence method.
 
-        The method is triggered indirectly by changing the 'plot_type' parameter.
+        The method is triggered indirectly by changing the plot type or realization.
         """
-        ds_in = generate_dataset(data_var="temperature", frequency="monthly")
+        ds_in = generate_dataset(frequency="monthly", extra_dims={"realization": 2})
         plot_controller = app_plotting._PlotController(ds_in=ds_in)
         plot_controller.plot_type = "time series"
-
         assert plot_controller.param.location_string.precedence == 1
         assert plot_controller.param.location_selection.precedence == -1
         assert plot_controller.param.ensemble_stat.precedence == -1
 
-        plot_controller.plot_type = "map"  # triggers _update_precedence
-
+        plot_controller.plot_type = "map"
         assert plot_controller.param.location_string.precedence == -1
-        assert plot_controller.param.location_selection.precedence == -1
         assert plot_controller.param.ensemble_stat.precedence == 1
+        plot_controller.realization = SEPARATE
+        assert plot_controller.param.ensemble_stat.precedence == -1
 
     def test_revert_plot_status(self):
         """
         Unit test for the _revert_plot_status method.
 
-        The method is triggered indirectly by changing the 'data_var' parameter.
+        The method is triggered indirectly by changing the plot settings.
         """
         ds_in = generate_dataset(
             data_var=["temperature", "precipitation"]
         ).climepi.sel_geo("Gabba")
         plot_controller = app_plotting._PlotController(ds_in=ds_in)
         plot_controller.param.trigger("plot_initiator")
-
         assert plot_controller.plot_generated
-        assert plot_controller.plot_status == "Plot generated"
 
-        plot_controller.data_var = "precipitation"  # triggers _revert_plot_status
+        plot_controller.uncertainty_level = 80
         assert not plot_controller.plot_generated
         assert plot_controller.plot_status == "Plot not yet generated"
-
-
-def test_get_scope_dict_unusable_data():
-    """Test that _get_scope_dict rejects data the app cannot plot."""
-    ds = generate_dataset(data_var="temperature", frequency="monthly")
-    with pytest.raises(ValueError, match="No climate or suitability variables"):
-        app_plotting._get_scope_dict(ds.drop_vars("temperature"))
-    single = ds.isel(time=[0]).drop_vars("time_bnds")
-    assert app_plotting._get_scope_dict(single)["temporal"] == "yearly"
-    hourly = ds.drop_vars("time_bnds").assign_coords(
-        time=xr.date_range("2000-01-01", periods=ds.sizes["time"], freq="h")
-    )
-    with pytest.raises(ValueError, match="daily, monthly or yearly"):
-        app_plotting._get_scope_dict(hourly)
-
-
-@pytest.mark.parametrize(
-    "settings,match",
-    [
-        ({"plot_type": "time series", "location_string": " "}, "Enter a location"),
-        ({"plot_type": "variance decomposition"}, "at least five timestamps"),
-        ({"plot_type": "map", "ensemble_stat": "std"}, "Choose Mean"),
-    ],
-)
-def test_plotter_explains_unplottable_selections(settings, match):
-    """Test that the _Plotter class explains selections it cannot plot."""
-    ds = generate_dataset(data_var="temperature", frequency="yearly")
-    plot_settings = {
-        "data_var": "temperature",
-        "temporal_scope": "yearly",
-        "year_range": [2000, 2001],
-        "location_string": "SCG",
-        "ensemble_stat": "mean",
-        **settings,
-    }
-    if settings["plot_type"] == "variance decomposition":
-        ds = ds.climepi.sel_geo("SCG")
-    with pytest.raises(ValueError, match=match):
-        app_plotting._get_view_func(ds, plot_settings)
-
-
-def test_plotter_rejects_missing_data():
-    """Test that the _Plotter class explains when a selection has no data."""
-    ds = generate_dataset(data_var="temperature", frequency="yearly")
-    ds["temperature"] = ds["temperature"] * np.nan
-    plot_settings = {
-        "plot_type": "map",
-        "data_var": "temperature",
-        "temporal_scope": "yearly",
-        "year_range": [2000, 2001],
-        "ensemble_stat": "mean",
-    }
-    with pytest.raises(ValueError, match="no data to plot"):
-        app_plotting._get_view_func(ds, plot_settings)
+        assert len(plot_controller.view) == 1  # the plot stays until replaced
 
 
 def test_plot_result_ignored_after_settings_change(server_document):
