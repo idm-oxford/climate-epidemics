@@ -502,7 +502,7 @@ def test_download_file(mock_get, tmp_path):
     ]
 
 
-def test_open_local_data():
+def test_open_local_data(tmp_path):
     """Test the _open_local_data method of the ClimateDataGetter class."""
     scenarios = ["overcast", "sunny"]
     models = ["bouncer", "inswinger", "length"]
@@ -550,8 +550,11 @@ def test_open_local_data():
             "years": [2015, 2016, 2018, 2100],
             "locations": locations,
         },
+        save_dir=tmp_path,
     )
     data_getter.data_source = "watto"
+    for file_name in data_getter.file_names:
+        (tmp_path / file_name).touch()
 
     with patch("xarray.open_mfdataset", _mock_xr_open_mfdataset):
         data_getter._open_local_data()
@@ -567,6 +570,32 @@ def test_open_local_data():
         isinstance(ds_out[var].data, da.Array)
         for var in ["temperature", "lon_bnds", "lat_bnds"]
     )
+
+
+@patch("xarray.open_mfdataset", autospec=True)
+def test_open_local_data_missing_files(mock_xr_open_mfdataset, tmp_path):
+    """
+    Test the _open_local_data method of the ClimateDataGetter class without files.
+
+    A FileNotFoundError naming the missing files should be raised without trying to
+    open any file (HDF5 would print an error trace for a missing file).
+    """
+    data_getter = ClimateDataGetter(
+        subset={
+            "scenarios": ["overcast"],
+            "models": ["bouncer"],
+            "realizations": [0, 1],
+            "years": [2015],
+        },
+        save_dir=tmp_path,
+    )
+    data_getter.data_source = "watto"
+    saved, missing = data_getter.file_names
+    (tmp_path / saved).touch()
+    with pytest.raises(FileNotFoundError, match=f": {missing}$"):
+        data_getter._open_local_data()
+    mock_xr_open_mfdataset.assert_not_called()
+    assert data_getter._ds is None
 
 
 def test_find_remote_data():

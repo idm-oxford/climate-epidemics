@@ -425,16 +425,22 @@ class ClimateDataGetter:
             time.sleep(min(remaining, 1))
 
     def _open_local_data(self, **kwargs: Any) -> None:
-        # Open the data from the local files (will raise FileNotFoundError if any
-        # files are not found), and store the dataset in the _ds attribute.
+        # Open the data from the local files, and store the dataset in the _ds
+        # attribute. Raise FileNotFoundError without opening any file if any are
+        # missing, since HDF5 prints an error trace when asked to open a missing file.
         save_dir = self._save_dir
-        file_names = self.file_names
+        paths = [save_dir / file_name for file_name in self.file_names]
+        missing = [path.name for path in paths if not path.exists()]
+        if missing:
+            raise FileNotFoundError(
+                f"Formatted data files not found in '{save_dir}': {', '.join(missing)}"
+            )
         locations = self._subset["locations"]
         scenarios = self._subset["scenarios"]
         models = self._subset["models"]
         realizations = self._subset["realizations"]
         ds = xr.open_mfdataset(
-            [save_dir / file_name for file_name in file_names],
+            paths,
             **{
                 "data_vars": "minimal",
                 "chunks": {},
