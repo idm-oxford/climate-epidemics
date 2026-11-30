@@ -47,6 +47,17 @@ LINK_CSS = """
     }
 """
 
+# Fields locked while an operation runs are grayed out, rather than shown in the theme
+# color.
+LOCKED_FIELD_CSS = """
+.bk-input:disabled {
+    background-color: #eef2f7;
+    color: #6b7a90;
+    border-color: #d5dde8;
+    opacity: 1;
+}
+"""
+
 # Dialogs opened from the sidebar.
 MODAL_CSS = """
 .dialog-overlay { background: rgb(10 36 75 / 62%); }
@@ -295,6 +306,7 @@ class PlaceFinder(CompositeWidget):
             max_length=max_length,
             margin=(0, 8, 0, 0),
             sizing_mode="stretch_width",
+            stylesheets=[LOCKED_FIELD_CSS],
         )
         self._input.link(self, value="value", bidirectional=True)
         self._input.param.watch(self._find, "enter_pressed")

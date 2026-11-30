@@ -17,7 +17,13 @@ import tornado.web
 import xarray as xr
 
 from climepi._geocoding import geocode
-from climepi.app._components import CONTROL_HELP, MODAL_CSS, PlaceFinder, StatusMessage
+from climepi.app._components import (
+    CONTROL_HELP,
+    LOCKED_FIELD_CSS,
+    MODAL_CSS,
+    PlaceFinder,
+    StatusMessage,
+)
 from climepi.app._local_files import open_netcdf
 from climepi.app._notebook import ClimateSource, RetrievedSource
 from climepi.climdata import _base
@@ -585,6 +591,9 @@ class ClimateDownload:
             margin=(6, 0),
             sizing_mode="stretch_width",
         )
+        for widget in self._inputs:
+            if not isinstance(widget, PlaceFinder):
+                widget.stylesheets = [*widget.stylesheets, LOCKED_FIELD_CSS]
         self._update_source()
         self._update_geometry()
         self._source.param.watch(self._update_source, "value")
@@ -779,7 +788,8 @@ class ClimateDownload:
         # Show the current step of a retrieval, with the time elapsed and a bar.
         message, fraction = progress.summary()
         self._set_status(message, "info")
-        self._progress_bar.value = -1 if fraction is None else round(100 * fraction)
+        # Animate the bar until some progress is measured.
+        self._progress_bar.value = round(100 * fraction) if fraction else -1
 
     def _cancel_retrieval(self, _event=None) -> None:
         # Stop the retrieval at its next step, keeping the controls locked until then.
