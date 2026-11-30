@@ -12,9 +12,11 @@ from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from typing import Any, Callable, Literal, NamedTuple, cast
 
+import h5py
 import panel as pn
 import xarray as xr
 from geopy.exc import GeopyError
+from panel.widgets.base import CompositeWidget
 
 from climepi.app._components import (
     CONTROL_HELP,
@@ -23,6 +25,7 @@ from climepi.app._components import (
     format_point,
     LOCKED_FIELD_CSS,
     MODAL_CSS,
+    Checklist,
     PlaceFinder,
     StatusMessage,
     find_place,
@@ -53,17 +56,6 @@ _GEOMETRIES = {
     "Point by place name": "place",
     "Bounding box": "box",
 }
-_REALIZATION_CHOICES_CSS = """
-.bk-input-group.bk-inline {
-    flex-wrap: wrap;
-    gap: 0.25rem 0.5rem;
-    height: auto;
-}
-.bk-input-group.bk-inline > * {
-    min-width: 2.4rem;
-}
-.bk-input-group.bk-inline > *:not(:first-child) { margin-left: 0; }
-"""
 _DOWNLOAD_LINK_CSS = """
 a {
     display: inline-flex;
@@ -178,58 +170,6 @@ def _row(*items: Any) -> pn.FlexBox:
     return pn.FlexBox(*items, gap="0 0.75rem", sizing_mode="stretch_width")
 
 
-def _choice_group(
-    widget: pn.widgets.CheckBoxGroup, noun: str, *, wide: bool = False
-) -> pn.Column:
-    # Frame a group of checkboxes, with a button selecting or clearing them all.
-    toggle = pn.widgets.Button(
-        variant="outline", color="primary", margin=0, height=28, width=172
-    )
-
-    def update_toggle(*_events) -> None:
-        selected_all = len(widget.value) == len(widget.options)
-        toggle.label = f"Clear all {noun}" if selected_all else f"Select all {noun}"
-        toggle.visible = len(widget.options) > 1
-        toggle.disabled = widget.disabled
-
-    def toggle_selection(_event) -> None:
-        widget.value = (
-            [] if len(widget.value) == len(widget.options) else list(widget.options)
-        )
-
-    update_toggle()
-    widget.param.watch(update_toggle, ["options", "value", "disabled"])
-    toggle.on_click(toggle_selection)
-    return pn.Column(
-        pn.Row(
-            pn.pane.Markdown(
-                f"**{widget.label}**", margin=(0, 6), stylesheets=["p { margin: 0; }"]
-            ),
-            pn.HSpacer(),
-            toggle,
-            margin=(0, 0, 4, 0),
-            align="center",
-            sizing_mode="stretch_width",
-        ),
-        pn.Column(
-            widget,
-            margin=0,
-            sizing_mode="stretch_width",
-            # Panel's max_height resolves against an auto-height parent and is
-            # ignored, so set the scroll limit directly.
-            styles={"max-height": "8.5rem", "overflow-y": "auto"},
-        ),
-        margin=(6, 0),
-        sizing_mode="stretch_width",
-        styles={
-            "border": "1px solid var(--climepi-line)",
-            "border-radius": "8px",
-            "padding": "8px",
-            **({"flex": "1 1 100%"} if wide else _FIELD),
-        },
-    )
-
-
 @dataclass(frozen=True)
 class _SubsetRequest:
     source: type[ClimateDataGetter]
@@ -341,6 +281,10 @@ def _prepare_download(
     # Retrieve a subset and save it as climdata.get_climate_data does, in one NetCDF
     # file per scenario, model, realization and location, reporting progress. Runs in a
     # worker thread.
+    # HDF5 prints errors that it handles, such as netCDF checking whether a file it
+    # creates exists, except in threads where they are silenced, as in the main one.
+    # netCDF and h5py use the same HDF5 library, so silence them through h5py.
+    h5py._errors.silence_errors()
     subset = request.subset.copy()
     if request.place:
         # Name the location after the place, as climepi's sel_geo would.
@@ -494,10 +438,10 @@ class ClimateDownload:
         self._frequency = pn.widgets.Select(
             label="Time resolution", options=_FREQUENCIES, value="monthly"
         )
-        self._scenarios = pn.widgets.CheckBoxGroup(label="Scenarios")
-        self._models = pn.widgets.CheckBoxGroup(label="Climate models")
-        self._realizations = pn.widgets.CheckBoxGroup(
-            label="Realizations", inline=True, stylesheets=[_REALIZATION_CHOICES_CSS]
+        self._scenarios = Checklist(label="Scenarios", styles=_FIELD)
+        self._models = Checklist(label="Climate models", noun="models", styles=_FIELD)
+        self._realizations = Checklist(
+            label="Realizations", inline=True, styles={"flex": "1 1 100%"}
         )
         self._start = pn.widgets.IntInput(label="First year")
         self._end = pn.widgets.IntInput(label="Last year")
@@ -657,9 +601,9 @@ class ClimateDownload:
             _row(self._source, self._frequency),
             self._source_info,
             pn.FlexBox(
-                _choice_group(self._scenarios, "scenarios"),
-                _choice_group(self._models, "models"),
-                _choice_group(self._realizations, "realizations", wide=True),
+                self._scenarios,
+                self._models,
+                self._realizations,
                 gap="0 0.75rem",
                 sizing_mode="stretch_width",
             ),
@@ -693,7 +637,7 @@ class ClimateDownload:
             sizing_mode="stretch_width",
         )
         for widget in self._inputs:
-            if not isinstance(widget, PlaceFinder):
+            if not isinstance(widget, CompositeWidget):
                 widget.stylesheets = [*widget.stylesheets, LOCKED_FIELD_CSS]
         self._update_source()
         self._update_geometry()

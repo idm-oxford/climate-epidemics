@@ -1007,14 +1007,13 @@ class TestPlotController:
         steps = list(plotter.steps)
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["cmap"] == "Blues"
-        pane = plot_controller.view.select(pn.pane.HoloViews)[0]
-        widget_css = [list(widget.stylesheets) for widget in pane.widget_box]
+        updates = []
+        plot_controller.view.param.watch(updates.append, "objects")
         plot_controller.color_range = app_plotting._FULL
         assert plot_controller._plotter is plotter
         assert plotter.steps == steps
-        # The chart is replaced in the pane shown, keeping its widgets' styles.
-        assert plot_controller.view.select(pn.pane.HoloViews)[0] is pane
-        assert [list(widget.stylesheets) for widget in pane.widget_box] == widget_css
+        # The plot shown is swapped in one update, never leaving the view empty.
+        assert [len(event.new) for event in updates] == [1]
         assert "clim" not in plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert plot_controller.plot_generated
 
@@ -1075,7 +1074,7 @@ class TestPlotController:
         plot_controller = app_plotting._PlotController(generate_dataset(), task=task)
         plot_controller.param.trigger("plot_initiator")
         server_document.tick()
-        first = plot_controller.view.select(pn.pane.HoloViews)[0].object
+        first = plot_controller.view[0]
         # Change the colormap while another operation runs.
         task.run(lambda: None, lambda _: None, lambda _: None)
         plot_controller.colormap = "Blues"
@@ -1083,7 +1082,7 @@ class TestPlotController:
         server_document.tick()  # the operation finishes, and the redraw starts
         assert not plot_controller._redraw_pending
         server_document.tick()
-        assert plot_controller.view.select(pn.pane.HoloViews)[0].object is not first
+        assert plot_controller.view[0] is not first
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["cmap"] == "Blues"
 

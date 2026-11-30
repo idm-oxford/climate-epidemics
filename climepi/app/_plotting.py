@@ -188,8 +188,7 @@ def _style_plot_widgets(widget_box: ListLike) -> None:
     for widget in widget_box:
         # The pane matches widgets to dimensions by label, so capitalize the
         # dimension name (e.g. "example model") for display only.
-        if _CAPITALIZED_LABEL_CSS not in widget.stylesheets:
-            widget.stylesheets = [*widget.stylesheets, _CAPITALIZED_LABEL_CSS]
+        widget.stylesheets = [*widget.stylesheets, _CAPITALIZED_LABEL_CSS]
         if isinstance(widget, pn.widgets.Select):
             widget.width = 200
 
@@ -1013,20 +1012,11 @@ class _PlotController(param.Parameterized):
             for name, value in values.items()
         }
 
-    def _show(
-        self, plotter: _Plotter, output: _PlotOutput, *, redraw: bool = False
-    ) -> None:
-        # Show a plot, keeping how it was made for redrawing and for code. A plot
-        # redrawn with other display options replaces the chart in place, so that the
-        # layout around it does not move while it updates.
-        shown = self.view.select(pn.pane.HoloViews) if redraw else []
-        if shown:
-            pane = cast(pn.pane.HoloViews, shown[0])
-            new = cast(pn.pane.HoloViews, output.view.select(pn.pane.HoloViews)[0])
-            pane.object = new.object
-            _style_plot_widgets(pane.widget_box)
-        else:
-            self.view.objects = [output.view]
+    def _show(self, plotter: _Plotter, output: _PlotOutput) -> None:
+        # Show a plot, keeping how it was made for redrawing and for code. The plot
+        # shown is swapped in one update, so that the layout around it does not
+        # collapse in between.
+        self.view.objects = [output.view]
         self._plotter = plotter
         self.plot_record = output.record
         self.display_status = ""
@@ -1062,7 +1052,7 @@ class _PlotController(param.Parameterized):
 
         def apply(output: _PlotOutput) -> None:
             if plotter is self._plotter:
-                self._show(plotter, output, redraw=True)
+                self._show(plotter, output)
 
         def fail(exc: Exception) -> None:
             if plotter is self._plotter:

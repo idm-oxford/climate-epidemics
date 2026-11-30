@@ -171,7 +171,9 @@ def test_checklist():
     # Boxes checked in the browser (e.g. by dragging) set the values, in order.
     boxes.selected = [2, 1]
     assert checklist.value == [1, 2]
-    boxes.param.trigger("selected")  # unchanged values are not set again
+    checklist.value = [2, 1]  # values set in code keep their order
+    assert boxes.selected == [1, 2]
+    assert checklist.value == [2, 1]
     checklist._toggle.clicks += 1
     assert checklist.value == [0, 1, 2]
     assert checklist._toggle.name == "Clear all realizations"
@@ -184,8 +186,13 @@ def test_checklist():
 def test_checklist_options():
     """Test labeled options, and values kept when the options change."""
     checklist = app_components.Checklist(
-        label="Scenarios", noun="pathways", options={"SSP1": "ssp1", "SSP2": "ssp2"}
+        label="Scenarios",
+        noun="pathways",
+        options={"SSP1": "ssp1", "SSP2": "ssp2"},
+        styles={"flex": "1 1 100%"},
     )
+    assert checklist._composite.styles["flex"] == "1 1 100%"
+    assert "border" in checklist._composite.styles
     assert checklist._boxes.labels == ["SSP1", "SSP2"]
     assert checklist._toggle.name == "Select all pathways"
     checklist.value = ["ssp2"]

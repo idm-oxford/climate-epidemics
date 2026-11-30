@@ -161,7 +161,7 @@ warn_redundant_casts = true
 warn_unused_configs = true
 
 [[tool.mypy.overrides]]
-module = ["geopy.*","intake.*","pooch.*","pymc.*","siphon.*","version_pioneer.*","xcdat.*"]
+module = ["geopy.*","h5py.*","intake.*","pooch.*","pymc.*","siphon.*","version_pioneer.*","xcdat.*"]
 follow_untyped_imports = true
 
 [[tool.mypy.overrides]]

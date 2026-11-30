@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 import numpy as np
 import numpy.testing as npt
-import panel as pn
 import pytest
 import xarray as xr
 import xarray.testing as xrt
@@ -654,20 +653,6 @@ def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     )
     dialog.close()
     assert not directory.exists()
-
-
-def test_choice_group_toggle():
-    """Test selecting and clearing every option of a choice group."""
-    realizations = pn.widgets.CheckBoxGroup(
-        label="Realizations", options=[0, 1, 2], value=[0]
-    )
-    toggle = retrieval._choice_group(realizations, "realizations")[0][2]
-    assert toggle.label == "Select all realizations"
-    toggle.clicks += 1
-    assert realizations.value == [0, 1, 2]
-    assert toggle.label == "Clear all realizations"
-    toggle.clicks += 1
-    assert realizations.value == []
 
 
 def test_request_validation(dialog):

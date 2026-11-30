@@ -548,6 +548,13 @@ class Checklist(CompositeWidget):
     _composite_type = pn.Column
 
     def __init__(self, **params: Any) -> None:
+        # Frame the list, keeping any other styles given.
+        params["styles"] = {
+            "border": "1px solid var(--climepi-line, #cadcf4)",
+            "border-radius": "8px",
+            "padding": "8px",
+            **params.get("styles", {}),
+        }
         super().__init__(**params)
         self._boxes = DragCheckboxes(margin=0, sizing_mode="stretch_width")
         self._toggle = pn.widgets.Button(
@@ -578,13 +585,6 @@ class Checklist(CompositeWidget):
                 styles={"max-height": "8.5rem", "overflow-y": "auto"},
             ),
         ]
-        self._composite.param.update(
-            styles={
-                "border": "1px solid var(--climepi-line, #cadcf4)",
-                "border-radius": "8px",
-                "padding": "8px",
-            }
-        )
         self._boxes.param.watch(self._select_boxes, "selected")
         self._update_options()
 
@@ -624,11 +624,12 @@ class Checklist(CompositeWidget):
         self._heading.object = html.escape(self.label or "")
 
     def _select_boxes(self, event: param.parameterized.Event) -> None:
-        # Take the values of the boxes checked in the browser.
+        # Take the values of the boxes checked in the browser, keeping the order of
+        # values set in code if they are the same.
         _, values = self._choices()
-        value = [values[index] for index in sorted(event.new)]
-        if value != self.value:
-            self.value = value
+        selected = sorted(event.new)
+        if selected != [i for i, value in enumerate(values) if value in self.value]:
+            self.value = [values[index] for index in selected]
 
     def _toggle_all(self, _event: Any = None) -> None:
         # Check every box, or clear them all if all are checked.

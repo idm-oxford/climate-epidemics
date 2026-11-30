@@ -64,14 +64,16 @@ The app reads the files where they are and does not copy or change them. Retriev
 local data stay available under **Climate data option** for the rest of the session.
 The hosted app offers the example datasets.
 
-In **Plot settings**, the scenario, model and realization of data with several of them
-can be selected individually, included together in the uncertainty interval of a time
-series (with an example trajectory), or plotted separately. For example, retrieving
-ARISE-SAI data for both scenarios and several realizations, and plotting scenarios
-separately, shows the internal variability for each scenario. Internal variability is
-estimated from a trend fitted to a single realization only for yearly data, since
-monthly and daily data vary with the seasons. **Advanced options** sets the uncertainty
-level of intervals and ensemble statistics. **Display options**, under a plot, change
+In **Plot settings**, tick the scenarios, models and realizations to plot (drag over
+the boxes to tick or clear several at once). Several of them can be shown together, in
+the uncertainty interval of a time series (with an example trajectory) or as an
+ensemble statistic on a map, or separately. For example, retrieving ARISE-SAI data for
+both scenarios and several realizations, and showing scenarios as separate lines, shows
+the internal variability for each scenario. For a single realization, internal
+variability is estimated from a trend fitted to yearly data with more than four years
+(monthly and daily data vary with the seasons). **Advanced options** sets the
+uncertainty level of intervals and ensemble statistics, and can turn off estimating
+internal variability from a trend. **Display options**, under a plot, change
 its colors (for maps, by default a range that leaves out Antarctica on the climate data
 tab, and the full range on the suitability tab), ocean and lake masks or axis range
 without generating it again.
