@@ -403,7 +403,9 @@ class TestController:
 
         # Test loading local files
 
-        controller._load_local_climate(lambda: ds1, "local.nc", LOCAL)
+        outcomes = []
+        controller._load_local_climate(lambda: ds1, "local.nc", LOCAL, outcomes.append)
+        assert outcomes == [None]  # the dialog is told the data are used
         assert controller.clim_data_option == "Local files"
         assert controller.clim_data_loaded
         assert controller.clim_data_status == "Data loaded: local.nc"
@@ -641,6 +643,13 @@ class TestController:
             == "Need to select a valid epidemiological model"
         )
 
+        # Data without a temperature variable are explained before running.
+        controller._get_epi_model()
+        controller._ds_clim = controller._ds_clim.rename(temperature="tas")
+        controller.param.trigger("epi_model_run_initiator")
+        assert not controller.epi_model_ran
+        assert controller.epi_model_status.startswith("Need temperature data")
+
         # Run cleanup on temp file
         controller.close()
 
@@ -676,7 +685,9 @@ class TestController:
                 tracked("example"), name="example", source=ExampleSource("example")
             )
             assert closed == ["first"]  # the retrieved data stay available
-            controller._load_local_climate(lambda: tracked("local"), "local.nc", LOCAL)
+            controller._load_local_climate(
+                lambda: tracked("local"), "local.nc", LOCAL, lambda _error: None
+            )
             assert closed == ["first", "example"]
             assert selector.objects == [
                 "Example dataset",
@@ -1043,7 +1054,9 @@ def test_controller_results_in_server(
         with pytest.raises(ValueError, match="Wait for the current operation"):
             controller._use_retrieved_climate(controller._ds_clim, "subset", RETRIEVED)
         with pytest.raises(ValueError, match="Wait for the current operation"):
-            controller._load_local_climate(lambda: controller._ds_clim, "local", LOCAL)
+            controller._load_local_climate(
+                lambda: controller._ds_clim, "local", LOCAL, lambda _error: None
+            )
         # A model result for previous settings is discarded.
         controller.epi_output_choice = "Suitability values"
         server_document.tick()
@@ -1070,3 +1083,27 @@ def test_epi_model_plot_view_without_model(_):
     controller = app_controller.Controller()
     controller._epi_model = None
     assert "Select a valid" in controller.epi_model_plot_view()[0].object
+
+
+def test_local_load_outcomes(server_document):
+    """Test that the local files dialog is told when data fail or are overtaken."""
+    controller = app_controller.Controller(enable_local_files=True)
+    outcomes = []
+    try:
+
+        def fail():
+            raise ValueError("unreadable")
+
+        controller._load_local_climate(fail, "bad.nc", LOCAL, outcomes.append)
+        server_document.tick()
+        assert str(outcomes.pop()) == "unreadable"
+
+        ds = generate_dataset(data_var="temperature", frequency="monthly")
+        controller._load_local_climate(lambda: ds, "late.nc", LOCAL, outcomes.append)
+        controller.clim_example_name = controller.param.clim_example_name.objects[-1]
+        controller._clim_revision += 1  # the selection changes while loading
+        server_document.tick()
+        assert str(outcomes.pop()) == "The climate data selection changed. Try again."
+        assert controller._ds_clim is None
+    finally:
+        controller.close()

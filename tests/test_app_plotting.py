@@ -187,6 +187,14 @@ def test_get_scope_dict_unusable_data():
     )
     with pytest.raises(ValueError, match="daily, monthly or yearly"):
         app_plotting._get_scope_dict(hourly)
+    weekly = ds.drop_vars("time_bnds").assign_coords(
+        time=xr.date_range("2000-01-01", periods=ds.sizes["time"], freq="7D")
+    )
+    with pytest.raises(ValueError, match="about every 7 days"):
+        app_plotting._get_scope_dict(weekly)
+    # Yearly data may skip years.
+    gappy = generate_dataset().isel(time=[0, 2])
+    assert app_plotting._get_scope_dict(gappy)["temporal"] == "yearly"
 
 
 class TestPlotter:

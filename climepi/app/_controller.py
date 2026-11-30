@@ -348,15 +348,19 @@ class Controller(param.Parameterized):
         name: str,
         source: ClimateSource,
         keep_as: str | None = None,
+        done: Callable[[Exception | None], None] | None = None,
     ) -> None:
         # Open climate data on a worker thread, then use it unless the selection
-        # changed meanwhile. Local data are kept under their option.
+        # changed meanwhile. Local data are kept under their option. If given, done is
+        # called with the error, or None, once the data are used or refused.
         revision = self._clim_revision
         self.clim_data_status = "Loading data..."
 
         def apply(ds_clim: xr.Dataset) -> None:
             if self._clim_revision != revision:
                 ds_clim.close()
+                if done is not None:
+                    done(ValueError("The climate data selection changed. Try again."))
                 return
             try:
                 self._set_climate_dataset(ds_clim, name=name, source=source)
@@ -365,10 +369,14 @@ class Controller(param.Parameterized):
                 raise
             if keep_as is not None:
                 self._keep_own_climate(keep_as, _OwnClimate(ds_clim, name, source))
+            if done is not None:
+                done(None)
 
         def fail(exc: Exception) -> None:
             if self._clim_revision == revision:
                 self.clim_data_status = f"Data load failed: {exc}"
+            if done is not None:
+                done(exc)
 
         self._task.run(open_dataset, apply, fail, discard=xr.Dataset.close)
 
@@ -406,13 +414,18 @@ class Controller(param.Parameterized):
         self._keep_own_climate(_RETRIEVED_DATA, _OwnClimate(dataset, name, source))
 
     def _load_local_climate(
-        self, open_dataset: Callable[[], xr.Dataset], name: str, source: ClimateSource
+        self,
+        open_dataset: Callable[[], xr.Dataset],
+        name: str,
+        source: ClimateSource,
+        done: Callable[[Exception | None], None],
     ) -> None:
-        # Open local files in the background, offering them as a climate data option.
+        # Open local files in the background, offering them as a climate data option,
+        # and report the outcome to the dialog.
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
         self._load_in_background(
-            open_dataset, name=name, source=source, keep_as=_LOCAL_DATA
+            open_dataset, name=name, source=source, keep_as=_LOCAL_DATA, done=done
         )
 
     def _keep_own_climate(self, option: str, own: _OwnClimate) -> None:
@@ -483,6 +496,12 @@ class Controller(param.Parameterized):
         epi_model = self._epi_model
         if epi_model is None:
             self.epi_model_status = "Need to select a valid epidemiological model"
+            return
+        if "temperature" not in ds_clim.data_vars:
+            self.epi_model_status = (
+                "Need temperature data: the climate data have no variable named "
+                "temperature (in °C)"
+            )
             return
         revision = self._epi_revision
         save_path = self._ds_epi_path

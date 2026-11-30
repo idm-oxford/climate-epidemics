@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+import contextlib
 import shutil
 import subprocess
 import sys
+import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -16,7 +18,7 @@ import panel as pn
 import param
 import xarray as xr
 
-from climepi.app._code import Call, assignment, literal_code
+from climepi.app._code import Call, Expression, assignment, literal_code
 from climepi.app._components import MODAL_CSS, StatusMessage
 from climepi.app._notebook import ClimateSource
 from climepi.climdata._utils import _drop_string_width_encodings
@@ -140,14 +142,14 @@ class CsvSource:
     columns : dict
         The columns read, mapped to the names of the coordinate ("time") and data
         variables ("temperature" and optionally "precipitation") made from them.
-    dayfirst : bool, optional
-        Whether dates such as 01/02/2001 are read with the day first. Default is
-        False.
+    date_options : dict, optional
+        Keyword arguments to :func:`pandas.to_datetime` reading the dates (e.g.
+        ``{"format": "%Y"}`` for years, or ``{"dayfirst": True}``).
     """
 
     path: str
     columns: dict[str, str] = field(hash=False)
-    dayfirst: bool = False
+    date_options: dict[str, Any] = field(default_factory=dict, hash=False)
 
     packages: ClassVar[tuple[str, ...]] = ("import pandas as pd", "import xarray as xr")
     modules: ClassVar[tuple[str, ...]] = ()
@@ -171,7 +173,11 @@ class CsvSource:
             The file and its columns.
         """
         columns: dict[str, str] = {}
-        for column in pd.read_csv(path, nrows=0).columns:
+        try:
+            header = pd.read_csv(path, nrows=0).columns
+        except pd.errors.EmptyDataError as exc:
+            raise ValueError(f"{path.name} is empty.") from exc
+        for column in header:
             name = str(column).strip().lower()
             name = "time" if name in _CSV_DATE_COLUMNS else name
             if name not in ("time", *_CSV_VARIABLES):
@@ -183,17 +189,9 @@ class CsvSource:
             raise ValueError(f"{path.name} needs a date column, named date or time.")
         if "temperature" not in columns.values():
             raise ValueError(f"{path.name} needs a temperature column.")
-        # Read dates such as 01/02/2001 month first, as pandas does, unless they
-        # only make sense day first (e.g. 13/01/2001).
         date_column = next(key for key, name in columns.items() if name == "time")
         dates = pd.read_csv(path, usecols=[date_column])[date_column]
-        for dayfirst in (False, True):
-            try:
-                pd.to_datetime(dates, dayfirst=dayfirst)
-            except (TypeError, ValueError):
-                continue
-            return cls(str(path), columns, dayfirst)
-        raise ValueError(f"Could not read the dates in {path.name}.")
+        return cls(str(path), columns, _date_options(dates, path.name))
 
     def open(self) -> xr.Dataset:
         """
@@ -207,7 +205,7 @@ class CsvSource:
         name = Path(self.path).name
         table = pd.read_csv(self.path, usecols=list(self.columns))
         table = table.rename(columns=self.columns)
-        table["time"] = pd.to_datetime(table["time"], dayfirst=self.dayfirst)
+        table["time"] = pd.to_datetime(table["time"], **self.date_options)
         if table["time"].duplicated().any():
             raise ValueError(f"{name} has more than one row for some dates.")
         for variable in self._variables:
@@ -234,8 +232,11 @@ class CsvSource:
                 if renames
                 else []
             ),
-            'table["time"] = pd.to_datetime(table["time"]'
-            + (", dayfirst=True)" if self.dayfirst else ")"),
+            assignment(
+                'table["time"]',
+                "pd",
+                Call("to_datetime", (Expression('table["time"]'),), self.date_options),
+            ),
             f'{target} = xr.Dataset.from_dataframe(table.set_index("time").sort_index())',
             f'{target}["time"].attrs = {{"long_name": "Time"}}',
             *(
@@ -250,6 +251,32 @@ class CsvSource:
     def _variables(self) -> list[str]:
         # Names of the data variables read (the columns other than the dates).
         return [name for name in self.columns.values() if name != "time"]
+
+
+def _date_options(dates: pd.Series, name: str) -> dict[str, Any]:
+    # Find how to read a CSV file's dates: whole numbers as years, ISO dates (e.g.
+    # 2001-02-28), or other dates (e.g. 28/02/2001) in whichever order of day and
+    # month makes sense. Refuse dates that make different sense in both orders.
+    if pd.api.types.is_integer_dtype(dates):
+        return {"format": "%Y"}
+    with contextlib.suppress(TypeError, ValueError):
+        pd.to_datetime(dates, format="ISO8601")
+        return {"format": "ISO8601"}
+    readings = []
+    orders: tuple[dict[str, Any], ...] = ({}, {"dayfirst": True})
+    for options in orders:
+        with contextlib.suppress(TypeError, ValueError), warnings.catch_warnings():
+            # Pandas warns when it reads each date separately, as it may here.
+            warnings.simplefilter("ignore", UserWarning)
+            readings.append((options, pd.to_datetime(dates, **options)))
+    if not readings:
+        raise ValueError(f"Could not read the dates in {name}.")
+    if len(readings) == 2 and not readings[0][1].equals(readings[1][1]):
+        raise ValueError(
+            f"The dates in {name} could be read day first or month first (e.g. "
+            "01/02/2001). Write them year first, such as 2001-02-01."
+        )
+    return readings[0][0]
 
 
 def _dialog_command(folders: bool) -> list[str]:
@@ -366,7 +393,15 @@ class LocalFiles(param.Parameterized):
 
     def __init__(
         self,
-        on_open: Callable[[Callable[[], xr.Dataset], str, ClimateSource], None],
+        on_open: Callable[
+            [
+                Callable[[], xr.Dataset],
+                str,
+                ClimateSource,
+                Callable[[Exception | None], None],
+            ],
+            None,
+        ],
         *,
         busy: Any = False,
         **params: Any,
@@ -495,13 +530,22 @@ class LocalFiles(param.Parameterized):
                 if len(paths) > 1:
                     raise ValueError("Open a CSV file on its own.")
                 csv = CsvSource.from_file(paths[0])
-                self._on_open(csv.open, paths[0].name, csv)
+                self._set_status("Opening the file...", "info")
+                self._on_open(csv.open, paths[0].name, csv, self._opened)
             else:
                 files = _netcdf_files(paths)
                 source = NetcdfSource(tuple(str(file) for file in files))
-                self._on_open(partial(open_netcdf, files), _data_name(paths), source)
+                self._set_status("Opening the files...", "info")
+                self._on_open(
+                    partial(open_netcdf, files), _data_name(paths), source, self._opened
+                )
         except (OSError, ValueError) as exc:
             self._set_status(str(exc), "warning")
+
+    def _opened(self, error: Exception | None) -> None:
+        # Close the dialog once the app uses the data, or explain why it cannot.
+        if error is not None:
+            self._set_status(f"Could not open the data: {error}", "warning")
             return
         self._set_status("", "neutral")
         self.modal.hide()

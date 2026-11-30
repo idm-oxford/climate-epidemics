@@ -26,9 +26,12 @@ def _run_async(coroutine):
 def dialog():
     """Return a local files dialog that records what it hands over."""
     received = []
-    result = local_files.LocalFiles(
-        lambda opener, name, source: received.append((opener, name, source))
-    )
+
+    def on_open(opener, name, source, done):
+        received.append((opener, name, source))
+        done(None)
+
+    result = local_files.LocalFiles(on_open)
     result.received = received
     return result
 
@@ -285,7 +288,7 @@ def test_local_files_typed_path(dialog, folder, monkeypatch):
 def test_local_files_refused():
     """Test that files the app cannot take now are explained in the dialog."""
 
-    def refuse(_opener, _name, _source):
+    def refuse(_opener, _name, _source, _done):
         raise ValueError("Wait for the current operation to finish and try again.")
 
     dialog = local_files.LocalFiles(refuse, busy=False)
@@ -343,20 +346,23 @@ def test_csv_source_temperature_only(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "dates,dayfirst,months",
+    "dates,options,months",
     [
-        (["01/02/2001", "02/02/2001"], False, [1, 2]),  # month first if possible
-        (["12/01/2001", "13/01/2001"], True, [1, 1]),  # day first otherwise
+        (["2001-02-01", "2001-03-01"], {"format": "ISO8601"}, [2, 3]),
+        (["12/01/2001", "13/01/2001"], {"dayfirst": True}, [1, 1]),
+        (["01/01/2001", "01/01/2002"], {}, [1, 1]),
+        (["1 Feb 2001", "1 Mar 2001"], {}, [2, 3]),
+        ([2001, 2002], {"format": "%Y"}, [1, 1]),
     ],
 )
-def test_csv_source_day_first(tmp_path, dates, dayfirst, months):
-    """Test reading dates month first, or day first if they only make sense so."""
+def test_csv_source_dates(tmp_path, dates, options, months):
+    """Test reading ISO dates, whole years, and other dates in a sensible order."""
     path = _write_csv(
         tmp_path / "t.csv",
         "date,temperature\n" + "".join(f"{date},1\n" for date in dates),
     )
     source = local_files.CsvSource.from_file(path)
-    assert source.dayfirst is dayfirst
+    assert source.date_options == options
     dataset = source.open()
     assert dataset.time.dt.month.values.tolist() == months
     namespace = {}
@@ -371,6 +377,11 @@ def test_csv_source_day_first(tmp_path, dates, dayfirst, months):
         ("date,precipitation\n2000-01-01,1\n", "needs a temperature column"),
         ("date,time,temperature\n2000,2000,1\n", "more than one time column"),
         ("date,temperature\nnot a date,1\n", "Could not read the dates in bad.csv"),
+        (
+            "date,temperature\n01/01/2001,1\n01/02/2001,2\n",
+            "could be read day first or month first",
+        ),
+        ("", "bad.csv is empty"),
     ],
 )
 def test_csv_source_columns_explained(tmp_path, text, match):
@@ -400,6 +411,22 @@ def test_csv_source_values_explained(tmp_path, text, match):
         local_files.CsvSource.from_file(path).open()
 
 
+def test_local_files_open_failure(tmp_path):
+    """Test that data the app cannot use are explained in the dialog, kept open."""
+
+    def on_open(_opener, _name, _source, done):
+        done(ValueError("Climate data must have a nonempty time coordinate."))
+
+    dialog = local_files.LocalFiles(on_open)
+    path = _write_csv(tmp_path / "t.csv", "date,temperature\n2001-01-01,1\n")
+    dialog.modal.show()
+    dialog._open([path])
+    assert dialog.modal.open
+    assert dialog._status.value == (
+        "Could not open the data: Climate data must have a nonempty time coordinate."
+    )
+
+
 def test_netcdf_source_code(folder):
     """Test the code opening NetCDF files, which gives the dataset the app opens."""
     path, ds = folder
@@ -421,7 +448,9 @@ def test_local_files_open_csv(dialog, tmp_path):
     dialog._open([path])
     [(opener, name, source)] = dialog.received
     assert name == "series.csv"
-    assert source == local_files.CsvSource(str(path), source.columns)
+    assert source == local_files.CsvSource(
+        str(path), source.columns, {"format": "ISO8601"}
+    )
     assert opener().temperature.values.tolist() == [1.0]
     dialog._open([tmp_path / "missing.csv"])
     assert "missing.csv" in dialog._status.value

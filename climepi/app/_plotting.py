@@ -119,6 +119,20 @@ def _get_scope_dict(ds_in: xr.Dataset) -> dict[str, str]:
     if temporal_scope_xcdat not in xcdat_freq_map:
         raise ValueError("Plotting requires daily, monthly or yearly data.")
     temporal_scope = xcdat_freq_map[temporal_scope_xcdat]
+    if ds_in.sizes["time"] > 1:
+        # Check the typical step, since, e.g., weekly data are inferred to be daily.
+        # Yearly data may skip years.
+        step = np.median(
+            np.diff(ds_in.time.values).astype("timedelta64[ns]")
+        ) / np.timedelta64(1, "D")
+        low, high = {"daily": (0.9, 1.1), "monthly": (27, 32), "yearly": (359, np.inf)}[
+            temporal_scope
+        ]
+        if not low <= step <= high:
+            raise ValueError(
+                "Plotting requires daily, monthly or yearly data, but these data are "
+                f"about every {step:.0f} days."
+            )
     spatial_scope = (
         "single"
         if all(coord.size == 1 for coord in spatial_coords)
