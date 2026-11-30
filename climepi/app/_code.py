@@ -167,46 +167,31 @@ class Call:
         str
             Code for the call, e.g. ``.sel(time=slice("2000", "2010"))``.
         """
-        arguments = [_value_code(arg, receiver) for arg in self.args] + [
-            f"{key}={_value_code(arg, receiver)}" for key, arg in self.kwargs.items()
-        ]
+        arguments = self._arguments(receiver)
         if self.method == "__getitem__":
             return "[" + ", ".join(arguments) + "]"
         return f".{self.method}(" + ", ".join(arguments) + ")"
 
+    def _arguments(self, receiver: str) -> list[str]:
+        # Code for each argument, positional then keyword.
+        return [_value_code(arg, receiver) for arg in self.args] + [
+            f"{key}={_value_code(arg, receiver)}" for key, arg in self.kwargs.items()
+        ]
 
-def _statement(target: str, operator: str, expression: str, arguments: str) -> str:
-    # Write an assignment, wrapping a call's arguments one per line if it is long.
-    line = f"{target} {operator} {expression}"
-    if len(line) <= _LINE_LENGTH or not arguments:
+
+def _statement(target: str, operator: str, receiver: str, calls: Sequence[Call]) -> str:
+    # Write an assignment of calls chained on an object, with the last call's
+    # arguments one per line if the line is long.
+    line = f"{target} {operator} {receiver}" + "".join(
+        call.code(receiver) for call in calls
+    )
+    # Indexing and calls without arguments are not wrapped.
+    arguments = calls[-1]._arguments(receiver) if calls else []
+    if len(line) <= _LINE_LENGTH or not arguments or calls[-1].method == "__getitem__":
         return line
-    start = line[: len(line) - len(arguments)]
-    inner = arguments[1:-1]
-    parts = _split_arguments(inner)
-    body = "".join(f"{_INDENT}{part},\n" for part in parts)
-    return f"{start}{arguments[0]}\n{body}{arguments[-1]}"
-
-
-def _split_arguments(text: str) -> list[str]:
-    # Split comma-separated arguments, ignoring commas in brackets or strings.
-    parts, depth, quote, current = [], 0, "", ""
-    for index, char in enumerate(text):
-        if quote:
-            if char == quote and text[index - 1] != "\\":
-                quote = ""
-        elif char in "\"'":
-            quote = char
-        elif char in "([{":
-            depth += 1
-        elif char in ")]}":
-            depth -= 1
-        elif char == "," and depth == 0:
-            parts.append(current.strip())
-            current = ""
-            continue
-        current += char
-    parts.append(current.strip())
-    return [part for part in parts if part]
+    head = receiver + "".join(call.code(receiver) for call in calls[:-1])
+    body = "".join(f"{_INDENT}{argument},\n" for argument in arguments)
+    return f"{target} {operator} {head}.{calls[-1].method}(\n{body})"
 
 
 def assignment(target: str, receiver: str, call: Call) -> str:
@@ -227,16 +212,7 @@ def assignment(target: str, receiver: str, call: Call) -> str:
     str
         The statement, with the arguments one per line if it is long.
     """
-    return _statement(target, "=", *_chain_code(receiver, [call]))
-
-
-def _chain_code(receiver: str, calls: Sequence[Call]) -> tuple[str, str]:
-    # Write calls chained on an object, returning the code and the last call's
-    # bracketed arguments (for wrapping).
-    code = receiver + "".join(call.code(receiver) for call in calls)
-    if not calls or calls[-1].method == "__getitem__":
-        return code, ""
-    return code, calls[-1].code(receiver)[len(calls[-1].method) + 1 :]
+    return _statement(target, "=", receiver, [call])
 
 
 @dataclass(frozen=True)
@@ -292,12 +268,10 @@ class PlotRecipe:
         """
         statements = []
         for index, layer in enumerate(self.layers):
-            expression, arguments = _chain_code(source, layer)
             operator = "=" if index == 0 else f"{self.combine}="
-            statements.append(_statement(target, operator, expression, arguments))
+            statements.append(_statement(target, operator, source, layer))
         if self.post:
-            expression, arguments = _chain_code(target, self.post)
-            statements.append(_statement(target, "=", expression, arguments))
+            statements.append(_statement(target, "=", target, self.post))
         return [*statements, target]
 
 
@@ -338,8 +312,7 @@ class PlotRecord:
         statements = []
         receiver = source
         for step in self.steps:
-            expression, arguments = _chain_code(receiver, [step])
-            statements.append(_statement(target, "=", expression, arguments))
+            statements.append(_statement(target, "=", receiver, [step]))
             receiver = target
         statements.extend(self.recipe.code(receiver, plot))
         return "\n".join(statements)
