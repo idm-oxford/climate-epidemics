@@ -198,20 +198,21 @@ class Controller(param.Parameterized):
             self.local_files = LocalFiles(
                 self._load_local_climate, busy=self._task.param.busy
             )
-        self._load_button = pn.widgets.Button(
-            label="Load data",
+        self.data_controls = self._build_controls()
+        self._get_epi_model()
+
+    def _action_button(self, label: str) -> pn.widgets.Button:
+        # A button starting an operation, unavailable while one runs.
+        return pn.widgets.Button(
+            label=label,
             color="primary",
             margin=(6, 0),
             sizing_mode="stretch_width",
             disabled=self._task.param.busy,
         )
-        self._run_button = pn.widgets.Button(
-            label="Run model",
-            color="primary",
-            margin=(6, 0),
-            sizing_mode="stretch_width",
-            disabled=self._task.param.busy,
-        )
+
+    def _build_controls(self) -> pn.Column:
+        # Lay out the sidebar's climate data, model and notebook sections.
         help_widget = {
             "widget_type": pn.widgets.StaticText,
             "label": "",
@@ -222,7 +223,7 @@ class Controller(param.Parameterized):
             "clim_data_option": {"label": "Climate data option"},
             "clim_example_name": {"label": "Example dataset"},
             "clim_example_doc": help_widget,
-            "clim_data_load_initiator": self._load_button,
+            "clim_data_load_initiator": self._action_button("Load data"),
         }
         model_widgets = {
             "epi_model_option": {"label": "Model option"},
@@ -231,7 +232,7 @@ class Controller(param.Parameterized):
             "epi_temperature_range": {"label": "Suitable temperature range (°C)"},
             "epi_output_choice": {"label": "Model output"},
             "suitability_threshold": {"label": "Suitability threshold"},
-            "epi_model_run_initiator": self._run_button,
+            "epi_model_run_initiator": self._action_button("Run model"),
         }
         climate_section = control_section(
             "Climate data", parameter_controls(self, clim_widgets)
@@ -252,7 +253,7 @@ class Controller(param.Parameterized):
                 sizing_mode="stretch_width",
             )
         )
-        self._notebook_button = pn.widgets.FileDownload(
+        notebook_button = pn.widgets.FileDownload(
             callback=self._notebook_file,
             filename="climepi_session.ipynb",
             label="Download notebook",
@@ -262,7 +263,7 @@ class Controller(param.Parameterized):
             margin=(6, 0),
             sizing_mode="stretch_width",
         )
-        self.data_controls = pn.Column(
+        return pn.Column(
             climate_section,
             control_section(
                 "Suitability model",
@@ -281,12 +282,11 @@ class Controller(param.Parameterized):
                     margin=(6, 0, 0, 0),
                     styles=CONTROL_HELP,
                 ),
-                self._notebook_button,
+                notebook_button,
             ),
             margin=0,
             sizing_mode="stretch_width",
         )
-        self._get_epi_model()
 
     @param.depends("_get_epi_model")
     def epi_model_plot_view(self) -> pn.Row:
