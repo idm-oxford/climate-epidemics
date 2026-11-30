@@ -24,23 +24,46 @@ application can also be run from the command line:
     (<ENV_NAME>) $ python -m climepi.app
 
 In the local app, select **Retrieve online data** to request data from any source
-supported by :func:`~climepi.climdata.get_climate_data`. Choose the frequency, years,
-and a point, place name, or bounding box. You can also select scenarios, models, and
-realizations where applicable. Use **Download NetCDF** to save the data, or **Use
-dataset in app** to plot them and run a model. When a place name is searched for, the
-app shows the address found so that you can check it is the intended place.
-Some requests can take several minutes and GLENS may need to download full source
-files before subsetting. If ISIMIP is still preparing a subset, the app links to the
-ISIMIP job so that you can check its progress and retrieve the same selection later.
+supported by :func:`~climepi.climdata.get_climate_data`. Choose the frequency, years
+(the years available for the selected scenarios and realizations are shown under the
+year fields), and a point, place name, or bounding box. You can also select scenarios,
+models, and realizations where applicable. Select **Find** next to a place name to see
+the address and coordinates found, with a link to a map, before retrieving data. While
+data are retrieved, the app shows each step with the time taken and, where it can be
+measured, how much of the step is done; select **Cancel** to stop at the next step.
+Use **Download NetCDF** to save the data, or **Use dataset in app** to plot them and
+run a model. Some requests can take several minutes and GLENS may need to download full
+source files before subsetting. If ISIMIP is still preparing a subset, the app links to
+the ISIMIP job so that you can check its progress and retrieve the same selection later.
 
 Select **Open local files** to open your own NetCDF files, such as data saved earlier
 with **Download NetCDF**. **Choose files** and **Choose folder** show your computer's
 file dialog, or you can enter the path of a file or folder instead. A folder contributes
 the NetCDF files directly inside it, and several files are combined into one dataset by
-their coordinates, for example one file per variable or period. The data need time,
-latitude and longitude coordinates. The app reads the files where they are and does not
-copy or change them. Retrieved and local data stay available under **Climate data
-option** for the rest of the session. The hosted app offers the example datasets.
+their coordinates, for example one file per variable or period. The data need a time
+coordinate, and latitude and longitude coordinates for maps. You can also open a CSV
+file with a time series for one place: a column of dates named ``date`` or ``time`` (in
+any format pandas can read, ideally year-month-day such as 2001-02-28), a
+``temperature`` column in °C and, optionally, a ``precipitation`` column in mm/day.
+The app reads the files where they are and does not copy or change them. Retrieved and
+local data stay available under **Climate data option** for the rest of the session.
+The hosted app offers the example datasets.
+
+In **Plot settings**, the scenario, model and realization of data with several of them
+can be selected individually, included together in the uncertainty interval of a time
+series (with an example trajectory), or plotted separately. For example, retrieving
+ARISE-SAI data for both scenarios and several realizations, and plotting scenarios
+separately, shows the internal variability for each scenario. Internal variability is
+estimated from a trend fitted to a single realization only for yearly data, since
+monthly and daily data vary with the seasons. **Advanced options** sets the uncertainty
+level of intervals and ensemble statistics. **Display options**, under a plot, change
+its colors (for maps, by default a range that leaves out Antarctica on the climate data
+tab, and the full range on the suitability tab), ocean and lake masks or axis range
+without generating it again.
+
+Select **Download notebook** to download a Jupyter notebook with the code for the
+climate data, plots, suitability model and model run in your session, so that you can
+reproduce and extend them in Python.
 
 The application uses `Dask <https://docs.dask.org/en/latest/>`_ to lazily operate on
 climate data and parallelize computations. By default, the application will use the
