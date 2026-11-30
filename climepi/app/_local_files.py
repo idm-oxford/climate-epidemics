@@ -140,10 +140,14 @@ class CsvSource:
     columns : dict
         The columns read, mapped to the names of the coordinate ("time") and data
         variables ("temperature" and optionally "precipitation") made from them.
+    dayfirst : bool, optional
+        Whether dates such as 01/02/2001 are read with the day first. Default is
+        False.
     """
 
     path: str
     columns: dict[str, str] = field(hash=False)
+    dayfirst: bool = False
 
     packages: ClassVar[tuple[str, ...]] = ("import pandas as pd", "import xarray as xr")
     modules: ClassVar[tuple[str, ...]] = ()
@@ -179,7 +183,17 @@ class CsvSource:
             raise ValueError(f"{path.name} needs a date column, named date or time.")
         if "temperature" not in columns.values():
             raise ValueError(f"{path.name} needs a temperature column.")
-        return cls(str(path), columns)
+        # Read dates such as 01/02/2001 month first, as pandas does, unless they
+        # only make sense day first (e.g. 13/01/2001).
+        date_column = next(key for key, name in columns.items() if name == "time")
+        dates = pd.read_csv(path, usecols=[date_column])[date_column]
+        for dayfirst in (False, True):
+            try:
+                pd.to_datetime(dates, dayfirst=dayfirst)
+            except (TypeError, ValueError):
+                continue
+            return cls(str(path), columns, dayfirst)
+        raise ValueError(f"Could not read the dates in {path.name}.")
 
     def open(self) -> xr.Dataset:
         """
@@ -193,16 +207,14 @@ class CsvSource:
         name = Path(self.path).name
         table = pd.read_csv(self.path, usecols=list(self.columns))
         table = table.rename(columns=self.columns)
-        try:
-            table["time"] = pd.to_datetime(table["time"])
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Could not read the dates in {name}.") from exc
+        table["time"] = pd.to_datetime(table["time"], dayfirst=self.dayfirst)
         if table["time"].duplicated().any():
             raise ValueError(f"{name} has more than one row for some dates.")
         for variable in self._variables:
             if not pd.api.types.is_numeric_dtype(table[variable]):
                 raise ValueError(f"The {variable} values in {name} must be numbers.")
         dataset = xr.Dataset.from_dataframe(table.set_index("time").sort_index())
+        dataset["time"].attrs = {"long_name": "Time"}
         for variable in self._variables:
             dataset[variable].attrs = dict(_CSV_VARIABLES[variable])
         return dataset
@@ -210,11 +222,22 @@ class CsvSource:
     def code(self, target: str) -> str:
         """Write code reading the time series, as `open` does."""
         read = Call("read_csv", (self.path,), {"usecols": list(self.columns)})
+        renames = {key: name for key, name in self.columns.items() if key != name}
         lines = [
             assignment("table", "pd", read),
-            f"table = table.rename(columns={literal_code(self.columns)})",
-            'table["time"] = pd.to_datetime(table["time"])',
+            *(
+                [
+                    assignment(
+                        "table", "table", Call("rename", kwargs={"columns": renames})
+                    )
+                ]
+                if renames
+                else []
+            ),
+            'table["time"] = pd.to_datetime(table["time"]'
+            + (", dayfirst=True)" if self.dayfirst else ")"),
             f'{target} = xr.Dataset.from_dataframe(table.set_index("time").sort_index())',
+            f'{target}["time"].attrs = {{"long_name": "Time"}}',
             *(
                 f"{target}[{literal_code(variable)}].attrs = "
                 f"{literal_code(_CSV_VARIABLES[variable])}"
@@ -383,7 +406,8 @@ class LocalFiles(param.Parameterized):
                 "maps.\n\n"
                 "Or choose a CSV (.csv) file with a time series for one place: a "
                 "column of dates named **date** or **time** (in any format pandas "
-                "can read), a **temperature** column in °C and, optionally, a "
+                "can read, ideally year-month-day such as 2001-02-28), a "
+                "**temperature** column in °C and, optionally, a "
                 "**precipitation** column in mm/day. Other columns are ignored.\n\n"
                 "The app reads the files where they are, so nothing is copied or "
                 "changed. Files saved with **Retrieve online data** can be opened here."
@@ -444,7 +468,9 @@ class LocalFiles(param.Parameterized):
         # Open the file or folder at the path entered, as copied from a file manager.
         text = (self._path.value_input or "").strip().strip("\"'")
         if not text:
-            self._set_status("Enter the path of a NetCDF or CSV file, or a folder.", "warning")
+            self._set_status(
+                "Enter the path of a NetCDF or CSV file, or a folder.", "warning"
+            )
             return
         self._open([Path(text).expanduser().absolute()])
 

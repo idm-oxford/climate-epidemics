@@ -379,8 +379,7 @@ class TestPlotter:
         if expected in ("direct", "polyfit"):
             index = methods.index("climepi.ensemble_stats")
             assert plotter.steps[index].kwargs == {
-                "uncertainty_level": 90,
-                "internal_variability_method": expected,
+                "internal_variability_method": expected
             }
             assert plotter.steps[index + 1].kwargs == {"stat": stat}
         else:
@@ -464,6 +463,17 @@ class TestPlotter:
         else:
             assert labels <= _labels(plot)
         _check_code(ds, plotter, output)
+
+    def test_uncertainty_level(self):
+        """Test that an uncertainty level other than 90% is passed on."""
+        ds = _yearly({"realization": 1}).climepi.sel_geo("SCG")
+        plotter, output = _plot(ds, location_string="", uncertainty_level=80)
+        band = output.record.recipe.layers[0][-1]
+        assert band.kwargs["uncertainty_level"] == 80
+        _check_code(ds, plotter, output)
+        grid = _yearly({"realization": 1})
+        plotter, _ = _plot(grid, plot_type="map", uncertainty_level=50)
+        assert plotter.steps[-3].kwargs["uncertainty_level"] == 50
 
     def test_time_series_line_styles(self):
         """Test that a few separate groups have their own line styles and labels."""

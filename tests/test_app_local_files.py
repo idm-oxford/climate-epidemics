@@ -343,15 +343,38 @@ def test_csv_source_temperature_only(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "dates,dayfirst,months",
+    [
+        (["01/02/2001", "02/02/2001"], False, [1, 2]),  # month first if possible
+        (["12/01/2001", "13/01/2001"], True, [1, 1]),  # day first otherwise
+    ],
+)
+def test_csv_source_day_first(tmp_path, dates, dayfirst, months):
+    """Test reading dates month first, or day first if they only make sense so."""
+    path = _write_csv(
+        tmp_path / "t.csv",
+        "date,temperature\n" + "".join(f"{date},1\n" for date in dates),
+    )
+    source = local_files.CsvSource.from_file(path)
+    assert source.dayfirst is dayfirst
+    dataset = source.open()
+    assert dataset.time.dt.month.values.tolist() == months
+    namespace = {}
+    exec("import pandas as pd\nimport xarray as xr\n" + source.code("ds"), namespace)
+    xrt.assert_identical(namespace["ds"], dataset)
+
+
+@pytest.mark.parametrize(
     "text,match",
     [
         ("temperature\n1\n", "needs a date column, named date or time"),
         ("date,precipitation\n2000-01-01,1\n", "needs a temperature column"),
         ("date,time,temperature\n2000,2000,1\n", "more than one time column"),
+        ("date,temperature\nnot a date,1\n", "Could not read the dates in bad.csv"),
     ],
 )
 def test_csv_source_columns_explained(tmp_path, text, match):
-    """Test that missing or repeated columns are explained."""
+    """Test that missing or repeated columns, and unreadable dates, are explained."""
     path = _write_csv(tmp_path / "bad.csv", text)
     with pytest.raises(ValueError, match=match):
         local_files.CsvSource.from_file(path)
@@ -360,7 +383,6 @@ def test_csv_source_columns_explained(tmp_path, text, match):
 @pytest.mark.parametrize(
     "text,match",
     [
-        ("date,temperature\nnot a date,1\n", "Could not read the dates in bad.csv"),
         (
             "date,temperature\n2000-01-01,1\n2000-01-01,2\n",
             "more than one row for some dates",
@@ -372,7 +394,7 @@ def test_csv_source_columns_explained(tmp_path, text, match):
     ],
 )
 def test_csv_source_values_explained(tmp_path, text, match):
-    """Test that unreadable dates, repeated dates and non-numbers are explained."""
+    """Test that repeated dates and values that are not numbers are explained."""
     path = _write_csv(tmp_path / "bad.csv", text)
     with pytest.raises(ValueError, match=match):
         local_files.CsvSource.from_file(path).open()

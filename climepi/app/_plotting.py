@@ -40,6 +40,7 @@ _POOLED_LABELS = {
 }
 _SEPARATE_LABEL = "All – plot separately"
 _ENSEMBLE_STATS = ["mean", "std", "var", "lower", "upper"]
+_DEFAULT_UNCERTAINTY_LEVEL = 90
 _DIFFERENCE = "difference between years"
 # Groups plotted separately are told apart by line style if there are this few.
 _LINE_STYLES = ("solid", "dashed", "dotted", "dashdot")
@@ -319,8 +320,8 @@ class _Plotter:
         if "realization" in self._pooled or self._method == "polyfit":
             self._call(
                 "climepi.ensemble_stats",
-                uncertainty_level=self._settings["uncertainty_level"],
                 internal_variability_method=self._method,
+                **self._uncertainty_level(),
             )
             self._call("sel", stat=stat)
         elif stat != "mean":
@@ -330,6 +331,13 @@ class _Plotter:
             )
         elif "realization" in self._ds.dims:
             self._call("squeeze", "realization", drop=True)
+
+    def _uncertainty_level(self) -> dict[str, Any]:
+        # The uncertainty level argument, unless it is climepi's default.
+        level = self._settings["uncertainty_level"]
+        return (
+            {} if level == _DEFAULT_UNCERTAINTY_LEVEL else {"uncertainty_level": level}
+        )
 
     def _groups(self) -> list[dict[str, Any]]:
         # Combinations of the values of the dimensions plotted separately.
@@ -395,7 +403,7 @@ class _Plotter:
             baseline = self._group_style(group, style, "Mean", few) if group else {}
             band = {
                 "internal_variability_method": self._method,
-                "uncertainty_level": self._settings["uncertainty_level"],
+                **self._uncertainty_level(),
             }
             if baseline:
                 band["kwargs_baseline"] = baseline
@@ -533,7 +541,9 @@ class _PlotController(param.Parameterized):
     ensemble_stat = param.ObjectSelector(
         default="mean", objects=_ENSEMBLE_STATS, precedence=1
     )
-    uncertainty_level = param.Integer(default=90, bounds=(50, 99), precedence=1)
+    uncertainty_level = param.Integer(
+        default=_DEFAULT_UNCERTAINTY_LEVEL, bounds=(50, 99), precedence=1
+    )
     plot_initiator = param.Event(precedence=1)
     plot_generated = param.Boolean(default=False, precedence=-1)
     plot_generating = param.Boolean(default=False, precedence=-1)
