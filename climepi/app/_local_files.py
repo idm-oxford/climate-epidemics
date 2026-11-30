@@ -248,6 +248,7 @@ class CsvSource:
 
     @property
     def _variables(self) -> list[str]:
+        # Names of the data variables read (the columns other than the dates).
         return [name for name in self.columns.values() if name != "time"]
 
 
@@ -443,6 +444,7 @@ class LocalFiles(param.Parameterized):
         )
 
     def _set_status(self, message: str, tone: str) -> None:
+        # Show a message in the dialog, in a tone given by its kind.
         self._status.param.update(value=message, tone=tone)
 
     async def _choose_files(self, _event: Any = None) -> None:

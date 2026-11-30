@@ -161,6 +161,7 @@ def get_logger(name: str) -> logging.Logger:
 
 
 def _setup_dask(dask_distributed: bool) -> None:
+    # Connect to a Dask local cluster if requested.
     logger = get_logger(name="setup")
     if dask_distributed:
         try:
@@ -186,6 +187,7 @@ def _session(
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
 ):
+    # Create a session's controller and page, and clean up when it ends.
     get_logger(name="session").info("Session created")
     controller = Controller(
         clim_dataset_example_base_dir=clim_dataset_example_base_dir,
@@ -214,6 +216,7 @@ def _session(
 
 
 def _cleanup_session(session_id: str) -> None:
+    # Close a session's controller, if it is still open.
     controller = pn.state.cache.get("controllers", {}).pop(session_id, None)
     if controller is None:
         return
@@ -230,10 +233,12 @@ def _cleanup_session(session_id: str) -> None:
 def _session_destroyed(
     session_context: bokeh.application.application.SessionContext,
 ) -> None:
+    # Close the controller of a session that has ended.
     _cleanup_session(session_id=session_context.id)
 
 
 def _shutdown() -> None:
+    # Close all sessions and the Dask client when the app stops.
     logger = get_logger(name="stop")
     logger.info("Cleaning up sessions")
     session_ids = list(pn.state.cache.get("controllers", {}).keys())
@@ -255,9 +260,11 @@ def _set_shutdown(
     server: pn.io.threads.StoppableThread, threaded: Literal[True]
 ) -> None: ...
 def _set_shutdown(server, threaded):
+    # Close the sessions when the server stops or the process is interrupted.
     original_stop = server.stop
 
     def _stop():
+        # Close the sessions before stopping the server.
         if not threaded or server.is_alive():
             _shutdown()
         return original_stop()
@@ -276,6 +283,7 @@ def _set_shutdown(server, threaded):
 def _extend_signal_handler(
     original_handler: Any, extension: Callable[[], None]
 ) -> Callable[[Any, Any], None]:
+    # Run an extra function on a signal, then the original handler.
     def new_handler(signum, frame):
         try:
             extension()

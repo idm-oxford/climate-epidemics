@@ -69,6 +69,7 @@ def _get_epi_model_func(
     example_name: str | None = None,
     temperature_range: tuple[float, float] | None = None,
 ) -> epimod.SuitabilityModel:
+    # Get an example model, or one suitable in a temperature range.
     if example_name is not None and temperature_range is None:
         # Get the example model.
         epi_model = epimod.get_example_model(example_name)
@@ -115,6 +116,7 @@ def _remove(path: pathlib.Path) -> None:
 def _compute_to_file_reopen(
     ds_in: xr.Dataset, save_path: str | os.PathLike
 ) -> xr.Dataset:
+    # Write a dataset to a file and open it again lazily, so that it is computed once.
     chunks = dict(ds_in.chunksizes)
     ds_in.to_netcdf(save_path, engine="h5netcdf", compute=False).compute()
     return xr.open_dataset(save_path, engine="h5netcdf", chunks=chunks)
@@ -322,6 +324,7 @@ class Controller(param.Parameterized):
 
     @param.depends("clim_data_load_initiator", watch=True)
     def _load_clim_data(self) -> None:
+        # Load the example dataset, or use the retrieved or local data, selected.
         if self.clim_data_loaded or self._task.busy:
             return
         if self.clim_data_option != _EXAMPLE_DATA:
@@ -396,6 +399,7 @@ class Controller(param.Parameterized):
     def _use_retrieved_climate(
         self, dataset: xr.Dataset, name: str, source: ClimateSource
     ) -> None:
+        # Use data retrieved online, offering them as a climate data option.
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
         self._set_climate_dataset(dataset, name=name, source=source)
@@ -404,6 +408,7 @@ class Controller(param.Parameterized):
     def _load_local_climate(
         self, open_dataset: Callable[[], xr.Dataset], name: str, source: ClimateSource
     ) -> None:
+        # Open local files in the background, offering them as a climate data option.
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
         self._load_in_background(
@@ -435,6 +440,7 @@ class Controller(param.Parameterized):
         "epi_model_option", "epi_example_name", "epi_temperature_range", watch=True
     )
     def _get_epi_model(self) -> None:
+        # Get the suitability model selected, and what it is for notebooks.
         self._epi_model = None
         if self.epi_model_option == "Example model":
             example_name = self.epi_example_name
@@ -467,6 +473,7 @@ class Controller(param.Parameterized):
 
     @param.depends("epi_model_run_initiator", watch=True)
     def _run_epi_model(self) -> None:
+        # Run the suitability model on the climate data in the background.
         if self.epi_model_ran or self._task.busy:
             return
         ds_clim = self._ds_clim
@@ -539,6 +546,7 @@ class Controller(param.Parameterized):
         return io.BytesIO(notebook.encode("utf-8"))
 
     def _clear_epi_output(self) -> None:
+        # Close and remove the model output shown, and forget its run.
         self._epi_run = None
         if self._ds_epi is not None:
             self._ds_epi.close()
@@ -648,6 +656,7 @@ class Controller(param.Parameterized):
         self._task.close(self._cleanup_datasets)
 
     def _cleanup_datasets(self) -> None:
+        # Close the session's datasets and remove its temporary files.
         try:
             self._clear_epi_output()
             # Closing an xarray dataset twice is harmless if both refer to one.

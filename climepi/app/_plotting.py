@@ -257,6 +257,7 @@ class _Plotter:
         self.steps.append(call)
 
     def _select_location(self) -> None:
+        # Select the location plotted, geocoding a typed name, unless mapping.
         spatial = self._scope["spatial"]
         if self.plot_type == "map" or spatial == "single":
             return
@@ -274,6 +275,7 @@ class _Plotter:
         self._call("climepi.sel_geo", name, lon=point.longitude, lat=point.latitude)
 
     def _select_years(self) -> None:
+        # Select the years plotted, or the two years compared.
         start, end = self._settings["year_range"]
         if self._settings["temporal_scope"] != _DIFFERENCE:
             self._call("sel", time=slice(str(start), str(end)))
@@ -287,6 +289,7 @@ class _Plotter:
         self._call("isel", time=Call("time.dt.year.isin", ([start, end],)))
 
     def _average_in_time(self) -> None:
+        # Average to the temporal resolution plotted, or difference two years.
         temporal_scope = self._settings["temporal_scope"]
         base = self._scope["temporal"]
         averages = {
@@ -353,6 +356,7 @@ class _Plotter:
         ]
 
     def _time_series_recipe(self, display: dict[str, Any]) -> PlotRecipe:
+        # Draw uncertainty bands, means and example trajectories, or lines, over time.
         ylim = (display["y_min"], display["y_max"])
         post = [Call("opts", kwargs={"ylim": ylim})] if ylim != (None, None) else []
         if self._ds.sizes.get("time", 0) == 1:
@@ -445,6 +449,7 @@ class _Plotter:
 
     @staticmethod
     def _select_group(group: dict[str, Any]) -> list[Call]:
+        # Select one group of the dimensions plotted separately.
         return [Call("sel", kwargs=group)] if group else []
 
     @staticmethod
@@ -459,6 +464,7 @@ class _Plotter:
         return {"label": label, "line_dash": style}
 
     def _map_recipe(self, display: dict[str, Any]) -> PlotRecipe:
+        # Draw a map with the color range, colormap and masks chosen.
         kwargs: dict[str, Any] = {}
         difference = self._settings["temporal_scope"] == _DIFFERENCE
         color_range = display["color_range"]
@@ -504,6 +510,7 @@ class _Plotter:
         return (low, high) if low < high else None
 
     def _variance_recipe(self, _display: dict[str, Any]) -> PlotRecipe:
+        # Draw the variance decomposition, in absolute terms and as fractions.
         if self._ds.sizes.get("time", 0) == 1:
             raise ValueError(
                 "Variance decomposition needs at least two timestamps. "
@@ -708,6 +715,7 @@ class _PlotController(param.Parameterized):
         )
 
     def _initialize_params(self) -> None:
+        # Set the choices and defaults of the settings for a new dataset.
         ds_base = self._ds_base
         scope = self._scope_dict_base
         assert ds_base is not None and scope is not None
@@ -745,6 +753,7 @@ class _PlotController(param.Parameterized):
         self._update_precedence()
 
     def _set_choices(self, name: str, choices: list[Any], default: Any = None) -> None:
+        # Set a selector's choices, and its default (the first unless given).
         selector = self.param[name]
         selector.objects = choices
         selector.default = choices[0] if default is None else default
@@ -774,6 +783,7 @@ class _PlotController(param.Parameterized):
 
     @param.depends("plot_initiator", watch=True)
     def _update_view(self) -> None:
+        # Generate a plot in the background with the settings chosen.
         ds_base = self._ds_base
         if self.plot_generated or self._task.busy or ds_base is None:
             return
@@ -815,6 +825,7 @@ class _PlotController(param.Parameterized):
         self._task.run(partial(_get_view_func, plotter, self._display()), apply, fail)
 
     def _display(self) -> dict[str, Any]:
+        # The display options chosen.
         return {name: getattr(self, name) for name in _DISPLAY_OPTIONS}
 
     def _show(self, plotter: _Plotter, output: _PlotOutput) -> None:
@@ -827,6 +838,7 @@ class _PlotController(param.Parameterized):
         self._update_display_precedence()
 
     def _clear_view(self) -> None:
+        # Remove the plot shown, and how it was made.
         self.view.clear()
         self._plotter = None
         self.plot_record = None
@@ -876,6 +888,7 @@ class _PlotController(param.Parameterized):
 
     @param.depends("plot_type", watch=True)
     def _update_variable_param_choices(self) -> None:
+        # Offer the difference between years for maps of several years only.
         selector = self.param.temporal_scope
         years = self.param.year_range.bounds
         if self.plot_type == "map" and years is not None and years[0] != years[1]:
@@ -890,6 +903,7 @@ class _PlotController(param.Parameterized):
 
     @param.depends("plot_type", "realization", watch=True)
     def _update_precedence(self) -> None:
+        # Show the settings that apply to the plot type and realization chosen.
         scope = self._scope_dict_base
         assert scope is not None
         grid_series = scope["spatial"] == "grid" and self.plot_type != "map"

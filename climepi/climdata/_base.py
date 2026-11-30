@@ -303,8 +303,8 @@ def get_climate_data_file_names(
 
 
 def _data_getter_classes() -> dict[str, type[ClimateDataGetter]]:
-    # Map each supported data source to its data getter class, in the order sources
-    # are presented in the app.
+    # Map each supported data source to its data getter class, in the order the
+    # sources are listed to users.
     return {
         "lens2": LENS2DataGetter,
         "arise": ARISEDataGetter,

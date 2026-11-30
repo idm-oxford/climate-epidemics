@@ -161,6 +161,7 @@ def _source_details(source: type[ClimateDataGetter]) -> _SourceDetails:
 
 
 def _source_information(source: type[ClimateDataGetter]) -> str:
+    # Describe a data source, linking to its website.
     details = _source_details(source)
     if not details.url:
         return details.description
@@ -168,6 +169,7 @@ def _source_information(source: type[ClimateDataGetter]) -> str:
 
 
 def _row(*items: Any) -> pn.FlexBox:
+    # Lay out fields side by side, stacking them on narrow dialogs.
     for item in items:
         item.param.update(sizing_mode="stretch_width", styles={**item.styles, **_FIELD})
     return pn.FlexBox(*items, gap="0 0.75rem", sizing_mode="stretch_width")
@@ -176,6 +178,7 @@ def _row(*items: Any) -> pn.FlexBox:
 def _choice_group(
     widget: pn.widgets.CheckBoxGroup, noun: str, *, wide: bool = False
 ) -> pn.Column:
+    # Frame a group of checkboxes, with a button selecting or clearing them all.
     toggle = pn.widgets.Button(
         variant="outline", color="primary", margin=0, height=28, width=172
     )
@@ -311,6 +314,8 @@ class _RetrievalProgress:
 def _prepare_download(
     request: _SubsetRequest, progress: _RetrievalProgress
 ) -> RetrievedFile:
+    # Retrieve a subset and save it as one NetCDF file, reporting progress. Runs in a
+    # worker thread.
     subset = request.subset.copy()
     address = ""
     if request.place:
@@ -676,11 +681,13 @@ class ClimateDownload:
 
     @staticmethod
     def _coordinate(label: str, bound: float) -> pn.widgets.FloatInput:
+        # A field for a longitude or latitude within plus or minus the bound.
         return pn.widgets.FloatInput(
             label=label, start=-bound, end=bound, value=None, step=0.25, width=175
         )
 
     def _update_source(self, *_events) -> None:
+        # Show the choices of the data source selected, selecting the first of each.
         source = self._sources[self._source.value]
         self._source_info.object = _source_information(source)
         scenarios = [*source.available_scenarios, *source.optional_scenarios]
@@ -692,6 +699,7 @@ class ClimateDownload:
         self._update_years(reset=True)
 
     def _update_years(self, *_events, reset: bool = False) -> None:
+        # Limit the years to those available for the selection, and say which they are.
         minimum, maximum = self._sources[self._source.value].year_limits(
             self._scenarios.value,
             self._realizations.value,
@@ -714,6 +722,7 @@ class ClimateDownload:
         self._end.param.update(start=minimum, end=maximum, value=last)
 
     def _update_save_to(self, *_events) -> None:
+        # Show the folder fields when saving to a folder.
         self._folder_fields.visible = self._save_to.value == "folder"
 
     async def _choose_save_folder(self, _event=None) -> None:
@@ -734,12 +743,14 @@ class ClimateDownload:
             self._folder.value = str(folders[0])
 
     def _update_geometry(self, *_events) -> None:
+        # Show the fields for the kind of area selected.
         self._point_fields.visible = self._geometry.value == "point"
         self._place_fields.visible = self._geometry.value == "place"
         self._box_fields.visible = self._geometry.value == "box"
 
     @staticmethod
     def _coordinate_value(field: pn.widgets.FloatInput) -> float:
+        # Return a coordinate entered, or explain why it is invalid.
         value = field.value
         start, end = field.start, field.end
         assert start is not None and end is not None
@@ -750,6 +761,7 @@ class ClimateDownload:
         return value
 
     def _request(self) -> _SubsetRequest:
+        # Return the request entered, or explain why it is incomplete or invalid.
         source = self._sources[self._source.value]
         start, end = self._start.value, self._end.value
         scenarios = self._scenarios.value
@@ -812,9 +824,11 @@ class ClimateDownload:
         return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
     def _set_status(self, message: str, kind: str) -> None:
+        # Show a message in the dialog, in a tone given by its kind.
         self._status.param.update(value=message, tone=kind)
 
     def _set_working(self, working: bool) -> None:
+        # Lock the controls while retrieving, and show the progress and Cancel.
         self._working = working
         for widget in (*self._inputs, self._prepare, self._use, self._choose_folder):
             widget.disabled = working
@@ -824,6 +838,7 @@ class ClimateDownload:
         self._progress_bar.param.update(visible=working, value=-1)
 
     def _clear_result(self, _event=None) -> None:
+        # Stop offering a retrieved file once the selection changes.
         if self._result is not None:
             self._result.retire()
             self._result = None
@@ -833,6 +848,7 @@ class ClimateDownload:
             self._status.param.update(value="", tone="neutral")
 
     async def _retrieve(self, _event=None) -> None:
+        # Retrieve the data requested in a worker thread, showing its progress.
         if self._working or self._closed:
             return
         try:
@@ -935,6 +951,7 @@ class ClimateDownload:
             self._show_progress(self._progress)
 
     def _use_result(self, _event=None) -> None:
+        # Use the retrieved data in the app, explaining if they cannot be used.
         if self._result is None or self._working or self._closed:
             return
         dataset = None

@@ -345,6 +345,7 @@ class PlaceFinder(CompositeWidget):
         self._show("")
 
     def _show(self, message: str) -> None:
+        # Show a message under the name, or nothing if it is empty.
         self._result.object = message
         self._result.visible = bool(message)
 
