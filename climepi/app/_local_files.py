@@ -292,8 +292,20 @@ def _dialog_command(folders: bool) -> list[str]:
     ]
 
 
-def _choose_paths(folders: bool) -> list[Path]:
-    # Wait for the user to choose files or folders, returning none if cancelled.
+def choose_paths(folders: bool) -> list[Path]:
+    """
+    Show the system's dialog for choosing files or folders, and wait for a choice.
+
+    Parameters
+    ----------
+    folders : bool
+        Whether to choose folders rather than files.
+
+    Returns
+    -------
+    list of pathlib.Path
+        The paths chosen (none if the dialog was cancelled).
+    """
     result = subprocess.run(
         _dialog_command(folders),
         capture_output=True,
@@ -449,7 +461,7 @@ class LocalFiles(param.Parameterized):
             "Choose in the file dialog, which may open behind this window.", "info"
         )
         try:
-            paths = await asyncio.to_thread(_choose_paths, folders)
+            paths = await asyncio.to_thread(choose_paths, folders)
         except OSError:
             self._set_status(
                 "The app could not show a file dialog on this computer. Enter a "

@@ -410,7 +410,7 @@ def test_open_local_files(port, page, tmp_path):
     with (
         # The system's file dialog cannot be driven from the browser.
         patch(
-            "climepi.app._local_files._choose_paths", return_value=[folder]
+            "climepi.app._local_files.choose_paths", return_value=[folder]
         ) as mock_choose_paths,
         _run_threaded_app(page, port=port, enable_local_files=True),
     ):

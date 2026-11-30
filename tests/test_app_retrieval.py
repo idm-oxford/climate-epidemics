@@ -16,6 +16,7 @@ import tornado.httpserver
 import tornado.testing
 import tornado.web
 import xarray as xr
+import xarray.testing as xrt
 
 from climepi.app import _retrieval as retrieval
 from climepi.climdata._data_getter_class import ClimateDataGetter
@@ -272,21 +273,171 @@ def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
     assert not dialog._actions.visible
 
 
-def test_oversized_subset_is_refused(dialog, monkeypatch):
-    """A request above the size limit reports the size instead of writing it."""
-    monkeypatch.setattr(retrieval, "_MAX_SUBSET_BYTES", 8)
+def _small_lens2(monkeypatch):
+    # Make LENS2 retrievals give a small dataset without contacting the source.
     monkeypatch.setattr(
         retrieval._base.LENS2DataGetter,
         "get_data",
         lambda self, *, download: xr.Dataset({"temperature": ("time", [1.0, 2.0])}),
     )
-    dialog._longitude.value = 1
-    dialog._latitude.value = 52
+
+
+def test_subset_too_large_for_disk(dialog, monkeypatch):
+    """A selection larger than the free disk space is refused before it is saved."""
+    _small_lens2(monkeypatch)
+    monkeypatch.setattr(
+        retrieval.shutil, "disk_usage", lambda _path: SimpleNamespace(free=8)
+    )
+    dialog._longitude.value, dialog._latitude.value = 1, 52
     _run_async(dialog._retrieve())
-    assert "above the 0 GB limit" in dialog._status.value
+    assert dialog._status.value.startswith("This selection is about 0 MB, more than")
+    assert "free for temporary files" in dialog._status.value
     assert dialog._status.tone == "warning"
     assert dialog._result is None
     assert not dialog._actions.visible
+
+
+@pytest.mark.parametrize("answer", ["continue", "cancel"])
+def test_large_subset_waits_for_user(dialog, monkeypatch, answer):
+    """A large selection waits for the user to continue or cancel before saving."""
+    _small_lens2(monkeypatch)
+    monkeypatch.setattr(retrieval, "_LARGE_SUBSET_BYTES", 8)
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+
+    async def retrieve():
+        task = asyncio.create_task(dialog._retrieve())
+        for _ in range(100):
+            await asyncio.sleep(0.1)
+            if dialog._continue.visible:
+                break
+        assert dialog._status.value.startswith("This selection is about 0 MB")
+        assert dialog._status.tone == "warning"
+        assert not dialog._progress_bar.visible
+        if answer == "continue":
+            dialog._continue.clicks += 1
+        else:
+            dialog._cancel.clicks += 1
+        assert not dialog._continue.visible
+        await task
+
+    _run_async(retrieve())
+    if answer == "continue":
+        assert dialog._status.value == (
+            "Climate data ready. Plots of data this large may be slow."
+        )
+        assert dialog._result.large
+    else:
+        assert dialog._status.value == "Retrieval cancelled."
+        assert dialog._result is None
+
+
+def test_save_to_folder(dialog, monkeypatch, tmp_path):
+    """Data saved to a folder are named uniquely, used in place and kept."""
+    _small_lens2(monkeypatch)
+    (tmp_path / "climepi-lens2-monthly-2020-2024.nc").write_text("earlier data")
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    assert not dialog._folder_fields.visible
+    dialog._save_to.value = "folder"
+    assert dialog._folder_fields.visible
+    dialog._folder.value = f' "{tmp_path}" '
+    _run_async(dialog._retrieve())
+    path = tmp_path / "climepi-lens2-monthly-2020-2024-2.nc"
+    assert dialog._status.value == f"Climate data saved to {path}."
+    assert dialog._result.path == path
+    assert dialog._result.directory is None
+    assert dialog._result.token not in retrieval._DOWNLOADS
+    assert not dialog._download.visible
+    assert sorted(child.name for child in tmp_path.iterdir()) == [
+        "climepi-lens2-monthly-2020-2024-2.nc",
+        "climepi-lens2-monthly-2020-2024.nc",
+    ]
+    received = []
+    dialog._on_loaded = lambda dataset, name, source: received.append(dataset)
+    dialog._use_result()
+    xrt.assert_identical(
+        received[0].compute(), xr.Dataset({"temperature": ("time", [1.0, 2.0])})
+    )
+    received[0].close()
+    dialog.close()
+    assert path.exists()  # kept after the session
+
+
+def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path):
+    """A retrieval that fails while saving to a folder leaves no partial file."""
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("Connection lost")
+
+    _small_lens2(monkeypatch)
+    monkeypatch.setattr(retrieval, "_compute_with_progress", fail)
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    dialog._save_to.value = "folder"
+    dialog._folder.value = str(tmp_path)
+    _run_async(dialog._retrieve())
+    assert dialog._status.tone == "danger"
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "folder,message",
+    [("  ", "Enter or choose a folder"), ("missing", "There is no folder at")],
+)
+def test_save_folder_validation(dialog, monkeypatch, tmp_path, folder, message):
+    """Test that a missing or empty folder is explained before retrieving."""
+    monkeypatch.chdir(tmp_path)
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    dialog._save_to.value = "folder"
+    dialog._folder.value = folder
+    with pytest.raises(ValueError, match=message):
+        dialog._request()
+
+
+def test_choose_save_folder(dialog, tmp_path):
+    """Test choosing a folder in the system's dialog, or explaining if none shows."""
+    with patch.object(retrieval, "choose_paths", return_value=[tmp_path]) as choose:
+        _run_async(dialog._choose_save_folder())
+    choose.assert_called_once_with(True)
+    assert dialog._folder.value == str(tmp_path)
+    with patch.object(retrieval, "choose_paths", return_value=[]):
+        _run_async(dialog._choose_save_folder())
+    assert dialog._folder.value == str(tmp_path)
+    with patch.object(retrieval, "choose_paths", side_effect=FileNotFoundError):
+        _run_async(dialog._choose_save_folder())
+    assert dialog._status.value.startswith("The app could not show a folder dialog")
+
+
+@pytest.mark.parametrize(
+    "size,text", [(5 * 1024**2, "5 MB"), (3 * 1024**3 // 2, "1.5 GB")]
+)
+def test_size_text(size, text):
+    """Test writing sizes in megabytes, or gigabytes from 1 GB."""
+    assert retrieval._size_text(size) == text
+
+
+def test_retrieval_progress_confirm():
+    """Test waiting for the user to continue, or stopping if the user cancels."""
+    progress = retrieval._RetrievalProgress()
+    progress.agree()  # nothing waiting
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        waiting = executor.submit(progress.confirm, "Continue?")
+        for _ in range(100):
+            if progress.question:
+                break
+            threading.Event().wait(0.01)
+        assert progress.question == "Continue?"
+        progress.agree()
+        waiting.result(timeout=10)
+        assert progress.question is None
+        waiting = executor.submit(progress.confirm, "Continue again?")
+        for _ in range(100):
+            if progress.question:
+                break
+            threading.Event().wait(0.01)
+        progress.cancel()
+        with pytest.raises(retrieval._RetrievalCancelled):
+            waiting.result(timeout=10)
+    with pytest.raises(retrieval._RetrievalCancelled):
+        progress.confirm("Too late?")
 
 
 def test_use_result_explains_rejected_subset(dialog, monkeypatch):
@@ -320,7 +471,7 @@ def test_download_handler_streams_until_retired():
     directory = TemporaryDirectory()
     path = Path(directory.name) / "subset.nc"
     path.write_bytes(bytes(range(256)) * 5000)  # larger than one streamed piece
-    result = retrieval._Download(directory, path, "subset")
+    result = retrieval._Download(path, "subset", directory=directory)
     route = rf"/{retrieval.DOWNLOAD_ROUTE}/([\w-]+)"
 
     async def fetch():
@@ -350,7 +501,7 @@ def test_download_open_file_failure_releases_file():
     """A file that cannot be opened does not keep its directory in use."""
     directory = TemporaryDirectory()
     path = Path(directory.name) / "subset.nc"
-    result = retrieval._Download(directory, path, "subset")
+    result = retrieval._Download(path, "subset", directory=directory)
     with pytest.raises(FileNotFoundError):
         result.open_file()
     result.retire()
@@ -554,7 +705,7 @@ def test_open_dataset_failure_releases_file(tmp_path):
         {"time_bnds": (("time", "bnds"), [[time[0], time[1]]] * 2)},
         coords={"time": time},
     ).to_netcdf(path)
-    result = retrieval._Download(directory, path, "subset")
+    result = retrieval._Download(path, "subset", directory=directory)
     with (
         patch.object(xr.DataArray, "load", side_effect=OSError("unreadable")),
         pytest.raises(OSError, match="unreadable"),

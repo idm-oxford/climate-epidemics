@@ -1,6 +1,7 @@
 """Climate data retrieval and NetCDF export for local app sessions."""
 
 import asyncio
+import contextlib
 import logging
 import secrets
 import shutil
@@ -9,7 +10,7 @@ from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, BinaryIO, Callable, Literal, NamedTuple, cast
 
 import panel as pn
@@ -24,7 +25,7 @@ from climepi.app._components import (
     PlaceFinder,
     StatusMessage,
 )
-from climepi.app._local_files import open_netcdf
+from climepi.app._local_files import choose_paths, open_netcdf
 from climepi.app._notebook import ClimateSource, RetrievedSource
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
@@ -32,9 +33,8 @@ from climepi.climdata._isimip import SubsetPendingError
 from climepi.climdata._utils import _compute_with_progress
 
 _LOG = logging.getLogger(__name__)
-# Refuse subsets larger than this before writing them, so an over-broad request
-# cannot fill the disk or stall the session.
-_MAX_SUBSET_BYTES = 2 * 1024**3
+# Retrieving larger subsets than this waits for the user to confirm it.
+_LARGE_SUBSET_BYTES = 2 * 1024**3
 # Seconds between updates of a retrieval's progress in the dialog.
 _PROGRESS_INTERVAL = 0.5
 # Retrieved files are served from this route (see DownloadHandler and run_app).
@@ -42,6 +42,10 @@ DOWNLOAD_ROUTE = "climepi_download"
 _NO_COMMON_YEARS = (
     "The selected scenarios have no years in common. Retrieve them separately."
 )
+_SAVE_PLACES = {
+    "Temporary file (removed when the session ends)": "temporary",
+    "Folder on this computer": "folder",
+}
 _FREQUENCIES = {"Daily": "daily", "Monthly": "monthly", "Yearly": "yearly"}
 _GEOMETRIES = {
     "Point by coordinates": "point",
@@ -228,6 +232,8 @@ class _SubsetRequest:
     frequency: Literal["daily", "monthly", "yearly"]
     subset: SubsetPartial
     place: str | None = None
+    # Folder to save the data in, or None to keep them for the session only.
+    folder: Path | None = None
 
     @property
     def name(self) -> str:
@@ -252,6 +258,9 @@ class _RetrievalProgress:
         self._step: tuple[str, float | None] = ("Starting the retrieval...", None)
         self._cancelled = False
         self._start = time.monotonic()
+        # A question waiting for the user to continue, and the event answering it.
+        self._question: str | None = None
+        self._answered = Event()
 
     def report(self, message: str, fraction: float | None = None) -> None:
         """Record the current step, or stop the retrieval if it has been cancelled."""
@@ -260,10 +269,36 @@ class _RetrievalProgress:
                 raise _RetrievalCancelled
             self._step = (message, fraction)
 
+    def confirm(self, question: str) -> None:
+        """Wait for the user to continue, or stop the retrieval if it is cancelled."""
+        with self._lock:
+            if self._cancelled:
+                raise _RetrievalCancelled
+            self._question = question
+            self._answered.clear()
+        self._answered.wait()
+        with self._lock:
+            if self._cancelled:
+                raise _RetrievalCancelled
+
+    @property
+    def question(self) -> str | None:
+        """Return the question waiting for an answer, if any."""
+        with self._lock:
+            return self._question
+
+    def agree(self) -> None:
+        """Continue a retrieval waiting for the user."""
+        with self._lock:
+            self._question = None
+        self._answered.set()
+
     def cancel(self) -> None:
         """Stop the retrieval when it next reports its progress."""
         with self._lock:
             self._cancelled = True
+            self._question = None
+        self._answered.set()
 
     def summary(self) -> tuple[str, float | None]:
         """Return the current step with the time elapsed, and the fraction done."""
@@ -281,15 +316,22 @@ _DOWNLOADS: dict[str, "_Download"] = {}
 
 @dataclass
 class _Download:
-    """A retrieved file, removed once it is retired and nothing is reading it."""
+    """
+    A retrieved file.
 
-    directory: TemporaryDirectory[str]
+    A file in a temporary directory is offered for download, and removed once it is
+    retired and nothing is reading it. A file saved to a folder is kept.
+    """
+
     path: Path
     name: str
     # How the file was retrieved, so that the retrieval can be repeated in code.
     source: RetrievedSource | None = None
     # Full address found for a place name, if one was searched for.
     address: str = ""
+    directory: TemporaryDirectory[str] | None = None
+    # Whether the data are large enough that the user was asked before saving them.
+    large: bool = False
     _users: int = 0
     _retired: bool = False
     # Session cleanup may close datasets on a worker thread.
@@ -297,7 +339,8 @@ class _Download:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
 
     def __post_init__(self) -> None:
-        _DOWNLOADS[self.token] = self
+        if self.directory is not None:
+            _DOWNLOADS[self.token] = self
 
     @property
     def url(self) -> str:
@@ -336,7 +379,7 @@ class _Download:
         with self._lock:
             self._users += users
             self._retired = self._retired or retire
-            if self._retired and not self._users:
+            if self._retired and not self._users and self.directory is not None:
                 self.directory.cleanup()
 
 
@@ -387,12 +430,19 @@ def _prepare_download(
     # rather than hide why the retrieval stopped.
     directory = TemporaryDirectory(prefix="climepi-subset-", ignore_cleanup_errors=True)
     years = subset["years"]
-    filename = f"climepi-{request.source.data_source}-{request.frequency}-{years[0]}"
+    stem = f"climepi-{request.source.data_source}-{request.frequency}-{years[0]}"
     if len(years) > 1:
-        filename += f"-{years[-1]}"
-    path = Path(directory.name) / f"{filename}.nc"
+        stem += f"-{years[-1]}"
+    if request.folder is None:
+        path = writing = Path(directory.name) / f"{stem}.nc"
+        place = "for temporary files"
+    else:
+        # Write to a hidden file, and name it only once it is complete.
+        path = _available_path(request.folder, stem)
+        writing = path.with_name(f".{path.name}.part")
+        place = f"in {request.folder}"
     try:
-        source_dir = path.parent / "source"
+        source_dir = Path(directory.name) / "source"
         getter = _base._get_data_getter(
             cast(_base.ClimateDataSource, request.source.data_source),
             frequency=request.frequency,
@@ -404,12 +454,7 @@ def _prepare_download(
         with getter.get_data(download=not getter.remote_open_possible) as data:
             if any(data.sizes.get(axis, 1) == 0 for axis in ("time", "lat", "lon")):
                 raise _SubsetUnavailable("The selected years or area contain no data.")
-            if data.nbytes > _MAX_SUBSET_BYTES:
-                raise _SubsetUnavailable(
-                    f"This selection is about {data.nbytes / 1024**3:.1f} GB, above "
-                    f"the {_MAX_SUBSET_BYTES / 1024**3:.0f} GB limit. Choose fewer "
-                    "years or realizations, or a smaller area."
-                )
+            large = _check_size(data.nbytes, writing.parent, place, progress)
             if request.place:
                 # Match sel_geo, which records the address found for a place name.
                 data["location"].attrs["geocoded_address"] = address
@@ -423,16 +468,67 @@ def _prepare_download(
             # Stop a cancelled retrieval before the file is created.
             progress.report(step)
             _compute_with_progress(
-                data.to_netcdf(path, engine="h5netcdf", compute=False),
+                data.to_netcdf(writing, engine="h5netcdf", compute=False),
                 lambda fraction: progress.report(step, fraction),
             )
-        if source_dir.exists():
-            shutil.rmtree(source_dir)
+        if request.folder is not None:
+            writing.replace(path)
+        shutil.rmtree(source_dir, ignore_errors=True)
     except BaseException:
+        if request.folder is not None:
+            with contextlib.suppress(OSError):
+                writing.unlink(missing_ok=True)
         directory.cleanup()
         raise
+    if request.folder is not None:
+        directory.cleanup()
     source = RetrievedSource(request.source.data_source, request.frequency, subset)
-    return _Download(directory, path, request.name, source, address)
+    return _Download(
+        path,
+        request.name,
+        source,
+        address,
+        directory=directory if request.folder is None else None,
+        large=large,
+    )
+
+
+def _available_path(folder: Path, stem: str) -> Path:
+    # A path in a folder for a new NetCDF file, numbered if the name is taken.
+    path = folder / f"{stem}.nc"
+    number = 2
+    while path.exists():
+        path = folder / f"{stem}-{number}.nc"
+        number += 1
+    return path
+
+
+def _size_text(size: float) -> str:
+    # Write a number of bytes in megabytes, or gigabytes from 1 GB.
+    if size < 1024**3:
+        return f"{size / 1024**2:.0f} MB"
+    return f"{size / 1024**3:.1f} GB"
+
+
+def _check_size(
+    size: int, folder: Path, place: str, progress: _RetrievalProgress
+) -> bool:
+    # Refuse data that would not fit in the folder, and ask before saving large data.
+    # Return whether the data are large.
+    free = shutil.disk_usage(folder).free
+    if size > free:
+        raise _SubsetUnavailable(
+            f"This selection is about {_size_text(size)}, more than the "
+            f"{_size_text(free)} free {place}. Choose fewer years or realizations, "
+            "or a smaller area."
+        )
+    if size <= _LARGE_SUBSET_BYTES:
+        return False
+    progress.confirm(
+        f"This selection is about {_size_text(size)}, so retrieving it, saving it and "
+        "plotting it in the app may be slow. Continue?"
+    )
+    return True
 
 
 class ClimateDownload:
@@ -474,6 +570,26 @@ class ClimateDownload:
         self._east = self._coordinate("East longitude (°)", 180)
         self._south = self._coordinate("South latitude (°)", 90)
         self._north = self._coordinate("North latitude (°)", 90)
+        self._save_to = pn.widgets.Select(
+            label="Save to", options=_SAVE_PLACES, sizing_mode="stretch_width"
+        )
+        self._folder = pn.widgets.TextInput(
+            label="Folder",
+            placeholder="Path of a folder on this computer",
+            margin=(5, 8, 5, 10),
+            sizing_mode="stretch_width",
+        )
+        self._choose_folder = pn.widgets.Button(
+            label="Choose folder",
+            icon="folder",
+            color="primary",
+            variant="outline",
+            align="end",
+            on_click=self._choose_save_folder,
+        )
+        self._folder_fields = pn.Row(
+            self._folder, self._choose_folder, margin=0, sizing_mode="stretch_width"
+        )
         self._point_fields = _row(self._latitude, self._longitude)
         self._place_fields = pn.Column(
             self._place,
@@ -505,6 +621,8 @@ class ClimateDownload:
             self._east,
             self._south,
             self._north,
+            self._save_to,
+            self._folder,
         )
         self._source_info = pn.pane.Markdown(
             margin=(0, 5), styles=CONTROL_HELP, sizing_mode="stretch_width"
@@ -521,6 +639,12 @@ class ClimateDownload:
             color="primary",
             icon="cloud-download",
             on_click=self._retrieve,
+        )
+        self._continue = pn.widgets.Button(
+            label="Continue",
+            color="primary",
+            visible=False,
+            on_click=self._continue_retrieval,
         )
         self._cancel = pn.widgets.Button(
             label="Cancel",
@@ -542,7 +666,7 @@ class ClimateDownload:
         # A link to DownloadHandler streams the file, where Panel's FileDownload
         # would send it through the session's websocket and keep it in memory.
         self._download = pn.pane.HTML(
-            "", margin=(5, 5), stylesheets=[_DOWNLOAD_LINK_CSS]
+            "", margin=(5, 5), visible=False, stylesheets=[_DOWNLOAD_LINK_CSS]
         )
         self._use = pn.widgets.Button(
             label="Use dataset in app",
@@ -574,8 +698,10 @@ class ClimateDownload:
             self._point_fields,
             self._place_fields,
             self._box_fields,
+            self._save_to,
+            self._folder_fields,
             pn.Column(
-                pn.FlexBox(self._prepare, self._cancel, gap="0.75rem"),
+                pn.FlexBox(self._prepare, self._continue, self._cancel, gap="0.75rem"),
                 self._progress_bar,
                 self._status,
                 self._actions,
@@ -600,7 +726,9 @@ class ClimateDownload:
                 widget.stylesheets = [*widget.stylesheets, LOCKED_FIELD_CSS]
         self._update_source()
         self._update_geometry()
+        self._update_save_to()
         self._source.param.watch(self._update_source, "value")
+        self._save_to.param.watch(self._update_save_to, "value")
         self._scenarios.param.watch(self._update_years, "value")
         self._realizations.param.watch(self._update_years, "value")
         self._geometry.param.watch(self._update_geometry, "value")
@@ -645,6 +773,23 @@ class ClimateDownload:
             last = max(min(self._end.value or minimum, maximum), minimum)
         self._start.param.update(start=minimum, end=maximum, value=first)
         self._end.param.update(start=minimum, end=maximum, value=last)
+
+    def _update_save_to(self, *_events) -> None:
+        self._folder_fields.visible = self._save_to.value == "folder"
+
+    async def _choose_save_folder(self, _event=None) -> None:
+        # Fill in a folder chosen in the system's dialog.
+        try:
+            folders = await asyncio.to_thread(choose_paths, True)
+        except OSError:
+            self._set_status(
+                "The app could not show a folder dialog on this computer. Enter a "
+                "path instead.",
+                "warning",
+            )
+            return
+        if folders:
+            self._folder.value = str(folders[0])
 
     def _update_geometry(self, *_events) -> None:
         self._point_fields.visible = self._geometry.value == "point"
@@ -709,16 +854,25 @@ class ClimateDownload:
                 place = (self._place.value or "").strip()
                 if not place:
                     raise ValueError("Enter a place name.")
-        return _SubsetRequest(source, self._frequency.value, subset, place)
+        folder = None
+        if self._save_to.value == "folder":
+            text = (self._folder.value or "").strip().strip("\"'")
+            if not text:
+                raise ValueError("Enter or choose a folder to save the data in.")
+            folder = Path(text).expanduser().absolute()
+            if not folder.is_dir():
+                raise ValueError(f"There is no folder at {folder}.")
+        return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
     def _set_status(self, message: str, kind: str) -> None:
         self._status.param.update(value=message, tone=kind)
 
     def _set_working(self, working: bool) -> None:
         self._working = working
-        for widget in (*self._inputs, self._prepare, self._use):
+        for widget in (*self._inputs, self._prepare, self._use, self._choose_folder):
             widget.disabled = working
         self._prepare.loading = working
+        self._continue.visible = False
         self._cancel.param.update(visible=working, disabled=False)
         self._progress_bar.param.update(visible=working, value=-1)
 
@@ -728,6 +882,7 @@ class ClimateDownload:
             self._result = None
             self._download.object = ""
             self._actions.visible = False
+            self._download.visible = False
             self._status.param.update(value="", tone="neutral")
 
     async def _retrieve(self, _event=None) -> None:
@@ -753,14 +908,23 @@ class ClimateDownload:
                 result.retire()
                 return
             self._result = result
-            self._download.object = (
-                f'<a href="{result.url}" download="{result.path.name}">'
-                f"{_DOWNLOAD_ICON}Download NetCDF</a>"
-            )
+            if result.directory is None:
+                notes = [f"Climate data saved to {result.path}."]
+            else:
+                # Offer a copy of data kept only for the session.
+                self._download.object = (
+                    f'<a href="{result.url}" download="{result.path.name}">'
+                    f"{_DOWNLOAD_ICON}Download NetCDF</a>"
+                )
+                self._download.visible = True
+                notes = ["Climate data ready."]
+            if result.address:
+                notes.append(f"Location found: {result.address}.")
+            if result.large:
+                notes.append("Plots of data this large may be slow.")
             self._filename.object = result.name
             self._actions.visible = True
-            found = f" Location found: {result.address}." if result.address else ""
-            self._set_status(f"Climate data ready.{found}", "success")
+            self._set_status(" ".join(notes), "success")
         except _RetrievalCancelled:
             if not self._closed:
                 self._set_status("Retrieval cancelled.", "neutral")
@@ -789,11 +953,24 @@ class ClimateDownload:
                 self._set_working(False)
 
     def _show_progress(self, progress: _RetrievalProgress) -> None:
-        # Show the current step of a retrieval, with the time elapsed and a bar.
+        # Show the current step of a retrieval, with the time elapsed and a bar, or a
+        # question the retrieval is waiting on.
+        question = progress.question
+        self._continue.visible = question is not None
+        self._progress_bar.visible = question is None
+        if question is not None:
+            self._set_status(question, "warning")
+            return
         message, fraction = progress.summary()
         self._set_status(message, "info")
         # Animate the bar until some progress is measured.
         self._progress_bar.value = round(100 * fraction) if fraction else -1
+
+    def _continue_retrieval(self, _event=None) -> None:
+        # Let a retrieval waiting for the user continue.
+        if self._progress is not None:
+            self._progress.agree()
+            self._show_progress(self._progress)
 
     def _cancel_retrieval(self, _event=None) -> None:
         # Stop the retrieval at its next step, keeping the controls locked until then.

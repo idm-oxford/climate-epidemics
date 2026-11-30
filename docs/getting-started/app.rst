@@ -31,9 +31,13 @@ models, and realizations where applicable. Select **Find** next to a place name 
 the address and coordinates found, with a link to a map, before retrieving data. While
 data are retrieved, the app shows each step with the time taken and, where it can be
 measured, how much of the step is done; select **Cancel** to stop at the next step.
-Use **Download NetCDF** to save the data, or **Use dataset in app** to plot them and
-run a model. Some requests can take several minutes and GLENS may need to download full
-source files before subsetting. If ISIMIP is still preparing a subset, the app links to
+Under **Save to**, choose whether to keep the data in a temporary file, removed when the
+session ends (use **Download NetCDF** afterwards to save a copy), or to save them in a
+folder on your computer, where they are kept and used in place. Selections larger than
+2 GB wait for you to select **Continue** before they are saved, and selections larger
+than the free disk space are refused. Select **Use dataset in app** to plot the data
+and run a model. Some requests can take several minutes and GLENS may need to download
+full source files before subsetting. If ISIMIP is still preparing a subset, the app links to
 the ISIMIP job so that you can check its progress and retrieve the same selection later.
 
 Select **Open local files** to open your own NetCDF files, such as data saved earlier

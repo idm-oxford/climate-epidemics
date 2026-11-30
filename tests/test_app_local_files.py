@@ -150,7 +150,7 @@ def test_choose_paths():
     """Test that the paths printed by the file dialog are returned."""
     with patch.object(local_files.subprocess, "run", autospec=True) as mock_run:
         mock_run.return_value.stdout = "/data/a.nc\n/my data/b.nc\n\n"
-        paths = local_files._choose_paths(True)
+        paths = local_files.choose_paths(True)
     assert paths == [Path("/data/a.nc"), Path("/my data/b.nc")]
     mock_run.assert_called_once_with(
         local_files._dialog_command(True),
@@ -207,7 +207,7 @@ def test_local_files_choose_folder(dialog, folder):
         return [path]
 
     dialog.modal.show()
-    with patch.object(local_files, "_choose_paths", side_effect=choose):
+    with patch.object(local_files, "choose_paths", side_effect=choose):
         _run_async(dialog._choose_folders())
     assert during == [(True, True, True)]
     assert not dialog.choosing
@@ -233,13 +233,13 @@ def test_local_files_choose_files(dialog, folder):
     """Test that files chosen in the file dialog are opened, or nothing if none."""
     path, _ds = folder
     files = [path / "temperature.nc", path / "precipitation.nc"]
-    with patch.object(local_files, "_choose_paths", return_value=[]) as mock_choose:
+    with patch.object(local_files, "choose_paths", return_value=[]) as mock_choose:
         _run_async(dialog._choose_files())
     mock_choose.assert_called_once_with(False)
     assert dialog._status.value == ""
     assert not dialog.received
 
-    with patch.object(local_files, "_choose_paths", return_value=files):
+    with patch.object(local_files, "choose_paths", return_value=files):
         _run_async(dialog._choose_files())
     [(_opener, name, _source)] = dialog.received
     assert name == "temperature.nc and precipitation.nc"
@@ -248,7 +248,7 @@ def test_local_files_choose_files(dialog, folder):
 def test_local_files_no_dialog(dialog):
     """Test that the dialog suggests entering a path if no file dialog shows."""
     with patch.object(
-        local_files, "_choose_paths", side_effect=FileNotFoundError("zenity")
+        local_files, "choose_paths", side_effect=FileNotFoundError("zenity")
     ):
         _run_async(dialog._choose_files())
     assert not dialog.choosing
