@@ -81,7 +81,7 @@ def test_status_message_tone():
 )
 def test_format_point(latitude, longitude, expected):
     """Test writing coordinates in degrees north/south and east/west."""
-    assert app_components._format_point(latitude, longitude) == expected
+    assert app_components.format_point(latitude, longitude) == expected
 
 
 def _type_place(finder, name):

@@ -273,11 +273,19 @@ def control_section(title: str, *controls: Any, **layout: Any) -> pn.Column:
     )
 
 
-def _format_point(latitude: float, longitude: float) -> str:
-    # Write coordinates in degrees north/south and east/west, e.g. "51.75° N, 1.26° W".
-    north_south = "N" if latitude >= 0 else "S"
-    east_west = "E" if longitude >= 0 else "W"
-    return f"{abs(latitude):.2f}° {north_south}, {abs(longitude):.2f}° {east_west}"
+def format_latitude(latitude: float) -> str:
+    """Write a latitude in degrees north or south, e.g. "51.75° N"."""
+    return f"{abs(latitude):.2f}° {'N' if latitude >= 0 else 'S'}"
+
+
+def format_longitude(longitude: float) -> str:
+    """Write a longitude in degrees east or west, e.g. "1.26° W"."""
+    return f"{abs(longitude):.2f}° {'E' if longitude >= 0 else 'W'}"
+
+
+def format_point(latitude: float, longitude: float) -> str:
+    """Write a point's coordinates, e.g. "51.75° N, 1.26° W"."""
+    return f"{format_latitude(latitude)}, {format_longitude(longitude)}"
 
 
 class PlaceFinder(CompositeWidget):
@@ -372,7 +380,7 @@ class PlaceFinder(CompositeWidget):
             )
             message = (
                 f"Found: {html.escape(point.address)} "
-                f"({_format_point(latitude, longitude)}) · "
+                f"({format_point(latitude, longitude)}) · "
                 f'<a href="{url}" target="_blank" rel="noopener">View on map</a>'
             )
         finally:

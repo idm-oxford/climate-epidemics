@@ -406,7 +406,7 @@ class TestController:
         outcomes = []
         controller._load_local_climate(lambda: ds1, "local.nc", LOCAL, outcomes.append)
         assert outcomes == [None]  # the dialog is told the data are used
-        assert controller.clim_data_option == "Local files"
+        assert controller.clim_data_option == "Local: local.nc"
         assert controller.clim_data_loaded
         assert controller.clim_data_status == "Data loaded: local.nc"
         xrt.assert_identical(controller._ds_clim, ds1)
@@ -654,7 +654,7 @@ class TestController:
         controller.close()
 
     def test_own_climate_ownership(self):
-        """Replaced own datasets close, while kept ones survive loading other data."""
+        """Own datasets are kept by name, and close when replaced or the session ends."""
         closed = []
 
         def tracked(label):
@@ -676,9 +676,13 @@ class TestController:
             first, second = tracked("first"), tracked("second")
             controller._use_retrieved_climate(first, "first", RETRIEVED)
             controller._use_retrieved_climate(second, "second", RETRIEVED)
-            assert closed == ["first"]
+            assert closed == []  # each retrieval is kept under its own name
             assert controller._ds_clim is second
             assert selector.precedence == 1
+            # Data retrieved again under the same name replace the earlier data.
+            replacement = tracked("first again")
+            controller._use_retrieved_climate(replacement, "first", RETRIEVED)
+            assert closed == ["first"]
 
             controller.clim_data_option = "Example dataset"
             controller._set_climate_dataset(
@@ -691,19 +695,20 @@ class TestController:
             assert closed == ["first", "example"]
             assert selector.objects == [
                 "Example dataset",
-                "Retrieved data",
-                "Local files",
+                "Retrieved: first",
+                "Retrieved: second",
+                "Local: local.nc",
             ]
             assert controller.clim_data_status == "Data loaded: local.nc"
 
-            controller.clim_data_option = "Retrieved data"
+            controller.clim_data_option = "Retrieved: second"
             controller.param.trigger("clim_data_load_initiator")
             assert controller._ds_clim is second
             assert controller.clim_data_status == "Data loaded: second"
             assert closed == ["first", "example"]  # the local data stay available
         finally:
             controller.close()
-        assert sorted(closed) == ["example", "first", "local", "second"]
+        assert sorted(closed) == ["example", "first", "first again", "local", "second"]
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     def test_use_yearly_download(self, mock_get_example_model):
@@ -715,7 +720,7 @@ class TestController:
         controller = app_controller.Controller(enable_climate_download=True)
         try:
             controller._use_retrieved_climate(dataset, "LENS2 subset", RETRIEVED)
-            assert controller.clim_data_option == "Retrieved data"
+            assert controller.clim_data_option == "Retrieved: LENS2 subset"
             assert controller.clim_data_status == "Data loaded: LENS2 subset"
             assert controller.clim_plot_controller._ds_base is dataset
             assert controller.epi_output_choice == "Suitability values"
@@ -826,7 +831,7 @@ class TestController:
             "subset",
             RETRIEVED,
         )
-        assert controller.clim_data_option == "Retrieved data"
+        assert controller.clim_data_option == "Retrieved: subset"
         assert controller.param.clim_example_name.precedence == -1
         assert controller.param.clim_example_doc.precedence == -1
         # Change back to example dataset

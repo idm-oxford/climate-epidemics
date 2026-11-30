@@ -55,7 +55,7 @@ def test_source_selection_and_year_constraints(dialog):
 
     dialog._source.value = "isimip4b"
     dialog._scenarios.value = ["esm-hist"]
-    assert (dialog._start.start, dialog._end.end) == (1850, 2021)
+    assert dialog._years_hint.object.endswith("1850–2021.")
     assert dialog._years_hint.object == (
         "Available for the selected scenarios and realizations: 1850–2021."
     )
@@ -74,19 +74,19 @@ def test_source_selection_and_year_constraints(dialog):
     assert dialog._realizations.label == "Realizations"
 
     dialog._source.value = "arise"
-    assert (dialog._start.start, dialog._end.end) == (2015, 2100)
+    assert dialog._years_hint.object.endswith("2015–2100.")
     dialog._realizations.value = [0, 8]
-    assert dialog._end.end == 2069
+    assert dialog._years_hint.object.endswith("2015–2069.")
     dialog._scenarios.value = ["ssp245", "sai15"]
-    assert (dialog._start.start, dialog._end.end) == (2035, 2069)
+    assert dialog._years_hint.object.endswith("2035–2069.")
 
     dialog._source.value = "glens"
     assert "https://rda.ucar.edu/datasets/d651064/" in dialog._source_info.object
     dialog._scenarios.value = ["sai"]
-    assert (dialog._start.start, dialog._end.end) == (2020, 2099)
+    assert dialog._years_hint.object.endswith("2020–2099.")
     dialog._scenarios.value = ["sai", "rcp85"]
     dialog._realizations.value = [7]
-    assert (dialog._start.start, dialog._end.end) == (2020, 2030)
+    assert dialog._years_hint.object.endswith("2020–2030.")
 
 
 def test_unlisted_source_details():
@@ -191,7 +191,7 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     assert captured["lons"] == [-1.25]
     assert dialog._result is not None
     path = dialog._result.path
-    assert path.name == "climepi-lens2-monthly-2020-2024.nc"
+    assert path.name == ("climepi-lens2-monthly-2020-2024-oxford-united-kingdom.nc")
     assert f'href="/{dialog._result.url}"' in dialog._download.object
 
     dialog._use_result()
@@ -200,7 +200,7 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     requested = {key: value for key, value in captured.items() if value is not None}
     assert source == retrieval.RetrievedSource("lens2", "monthly", requested)
     try:
-        assert label == "LENS2 · 2020–2024 · monthly"
+        assert label == "LENS2 · ../../Oxford, United Kingdom · 2020–2024 · monthly"
         dialog.close()
         assert path.is_file()
         assert dataset.location.item() == location
@@ -340,22 +340,23 @@ def test_large_subset_waits_for_user(dialog, monkeypatch, answer):
 def test_save_to_folder(dialog, monkeypatch, tmp_path):
     """Data saved to a folder are named uniquely, used in place and kept."""
     _small_lens2(monkeypatch)
-    (tmp_path / "climepi-lens2-monthly-2020-2024.nc").write_text("earlier data")
+    stem = "climepi-lens2-monthly-2020-2024-52-00-n-1-00-e"
+    (tmp_path / f"{stem}.nc").write_text("earlier data")
     dialog._longitude.value, dialog._latitude.value = 1, 52
     assert not dialog._folder_fields.visible
     dialog._save_to.value = "folder"
     assert dialog._folder_fields.visible
     dialog._folder.value = f' "{tmp_path}" '
     _run_async(dialog._retrieve())
-    path = tmp_path / "climepi-lens2-monthly-2020-2024-2.nc"
+    path = tmp_path / f"{stem}-2.nc"
     assert dialog._status.value == f"Climate data saved to {path}."
     assert dialog._result.path == path
     assert dialog._result.directory is None
     assert dialog._result.token not in downloads._FILES
     assert not dialog._download.visible
     assert sorted(child.name for child in tmp_path.iterdir()) == [
-        "climepi-lens2-monthly-2020-2024-2.nc",
-        "climepi-lens2-monthly-2020-2024.nc",
+        f"{stem}-2.nc",
+        f"{stem}.nc",
     ]
     received = []
     dialog._on_loaded = lambda dataset, name, source: received.append(dataset)
@@ -729,3 +730,46 @@ def test_progress_fraction_shown(dialog):
     dialog._show_progress(progress)
     assert dialog._progress_bar.value == 43
     assert dialog._status.value.startswith("Downloading data... (0:00)")
+
+
+def test_out_of_range_entries_explained(dialog):
+    """Out-of-range coordinates and years are refused with a message, not replaced."""
+    dialog._latitude.value, dialog._longitude.value = 95, 1
+    with pytest.raises(ValueError, match="latitude .* in the range -90 to 90"):
+        dialog._request()
+    dialog._latitude.value, dialog._longitude.value = 52, 200
+    with pytest.raises(ValueError, match="longitude .* in the range -180 to 180"):
+        dialog._request()
+    dialog._longitude.value = 1
+    dialog._start.value = 1700
+    with pytest.raises(ValueError, match="Select years in order from 1850 to 2100"):
+        dialog._request()
+
+
+def test_stale_message_cleared(dialog):
+    """A message about the previous selection is cleared when it changes."""
+    _run_async(dialog._retrieve())
+    assert dialog._status.value.startswith("Enter latitude")
+    dialog._geometry.value = "place"
+    assert dialog._status.value == ""
+
+
+@pytest.mark.parametrize(
+    "subset,area",
+    [
+        ({"lats": [-33.9], "lons": [151.2]}, "33.90° S, 151.20° E"),
+        (
+            {"lat_range": (49, 58), "lon_range": (170, -170)},
+            "49.00° N to 58.00° N, 170.00° E to 170.00° W",
+        ),
+        ({"lat_range": (-10, 10)}, "10.00° S to 10.00° N"),
+        ({}, "Global"),
+    ],
+)
+def test_request_area(subset, area):
+    """Test describing the area of a request, used to name its data."""
+    request = retrieval._SubsetRequest(
+        retrieval._base.LENS2DataGetter, "monthly", {"years": [2020], **subset}
+    )
+    assert request.area == area
+    assert request.name == f"LENS2 · {area} · 2020 · monthly"

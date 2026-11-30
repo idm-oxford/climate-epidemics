@@ -42,8 +42,9 @@ from climepi.app._retrieval import ClimateDownload
 _EXAMPLE_LOAD_LOCK = Lock()
 _EXAMPLE_DATA = "Example dataset"
 # Options added once the user retrieves climate data or opens local files.
-_RETRIEVED_DATA = "Retrieved data"
-_LOCAL_DATA = "Local files"
+# Retrieved and local datasets are offered as options named, e.g., "Local: data.nc".
+_RETRIEVED_DATA = "Retrieved"
+_LOCAL_DATA = "Local"
 _YEARLY_PORTION = "Suitable portion of each year"
 _SUITABILITY = "Suitability values"
 
@@ -411,7 +412,9 @@ class Controller(param.Parameterized):
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
         self._set_climate_dataset(dataset, name=name, source=source)
-        self._keep_own_climate(_RETRIEVED_DATA, _OwnClimate(dataset, name, source))
+        self._keep_own_climate(
+            f"{_RETRIEVED_DATA}: {name}", _OwnClimate(dataset, name, source)
+        )
 
     def _load_local_climate(
         self,
@@ -425,7 +428,11 @@ class Controller(param.Parameterized):
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
         self._load_in_background(
-            open_dataset, name=name, source=source, keep_as=_LOCAL_DATA, done=done
+            open_dataset,
+            name=name,
+            source=source,
+            keep_as=f"{_LOCAL_DATA}: {name}",
+            done=done,
         )
 
     def _keep_own_climate(self, option: str, own: _OwnClimate) -> None:

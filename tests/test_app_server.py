@@ -452,7 +452,7 @@ def test_open_local_files(port, page, tmp_path):
             page.get_by_role("status").filter(has_text="Data loaded: london")
         ).to_be_visible()
         mock_choose_paths.assert_called_once_with(True)
-        expect(page.get_by_label("Climate data option")).to_have_value("Local files")
+        expect(page.get_by_label("Climate data option")).to_have_value("Local: london")
         expect(page.get_by_role("button", name="Choose folder")).to_be_hidden()
         controller = next(iter(pn.state.cache["controllers"].values()))
         assert set(controller._ds_clim.data_vars) >= {"temperature", "precipitation"}

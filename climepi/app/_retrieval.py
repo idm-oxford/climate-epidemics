@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass
@@ -19,6 +20,9 @@ from geopy.exc import GeopyError
 from climepi._geocoding import geocode
 from climepi.app._components import (
     CONTROL_HELP,
+    format_latitude,
+    format_longitude,
+    format_point,
     LOCKED_FIELD_CSS,
     MODAL_CSS,
     PlaceFinder,
@@ -237,10 +241,31 @@ class _SubsetRequest:
     folder: Path | None = None
 
     @property
+    def area(self) -> str:
+        """Describe the place, point or box requested."""
+        subset = self.subset
+        if self.place:
+            return self.place
+        lats, lons = subset.get("lats"), subset.get("lons")
+        if lats and lons and lats[0] is not None and lons[0] is not None:
+            return format_point(lats[0], lons[0])
+        parts = []
+        lat_range, lon_range = subset.get("lat_range"), subset.get("lon_range")
+        if lat_range is not None:
+            south, north = lat_range
+            parts.append(f"{format_latitude(south)} to {format_latitude(north)}")
+        if lon_range is not None:
+            west, east = lon_range
+            parts.append(f"{format_longitude(west)} to {format_longitude(east)}")
+        return ", ".join(parts) or "Global"
+
+    @property
     def name(self) -> str:
+        """Name the data by their source, area, years and frequency."""
         years = self.subset["years"]
         period = str(years[0]) if len(years) == 1 else f"{years[0]}–{years[-1]}"
-        return f"{_source_details(self.source).name} · {period} · {self.frequency}"
+        source = _source_details(self.source).name
+        return f"{source} · {self.area} · {period} · {self.frequency}"
 
 
 class _SubsetUnavailable(ValueError):
@@ -350,6 +375,8 @@ def _prepare_download(
     stem = f"climepi-{request.source.data_source}-{request.frequency}-{years[0]}"
     if len(years) > 1:
         stem += f"-{years[-1]}"
+    area = re.sub(r"[^a-z0-9]+", "-", request.area.lower()).strip("-")[:60]
+    stem += f"-{area}"
     writing = Path(directory.name) / f"{stem}.nc"
     if request.folder is None:
         path, place = writing, "for temporary files"
@@ -681,10 +708,10 @@ class ClimateDownload:
 
     @staticmethod
     def _coordinate(label: str, bound: float) -> pn.widgets.FloatInput:
-        # A field for a longitude or latitude within plus or minus the bound.
-        return pn.widgets.FloatInput(
-            label=label, start=-bound, end=bound, value=None, step=0.25, width=175
-        )
+        # A field for a longitude or latitude. The bound is checked with a message
+        # when the data are requested, rather than by the browser, which would
+        # replace a value outside it silently.
+        return pn.widgets.FloatInput(label=label, value=None, step=0.25, width=175)
 
     def _update_source(self, *_events) -> None:
         # Show the choices of the data source selected, selecting the first of each.
@@ -718,8 +745,9 @@ class ClimateDownload:
         else:
             first = max(min(self._start.value or minimum, maximum), minimum)
             last = max(min(self._end.value or minimum, maximum), minimum)
-        self._start.param.update(start=minimum, end=maximum, value=first)
-        self._end.param.update(start=minimum, end=maximum, value=last)
+        # Years outside the range are refused with a message when the data are
+        # requested, rather than replaced by the browser.
+        self._start.value, self._end.value = first, last
 
     def _update_save_to(self, *_events) -> None:
         # Show the folder fields when saving to a folder.
@@ -752,11 +780,10 @@ class ClimateDownload:
     def _coordinate_value(field: pn.widgets.FloatInput) -> float:
         # Return a coordinate entered, or explain why it is invalid.
         value = field.value
-        start, end = field.start, field.end
-        assert start is not None and end is not None
-        if value is None or not isfinite(value) or not start <= value <= end:
+        bound = 90 if "latitude" in field.label.lower() else 180
+        if value is None or not isfinite(value) or not -bound <= value <= bound:
             raise ValueError(
-                f"Enter {field.label.lower()} in the range {start} to {end}."
+                f"Enter {field.label.lower()} in the range {-bound} to {bound}."
             )
         return value
 
@@ -832,19 +859,20 @@ class ClimateDownload:
         self._working = working
         for widget in (*self._inputs, self._prepare, self._use, self._choose_folder):
             widget.disabled = working
-        self._prepare.loading = working
         self._continue.visible = False
         self._cancel.param.update(visible=working, disabled=False)
         self._progress_bar.param.update(visible=working, value=-1)
 
     def _clear_result(self, _event=None) -> None:
-        # Stop offering a retrieved file once the selection changes.
+        # Stop offering a retrieved file once the selection changes, and clear a
+        # message about the previous selection.
         if self._result is not None:
             self._result.retire()
             self._result = None
             self._download.object = ""
             self._actions.visible = False
             self._download.visible = False
+        if not self._working:
             self._status.param.update(value="", tone="neutral")
 
     async def _retrieve(self, _event=None) -> None:
