@@ -17,7 +17,7 @@ from playwright.sync_api import expect
 
 import climepi.app._controller as app_controller
 import climepi.app._plotting as app_plotting
-import climepi.app._retrieval as retrieval
+import climepi.app._downloads as downloads
 import climepi.app._server as app_server
 from climepi import epimod
 from climepi.testing.fixtures import generate_dataset
@@ -330,7 +330,7 @@ def test_run_app_download_route(mock_serve):
     )
     assert mock_serve.call_args[1]["extra_patterns"] == [
         ("/other", None),
-        (r"/climepi_download/([\w-]+)", retrieval.DownloadHandler),
+        (r"/climepi_download/([\w-]+)", downloads.DownloadHandler),
     ]
     server.stop()
 

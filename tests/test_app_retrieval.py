@@ -4,20 +4,17 @@ import asyncio
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import panel as pn
 import pytest
-import tornado.httpclient
-import tornado.httpserver
-import tornado.testing
-import tornado.web
 import xarray as xr
 import xarray.testing as xrt
+from geopy.exc import GeocoderUnavailable
 
+from climepi.app import _downloads as downloads
 from climepi.app import _retrieval as retrieval
 from climepi.climdata._data_getter_class import ClimateDataGetter
 from climepi.climdata._isimip import SubsetPendingError
@@ -32,7 +29,7 @@ def _run_async(coroutine):
 @pytest.fixture
 def dialog():
     """Create and release a local climate download dialog."""
-    picker = retrieval.ClimateDownload(lambda *_: None)
+    picker = retrieval.ClimateDownload(lambda *_: None, allow_folders=True)
     yield picker
     picker.close()
 
@@ -113,14 +110,23 @@ def test_climate_geometry_validation(dialog):
 
     dialog._geometry.value = "box"
     dialog._west.value = 10
-    dialog._east.value = -5
+    dialog._east.value = 10
+    dialog._south.value = 58
+    dialog._north.value = 49
+    with pytest.raises(ValueError, match="south below north"):
+        dialog._request()
     dialog._south.value = 49
     dialog._north.value = 58
-    with pytest.raises(ValueError, match="west below east"):
+    with pytest.raises(ValueError, match="different west and east"):
         dialog._request()
     dialog._west.value = -15
+    dialog._east.value = -5
     assert dialog._request().subset["lon_range"] == (-15, -5)
     assert dialog._request().subset["lat_range"] == (49, 58)
+    # A box crossing the antimeridian.
+    dialog._west.value = 170
+    dialog._east.value = -170
+    assert dialog._request().subset["lon_range"] == (170, -170)
 
     dialog._west.value = -180
     dialog._east.value = 180
@@ -186,7 +192,7 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     assert dialog._result is not None
     path = dialog._result.path
     assert path.name == "climepi-lens2-monthly-2020-2024.nc"
-    assert f'href="{dialog._result.url}"' in dialog._download.object
+    assert f'href="/{dialog._result.url}"' in dialog._download.object
 
     dialog._use_result()
     dataset, label, source = received[0]
@@ -263,7 +269,7 @@ def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
     assert not previous_file.exists()
 
     def fail(self, *, download):
-        raise OSError("source unavailable")
+        raise RuntimeError("source unavailable")
 
     monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", fail)
     _run_async(dialog._retrieve())
@@ -345,7 +351,7 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
     assert dialog._status.value == f"Climate data saved to {path}."
     assert dialog._result.path == path
     assert dialog._result.directory is None
-    assert dialog._result.token not in retrieval._DOWNLOADS
+    assert dialog._result.token not in downloads._FILES
     assert not dialog._download.visible
     assert sorted(child.name for child in tmp_path.iterdir()) == [
         "climepi-lens2-monthly-2020-2024-2.nc",
@@ -392,11 +398,83 @@ def test_save_folder_validation(dialog, monkeypatch, tmp_path, folder, message):
         dialog._request()
 
 
+def test_save_to_folder_needs_local_files():
+    """Test that saving to a folder is only offered with local files enabled."""
+    dialog = retrieval.ClimateDownload(lambda *_: None)
+    assert not dialog._save_to.visible
+    assert dialog._save_to.value == "temporary"
+    dialog.close()
+
+
+def test_unwritable_save_folder(dialog, tmp_path):
+    """Test that a folder the app cannot write to is explained before retrieving."""
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    dialog._save_to.value = "folder"
+    dialog._folder.value = str(tmp_path)
+    with (
+        patch.object(retrieval.os, "access", return_value=False),
+        pytest.raises(ValueError, match="cannot save files in"),
+    ):
+        dialog._request()
+
+
+def test_retrieval_os_error_explained(dialog, monkeypatch):
+    """Test that a failure to read or write data (e.g. a full disk) is explained."""
+
+    def fail(self, *, download):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", fail)
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    _run_async(dialog._retrieve())
+    assert dialog._status.value == (
+        "The data could not be retrieved or saved: [Errno 28] No space left on device"
+    )
+    assert dialog._status.tone == "danger"
+
+
+def test_place_search_unavailable(dialog, monkeypatch):
+    """Test that an unavailable place search is explained."""
+
+    def geocode(_):
+        raise GeocoderUnavailable("Service down")
+
+    monkeypatch.setattr(retrieval, "geocode", geocode)
+    dialog._geometry.value = "place"
+    dialog._place.value = "Oxford"
+    _run_async(dialog._retrieve())
+    assert dialog._status.value.startswith("The place search is unavailable")
+
+
+@pytest.mark.parametrize("downloaded", [False, True])
+def test_large_subset_question(downloaded):
+    """Test the question asked before saving large data, which may be downloaded."""
+    asked = []
+    progress = SimpleNamespace(confirm=asked.append)
+    large = retrieval._check_size(
+        3 * 1024**3, Path("."), "here", progress, downloaded=downloaded
+    )
+    assert large
+    start = (
+        "The data downloaded are about 3.0 GB, so saving them"
+        if downloaded
+        else "This selection is about 3.0 GB, so retrieving it, saving it"
+    )
+    assert asked[0].startswith(start)
+
+
 def test_choose_save_folder(dialog, tmp_path):
     """Test choosing a folder in the system's dialog, or explaining if none shows."""
-    with patch.object(retrieval, "choose_paths", return_value=[tmp_path]) as choose:
+
+    def choose(folders):
+        # Only one folder dialog is shown at a time.
+        assert dialog._choose_folder.disabled
+        return [tmp_path]
+
+    with patch.object(retrieval, "choose_paths", side_effect=choose) as mock_choose:
         _run_async(dialog._choose_save_folder())
-    choose.assert_called_once_with(True)
+    mock_choose.assert_called_once_with(True)
+    assert not dialog._choose_folder.disabled
     assert dialog._folder.value == str(tmp_path)
     with patch.object(retrieval, "choose_paths", return_value=[]):
         _run_async(dialog._choose_save_folder())
@@ -464,49 +542,6 @@ def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     )
     dialog.close()
     assert not path.parent.exists()
-
-
-def test_download_handler_streams_until_retired():
-    """Retrieved files are streamed over HTTP until they are retired."""
-    directory = TemporaryDirectory()
-    path = Path(directory.name) / "subset.nc"
-    path.write_bytes(bytes(range(256)) * 5000)  # larger than one streamed piece
-    result = retrieval._Download(path, "subset", directory=directory)
-    route = rf"/{retrieval.DOWNLOAD_ROUTE}/([\w-]+)"
-
-    async def fetch():
-        app = tornado.web.Application([(route, retrieval.DownloadHandler)])
-        sock, port = tornado.testing.bind_unused_port()
-        server = tornado.httpserver.HTTPServer(app)
-        server.add_sockets([sock])
-        client = tornado.httpclient.AsyncHTTPClient()
-        base = f"http://127.0.0.1:{port}"
-        try:
-            response = await client.fetch(f"{base}/{result.url}")
-            assert response.body == path.read_bytes()
-            assert response.headers["Content-Disposition"] == (
-                'attachment; filename="subset.nc"'
-            )
-            result.retire()
-            retired = await client.fetch(f"{base}/{result.url}", raise_error=False)
-            assert retired.code == 404
-        finally:
-            server.stop()
-
-    _run_async(fetch())
-    assert not path.exists()
-
-
-def test_download_open_file_failure_releases_file():
-    """A file that cannot be opened does not keep its directory in use."""
-    directory = TemporaryDirectory()
-    path = Path(directory.name) / "subset.nc"
-    result = retrieval._Download(path, "subset", directory=directory)
-    with pytest.raises(FileNotFoundError):
-        result.open_file()
-    result.retire()
-    assert result.open_file() is None
-    assert not Path(directory.name).exists()
 
 
 def test_choice_group_toggle():
@@ -694,22 +729,3 @@ def test_progress_fraction_shown(dialog):
     dialog._show_progress(progress)
     assert dialog._progress_bar.value == 43
     assert dialog._status.value.startswith("Downloading data... (0:00)")
-
-
-def test_open_dataset_failure_releases_file(tmp_path):
-    """Test that a subset which cannot be read does not keep its file in use."""
-    directory = TemporaryDirectory()
-    path = Path(directory.name) / "subset.nc"
-    time = xr.date_range("2020-01-01", periods=2, freq="YS")
-    xr.Dataset(
-        {"time_bnds": (("time", "bnds"), [[time[0], time[1]]] * 2)},
-        coords={"time": time},
-    ).to_netcdf(path)
-    result = retrieval._Download(path, "subset", directory=directory)
-    with (
-        patch.object(xr.DataArray, "load", side_effect=OSError("unreadable")),
-        pytest.raises(OSError, match="unreadable"),
-    ):
-        result.open_dataset()
-    result.retire()
-    assert not path.exists()

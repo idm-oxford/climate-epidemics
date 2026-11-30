@@ -202,7 +202,9 @@ class Controller(param.Parameterized):
         self._ds_epi_path = pathlib.Path(self._temp_dir.name) / "ds_epi.nc"
         self.climate_download: ClimateDownload | None = None
         if enable_climate_download:
-            self.climate_download = ClimateDownload(self._use_retrieved_climate)
+            self.climate_download = ClimateDownload(
+                self._use_retrieved_climate, allow_folders=enable_local_files
+            )
         self.local_files: LocalFiles | None = None
         if enable_local_files:
             self.local_files = LocalFiles(

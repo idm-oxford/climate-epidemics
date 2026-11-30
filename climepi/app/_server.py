@@ -16,7 +16,7 @@ from dask.distributed import Client
 from climepi.app._controller import Controller
 from climepi.app._dask_port_address import DASK_SCHEDULER_ADDRESS
 from climepi.app._layout import build_page
-from climepi.app._retrieval import DOWNLOAD_ROUTE, DownloadHandler
+from climepi.app._downloads import DOWNLOAD_ROUTE, DownloadHandler
 
 
 def run_app(

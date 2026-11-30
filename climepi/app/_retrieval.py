@@ -1,21 +1,20 @@
 """Climate data retrieval and NetCDF export for local app sessions."""
 
 import asyncio
-import contextlib
 import logging
-import secrets
+import os
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
-from typing import Any, BinaryIO, Callable, Literal, NamedTuple, cast
+from typing import Any, Callable, Literal, NamedTuple, cast
 
 import panel as pn
-import tornado.web
 import xarray as xr
+from geopy.exc import GeopyError
 
 from climepi._geocoding import geocode
 from climepi.app._components import (
@@ -25,7 +24,8 @@ from climepi.app._components import (
     PlaceFinder,
     StatusMessage,
 )
-from climepi.app._local_files import choose_paths, open_netcdf
+from climepi.app._downloads import RetrievedFile
+from climepi.app._local_files import choose_paths
 from climepi.app._notebook import ClimateSource, RetrievedSource
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
@@ -37,8 +37,6 @@ _LOG = logging.getLogger(__name__)
 _LARGE_SUBSET_BYTES = 2 * 1024**3
 # Seconds between updates of a retrieval's progress in the dialog.
 _PROGRESS_INTERVAL = 0.5
-# Retrieved files are served from this route (see DownloadHandler and run_app).
-DOWNLOAD_ROUTE = "climepi_download"
 _NO_COMMON_YEARS = (
     "The selected scenarios have no years in common. Retrieve them separately."
 )
@@ -310,106 +308,9 @@ class _RetrievalProgress:
         return f"{message} ({minutes}:{seconds:02d})", fraction
 
 
-# Retrieved files that can be downloaded, by the unguessable token in their URL.
-_DOWNLOADS: dict[str, "_Download"] = {}
-
-
-@dataclass
-class _Download:
-    """
-    A retrieved file.
-
-    A file in a temporary directory is offered for download, and removed once it is
-    retired and nothing is reading it. A file saved to a folder is kept.
-    """
-
-    path: Path
-    name: str
-    # How the file was retrieved, so that the retrieval can be repeated in code.
-    source: RetrievedSource | None = None
-    # Full address found for a place name, if one was searched for.
-    address: str = ""
-    directory: TemporaryDirectory[str] | None = None
-    # Whether the data are large enough that the user was asked before saving them.
-    large: bool = False
-    _users: int = 0
-    _retired: bool = False
-    # Session cleanup may close datasets on a worker thread.
-    _lock: Lock = field(default_factory=Lock, repr=False)
-    token: str = field(default_factory=lambda: secrets.token_urlsafe(16))
-
-    def __post_init__(self) -> None:
-        if self.directory is not None:
-            _DOWNLOADS[self.token] = self
-
-    @property
-    def url(self) -> str:
-        """Return the file's download address, relative to the app page."""
-        return f"{DOWNLOAD_ROUTE}/{self.token}"
-
-    def open_file(self) -> BinaryIO | None:
-        """Open the file for a download, or return None once it is retired."""
-        with self._lock:
-            if self._retired:
-                return None
-            self._users += 1
-        try:
-            return self.path.open("rb")
-        except BaseException:
-            self.release()
-            raise
-
-    def release(self) -> None:
-        """Mark a download or dataset opened from the file as finished."""
-        self._update(users=-1)
-
-    def open_dataset(self) -> xr.Dataset:
-        """Open the file lazily, keeping it until the dataset is closed."""
-        dataset = open_netcdf([self.path], on_close=self.release)
-        self._update(users=1)
-        return dataset
-
-    def retire(self) -> None:
-        """Stop offering the file, and remove it once nothing is reading it."""
-        _DOWNLOADS.pop(self.token, None)
-        self._update(retire=True)
-
-    def _update(self, *, users: int = 0, retire: bool = False) -> None:
-        # Count readers, mark the file retired, and remove it once both allow.
-        with self._lock:
-            self._users += users
-            self._retired = self._retired or retire
-            if self._retired and not self._users and self.directory is not None:
-                self.directory.cleanup()
-
-
-class DownloadHandler(tornado.web.RequestHandler):
-    """Stream a retrieved climate subset to the browser."""
-
-    async def get(self, token: str) -> None:
-        """Send the file for a download token, or 404 if it is no longer offered."""
-        download = _DOWNLOADS.get(token)
-        file = download.open_file() if download is not None else None
-        if download is None or file is None:
-            raise tornado.web.HTTPError(404)
-        try:
-            self.set_header("Content-Type", "application/x-netcdf")
-            self.set_header(
-                "Content-Disposition", f'attachment; filename="{download.path.name}"'
-            )
-            self.set_header("Content-Length", str(download.path.stat().st_size))
-            # Send the file in pieces so large subsets are never held in memory.
-            while chunk := file.read(1 << 20):
-                self.write(chunk)
-                await self.flush()
-        finally:
-            file.close()
-            download.release()
-
-
 def _prepare_download(
     request: _SubsetRequest, progress: _RetrievalProgress
-) -> _Download:
+) -> RetrievedFile:
     subset = request.subset.copy()
     address = ""
     if request.place:
@@ -420,27 +321,36 @@ def _prepare_download(
             raise _SubsetUnavailable(
                 "Place not found. Try a more specific name or enter coordinates."
             ) from exc
+        except GeopyError as exc:
+            raise _SubsetUnavailable(
+                "The place search is unavailable. Try again later, or enter "
+                "coordinates."
+            ) from exc
         # Name the location after the place, as climepi's sel_geo would.
         subset["locations"] = [request.place]
         subset["lons"] = [point.longitude]
         subset["lats"] = [point.latitude]
         address = point.address
 
-    # Windows cannot remove a file left open by a write that was stopped, so leave it
-    # rather than hide why the retrieval stopped.
-    directory = TemporaryDirectory(prefix="climepi-subset-", ignore_cleanup_errors=True)
+    # Work in a temporary directory, inside the destination folder if there is one so
+    # that the data are downloaded to the drive they are saved on. Windows cannot
+    # remove a file left open by a write that was stopped, so leave it rather than
+    # hide why the retrieval stopped.
+    directory = TemporaryDirectory(
+        prefix="climepi-subset-" if request.folder is None else ".climepi-retrieval-",
+        dir=request.folder,
+        ignore_cleanup_errors=True,
+    )
     years = subset["years"]
     stem = f"climepi-{request.source.data_source}-{request.frequency}-{years[0]}"
     if len(years) > 1:
         stem += f"-{years[-1]}"
+    writing = Path(directory.name) / f"{stem}.nc"
     if request.folder is None:
-        path = writing = Path(directory.name) / f"{stem}.nc"
-        place = "for temporary files"
+        path, place = writing, "for temporary files"
     else:
-        # Write to a hidden file, and name it only once it is complete.
-        path = _available_path(request.folder, stem)
-        writing = path.with_name(f".{path.name}.part")
-        place = f"in {request.folder}"
+        # Name the file in the folder only once it is complete.
+        path, place = _available_path(request.folder, stem), f"in {request.folder}"
     try:
         source_dir = Path(directory.name) / "source"
         getter = _base._get_data_getter(
@@ -454,7 +364,13 @@ def _prepare_download(
         with getter.get_data(download=not getter.remote_open_possible) as data:
             if any(data.sizes.get(axis, 1) == 0 for axis in ("time", "lat", "lon")):
                 raise _SubsetUnavailable("The selected years or area contain no data.")
-            large = _check_size(data.nbytes, writing.parent, place, progress)
+            large = _check_size(
+                data.nbytes,
+                writing.parent,
+                place,
+                progress,
+                downloaded=not getter.remote_open_possible,
+            )
             if request.place:
                 # Match sel_geo, which records the address found for a place name.
                 data["location"].attrs["geocoded_address"] = address
@@ -475,15 +391,12 @@ def _prepare_download(
             writing.replace(path)
         shutil.rmtree(source_dir, ignore_errors=True)
     except BaseException:
-        if request.folder is not None:
-            with contextlib.suppress(OSError):
-                writing.unlink(missing_ok=True)
         directory.cleanup()
         raise
     if request.folder is not None:
         directory.cleanup()
     source = RetrievedSource(request.source.data_source, request.frequency, subset)
-    return _Download(
+    return RetrievedFile(
         path,
         request.name,
         source,
@@ -511,10 +424,16 @@ def _size_text(size: float) -> str:
 
 
 def _check_size(
-    size: int, folder: Path, place: str, progress: _RetrievalProgress
+    size: int,
+    folder: Path,
+    place: str,
+    progress: _RetrievalProgress,
+    *,
+    downloaded: bool,
 ) -> bool:
     # Refuse data that would not fit in the folder, and ask before saving large data.
-    # Return whether the data are large.
+    # Return whether the data are large. Sources that cannot be opened remotely have
+    # downloaded the data by the time their size is known.
     free = shutil.disk_usage(folder).free
     if size > free:
         raise _SubsetUnavailable(
@@ -524,10 +443,17 @@ def _check_size(
         )
     if size <= _LARGE_SUBSET_BYTES:
         return False
-    progress.confirm(
-        f"This selection is about {_size_text(size)}, so retrieving it, saving it and "
-        "plotting it in the app may be slow. Continue?"
-    )
+    if downloaded:
+        question = (
+            f"The data downloaded are about {_size_text(size)}, so saving them and "
+            "plotting them in the app may be slow. Continue?"
+        )
+    else:
+        question = (
+            f"This selection is about {_size_text(size)}, so retrieving it, saving it "
+            "and plotting it in the app may be slow. Continue?"
+        )
+    progress.confirm(question)
     return True
 
 
@@ -535,11 +461,14 @@ class ClimateDownload:
     """Build the local app's climate data retrieval dialog."""
 
     def __init__(
-        self, on_loaded: Callable[[xr.Dataset, str, ClimateSource], None]
+        self,
+        on_loaded: Callable[[xr.Dataset, str, ClimateSource], None],
+        *,
+        allow_folders: bool = False,
     ) -> None:
         self._on_loaded = on_loaded
         self._sources = _base._data_getter_classes()
-        self._result: _Download | None = None
+        self._result: RetrievedFile | None = None
         self._progress: _RetrievalProgress | None = None
         self._working = False
         self._closed = False
@@ -570,8 +499,12 @@ class ClimateDownload:
         self._east = self._coordinate("East longitude (°)", 180)
         self._south = self._coordinate("South latitude (°)", 90)
         self._north = self._coordinate("North latitude (°)", 90)
+        # Only users of their own computer may save to its folders.
         self._save_to = pn.widgets.Select(
-            label="Save to", options=_SAVE_PLACES, sizing_mode="stretch_width"
+            label="Save to",
+            options=_SAVE_PLACES,
+            visible=allow_folders,
+            sizing_mode="stretch_width",
         )
         self._folder = pn.widgets.TextInput(
             label="Folder",
@@ -602,6 +535,12 @@ class ClimateDownload:
         self._box_fields = pn.Column(
             _row(self._south, self._north),
             _row(self._west, self._east),
+            pn.pane.Markdown(
+                "For a box crossing the antimeridian, enter a west longitude above "
+                "the east one (e.g. 170 and -170).",
+                margin=(0, 5),
+                styles=CONTROL_HELP,
+            ),
             margin=0,
             sizing_mode="stretch_width",
         )
@@ -778,7 +717,8 @@ class ClimateDownload:
         self._folder_fields.visible = self._save_to.value == "folder"
 
     async def _choose_save_folder(self, _event=None) -> None:
-        # Fill in a folder chosen in the system's dialog.
+        # Fill in a folder chosen in the system's dialog, showing one dialog at a time.
+        self._choose_folder.disabled = True
         try:
             folders = await asyncio.to_thread(choose_paths, True)
         except OSError:
@@ -788,6 +728,8 @@ class ClimateDownload:
                 "warning",
             )
             return
+        finally:
+            self._choose_folder.disabled = self._working
         if folders:
             self._folder.value = str(folders[0])
 
@@ -836,10 +778,13 @@ class ClimateDownload:
             south, north = (
                 self._coordinate_value(field) for field in (self._south, self._north)
             )
-            if west >= east or south >= north:
+            if south >= north:
+                raise ValueError("Set south below north for a bounding box.")
+            if west == east:
                 raise ValueError(
-                    "Set west below east and south below north for a bounding box."
+                    "Set different west and east longitudes for a bounding box."
                 )
+            # A west longitude above the east one crosses the antimeridian.
             if east - west < 360:
                 subset["lon_range"] = (west, east)
             if north - south < 180:
@@ -862,6 +807,8 @@ class ClimateDownload:
             folder = Path(text).expanduser().absolute()
             if not folder.is_dir():
                 raise ValueError(f"There is no folder at {folder}.")
+            if not os.access(folder, os.W_OK):
+                raise ValueError(f"The app cannot save files in {folder}.")
         return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
     def _set_status(self, message: str, kind: str) -> None:
@@ -912,9 +859,10 @@ class ClimateDownload:
                 notes = [f"Climate data saved to {result.path}."]
             else:
                 # Offer a copy of data kept only for the session.
+                # Link from the server root, wherever the page is.
                 self._download.object = (
-                    f'<a href="{result.url}" download="{result.path.name}">'
-                    f"{_DOWNLOAD_ICON}Download NetCDF</a>"
+                    f'<a href="{pn.state.base_url}{result.url}" '
+                    f'download="{result.path.name}">{_DOWNLOAD_ICON}Download NetCDF</a>'
                 )
                 self._download.visible = True
                 notes = ["Climate data ready."]
@@ -938,6 +886,13 @@ class ClimateDownload:
                     "again once it has finished. Check progress at:\n"
                     + "\n".join(exc.job_urls),
                     "warning",
+                )
+        except OSError as exc:
+            # E.g. a full disk or a lost connection.
+            _LOG.exception("Climate subset retrieval failed")
+            if not self._closed:
+                self._set_status(
+                    f"The data could not be retrieved or saved: {exc}", "danger"
                 )
         except Exception:
             _LOG.exception("Climate subset retrieval failed")
