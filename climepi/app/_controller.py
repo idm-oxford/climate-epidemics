@@ -1,5 +1,6 @@
 """Session state and workflow (climate data, model and runs) of the climepi app."""
 
+import contextlib
 import io
 import os
 import pathlib
@@ -101,7 +102,14 @@ def _run_epi_model_func(
             )
             return _compute_to_file_reopen(ds_portion_suitable, save_path)
     finally:
-        save_path_suitability.unlink(missing_ok=True)
+        _remove(save_path_suitability)
+
+
+def _remove(path: pathlib.Path) -> None:
+    # Remove a file if possible. Windows cannot remove a file that is still open (e.g.
+    # after a failed write), and the session's temporary directory is removed later.
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
 
 
 def _compute_to_file_reopen(
@@ -188,7 +196,9 @@ class Controller(param.Parameterized):
         self._clim_source: ClimateSource | None = None
         self._model_spec = ModelSpec()
         self._epi_run: EpiRun | None = None
-        self._temp_dir = tempfile.TemporaryDirectory(suffix="_climepi_app")
+        self._temp_dir = tempfile.TemporaryDirectory(
+            suffix="_climepi_app", ignore_cleanup_errors=True
+        )
         self._ds_epi_path = pathlib.Path(self._temp_dir.name) / "ds_epi.nc"
         self.climate_download: ClimateDownload | None = None
         if enable_climate_download:
@@ -367,7 +377,7 @@ class Controller(param.Parameterized):
         self._clim_source = source
         previous, self._ds_clim = self._ds_clim, ds_clim
         self._close_if_unused(previous)
-        plot_scope = self.clim_plot_controller._scope_dict_base
+        plot_scope = self.clim_plot_controller.scope
         if (
             plot_scope is not None
             and plot_scope["temporal"] != "yearly"
@@ -478,7 +488,7 @@ class Controller(param.Parameterized):
 
         def discard(ds_epi: xr.Dataset) -> None:
             ds_epi.close()
-            save_path.unlink(missing_ok=True)
+            _remove(save_path)
 
         def apply(ds_epi: xr.Dataset) -> None:
             if self._epi_revision != revision:
@@ -497,9 +507,9 @@ class Controller(param.Parameterized):
             self.epi_model_ran = True
 
         def fail(exc: Exception) -> None:
-            save_path.unlink(missing_ok=True)
             if self._epi_revision == revision:
                 self.epi_model_status = f"Model run failed: {exc}"
+            _remove(save_path)
 
         self._task.run(
             partial(
@@ -531,7 +541,7 @@ class Controller(param.Parameterized):
         if self._ds_epi is not None:
             self._ds_epi.close()
             self._ds_epi = None
-            self._ds_epi_path.unlink(missing_ok=True)
+            _remove(self._ds_epi_path)
 
     @param.depends("clim_data_option", "clim_example_name", watch=True)
     def _revert_clim_data_load_status(self) -> None:
@@ -625,8 +635,12 @@ class Controller(param.Parameterized):
         else:
             raise ValueError("Unrecognised epidemiological model output choice.")
 
-    def cleanup_temp_file(self) -> None:
-        """Release the session's datasets and remove temporary files."""
+    def close(self) -> None:
+        """
+        Stop the session's retrieval, and release its datasets and temporary files.
+
+        Datasets and files in use by a running operation are released once it ends.
+        """
         if self.climate_download is not None:
             self.climate_download.close()
         self._task.close(self._cleanup_datasets)

@@ -139,6 +139,19 @@ def test_run_epi_model_func(mock_path_unlink, mock_compute_to_file_reopen):
     )
 
 
+def test_remove(tmp_path):
+    """Test that files are removed if possible, as Windows refuses open files."""
+    path = tmp_path / "result.nc"
+    path.write_text("data")
+    app_controller._remove(path)
+    assert not path.exists()
+    app_controller._remove(path)  # already removed
+    path.write_text("data")
+    with patch.object(pathlib.Path, "unlink", side_effect=PermissionError):
+        app_controller._remove(path)
+    assert path.exists()
+
+
 def test_compute_to_file_reopen():
     """Unit test for the _compute_to_file_reopen function."""
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -240,7 +253,7 @@ class TestController:
         controller._task.busy = True
         assert controller.local_files._choose_files_button.disabled
         controller._task.busy = False
-        controller.cleanup_temp_file()
+        controller.close()
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     @patch.dict(
@@ -406,7 +419,7 @@ class TestController:
         assert controller.clim_data_status == "Data load failed: Dataset not available"
 
         # Run cleanup on temp file
-        controller.cleanup_temp_file()
+        controller.close()
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     @patch.dict(
@@ -629,7 +642,7 @@ class TestController:
         )
 
         # Run cleanup on temp file
-        controller.cleanup_temp_file()
+        controller.close()
 
     def test_own_climate_ownership(self):
         """Replaced own datasets close, while kept ones survive loading other data."""
@@ -678,7 +691,7 @@ class TestController:
             assert controller.clim_data_status == "Data loaded: second"
             assert closed == ["first", "example"]  # the local data stay available
         finally:
-            controller.cleanup_temp_file()
+            controller.close()
         assert sorted(closed) == ["example", "first", "local", "second"]
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
@@ -699,7 +712,7 @@ class TestController:
             assert controller.epi_model_status == "Model run complete"
             assert "suitability" in controller.epi_plot_controller._ds_base
         finally:
-            controller.cleanup_temp_file()
+            controller.close()
 
     @patch.dict(
         "climepi.app._controller.climdata.EXAMPLES",
@@ -811,7 +824,7 @@ class TestController:
         assert controller.clim_example_doc == ""
         assert controller.param.clim_example_name.precedence == 1
         assert controller.param.clim_example_doc.precedence == 1
-        controller.cleanup_temp_file()
+        controller.close()
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     @patch.dict(
@@ -951,8 +964,8 @@ class TestController:
         "climepi.app._controller.epimod.EXAMPLES",
         {"model": {}},
     )
-    def test_cleanup_temp_file(self, mock_get_example_model, mock_get_example_dataset):
-        """Unit test for the cleanup_temp_file method."""
+    def test_close(self, mock_get_example_model, mock_get_example_dataset):
+        """Unit test for the close method."""
         ds = generate_dataset(
             data_var="temperature", frequency="monthly", extra_dims={"realization": 2}
         ).climepi.sel_geo("SCG")
@@ -976,7 +989,7 @@ class TestController:
 
         assert controller._ds_epi is not None
         assert controller._ds_epi_path.exists()
-        controller.cleanup_temp_file()
+        controller.close()
         assert not controller._ds_epi_path.exists()
         assert not controller._ds_epi_path.parent.exists()
 
@@ -1048,7 +1061,7 @@ def test_controller_results_in_server(
         assert controller.epi_model_status == "Model run failed: unplottable"
         assert not list(pathlib.Path(controller._temp_dir.name).glob("*.nc"))
     finally:
-        controller.cleanup_temp_file()
+        controller.close()
 
 
 @patch("climepi.app._controller.epimod.get_example_model", autospec=True)

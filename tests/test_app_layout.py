@@ -17,7 +17,7 @@ def test_build_page(_):
     template = layout.build_page(controller)
     assert isinstance(template, pn.template.BootstrapTemplate)
     assert template.sidebar[0] == controller.data_controls
-    controller.cleanup_temp_file()
+    controller.close()
 
     controller = app_controller.Controller(
         enable_climate_download=True, enable_local_files=True
@@ -31,7 +31,7 @@ def test_build_page(_):
         controller.climate_download.modal,
         controller.local_files.modal,
     ]
-    controller.cleanup_temp_file()
+    controller.close()
 
 
 @pytest.mark.parametrize(

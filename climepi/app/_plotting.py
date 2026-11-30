@@ -636,6 +636,11 @@ class _PlotController(param.Parameterized):
         self._scope_dict_base: dict[str, Any] | None = None
         self.initialize(ds_in)
 
+    @property
+    def scope(self) -> dict[str, Any] | None:
+        """Return the temporal, spatial and ensemble scope of the data, if any."""
+        return self._scope_dict_base
+
     @param.depends()
     def initialize(self, ds_in: xr.Dataset | None = None) -> None:
         """Initialize the plot controller."""

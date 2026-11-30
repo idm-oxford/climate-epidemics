@@ -5,6 +5,7 @@ import os
 import signal
 import sys
 import traceback
+import warnings
 from threading import current_thread, main_thread
 from typing import Any, Callable, Literal, overload
 
@@ -21,12 +22,14 @@ from climepi.app._retrieval import DOWNLOAD_ROUTE, DownloadHandler
 def run_app(
     clim_dataset_example_base_dir: str | os.PathLike | None = None,
     clim_dataset_example_names: list[str] | None = None,
+    *,
     epi_model_example_names: list[str] | None = None,
     enable_custom_epi_model: bool = True,
     dask_distributed: bool = False,
-    *,
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
+    enable_custom_clim_dataset: bool | None = None,
+    custom_clim_data_dir: str | os.PathLike | None = None,
     **kwargs: Any,
 ) -> pn.io.server.Server | pn.io.threads.StoppableThread:
     """
@@ -54,13 +57,21 @@ def run_app(
         the app.
     enable_climate_download: bool
         Enable retrieving climate data from the sources supported by
-        :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF. Intended
-        for local use. The command-line launcher enables this option automatically.
+        :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
+        temporary file or (if ``enable_local_files`` is also ``True``) a folder on the
+        machine running the app. Intended for local use. The command-line launcher
+        enables this option automatically.
     enable_local_files: bool
-        Enable opening NetCDF files saved on the machine running the app as climate
-        data. App users can browse that machine's folders, so only enable this when
-        running the app for yourself. The command-line launcher enables this option
-        automatically.
+        Enable opening NetCDF files, or CSV time series, saved on the machine running
+        the app as climate data, and saving retrieved data to its folders. App users can
+        browse that machine's folders, so only enable this when running the app for
+        yourself. The command-line launcher enables this option automatically.
+    enable_custom_clim_dataset: bool, optional
+        Deprecated: use ``enable_local_files``, which lets app users open files from
+        any folder. ``True`` enables ``enable_local_files``.
+    custom_clim_data_dir: str or pathlib.Path, optional
+        Deprecated and ignored: with ``enable_local_files``, app users choose files
+        from any folder.
     **kwargs
         Additional keyword arguments to pass to :func:`panel.serve()`.
 
@@ -69,6 +80,16 @@ def run_app(
     panel.io.server.Server or panel.io.threads.StoppableThread
         The server or thread running the app (return value of :func:`panel.serve()`).
     """
+    if enable_custom_clim_dataset is not None or custom_clim_data_dir is not None:
+        warnings.warn(
+            "'enable_custom_clim_dataset' and 'custom_clim_data_dir' are deprecated "
+            "and will be removed in a future version. Use 'enable_local_files=True', "
+            "which lets app users open files from any folder on the computer running "
+            "the app.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        enable_local_files = enable_local_files or bool(enable_custom_clim_dataset)
     logger = get_logger(name="setup")
     logger.info("Setting up the app")
 
@@ -196,9 +217,14 @@ def _cleanup_session(session_id: str) -> None:
     controller = pn.state.cache.get("controllers", {}).pop(session_id, None)
     if controller is None:
         return
-    controller.cleanup_temp_file()
     logger = get_logger(name="session")
-    logger.info("Session cleaned up successfully (deleted temporary file(s))")
+    try:
+        controller.close()
+    except Exception:
+        # Keep closing other sessions, e.g. when the app stops.
+        logger.exception("Could not close a session")
+        return
+    logger.info("Session closed (its temporary files are removed once unused)")
 
 
 def _session_destroyed(

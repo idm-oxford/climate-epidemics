@@ -204,4 +204,4 @@ def test_session_notebook_reproduces_app(mock_get_example_dataset):
             controller.epi_plot_controller._plotter._ds,
         )
     finally:
-        controller.cleanup_temp_file()
+        controller.close()

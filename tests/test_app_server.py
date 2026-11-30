@@ -259,7 +259,9 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
     assert "controllers" not in pn.state.cache
     captured = capsys.readouterr()
     assert "Cleaning up sessions" in captured.out
-    assert "Session cleaned up successfully (deleted temporary file(s))" in captured.out
+    assert (
+        "Session closed (its temporary files are removed once unused)" in captured.out
+    )
     assert "Stopping app" in captured.out
 
 
@@ -331,6 +333,34 @@ def test_run_app_download_route(mock_serve):
         (r"/climepi_download/([\w-]+)", retrieval.DownloadHandler),
     ]
     server.stop()
+
+
+@patch("climepi.app._server._session", autospec=True)
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_deprecated_options(mock_serve, mock_session):
+    """Test that the deprecated custom dataset options enable local files."""
+    with pytest.warns(FutureWarning, match="enable_custom_clim_dataset"):
+        server = app_server.run_app(
+            start=False, enable_custom_clim_dataset=True, custom_clim_data_dir="data"
+        )
+    session = mock_serve.call_args[0][0]["/climepi_app"]
+    session()
+    assert mock_session.call_args.kwargs["enable_local_files"]
+    server.stop()
+    with pytest.raises(TypeError):
+        app_server.run_app(None, None, True)  # options after the first two are keywords
+
+
+def test_cleanup_session_failure(capsys):
+    """Test that a session that cannot be closed does not stop others closing."""
+    failing, other = MagicMock(), MagicMock()
+    failing.close.side_effect = PermissionError("in use")
+    pn.state.cache["controllers"] = {"failing": failing, "other": other}
+    app_server._shutdown()
+    other.close.assert_called_once()
+    captured = capsys.readouterr()
+    assert "Could not close a session" in captured.out
+    assert captured.out.count("Session closed") == 1
 
 
 def test_get_logger(capsys):
@@ -459,9 +489,11 @@ def test_cleanup_session(capsys):
     mock_controller = MagicMock()
     pn.state.cache["controllers"] = {"an_id": mock_controller}
     app_server._cleanup_session("an_id")
-    mock_controller.cleanup_temp_file.assert_called_once()
+    mock_controller.close.assert_called_once()
     captured = capsys.readouterr()
-    assert "Session cleaned up successfully (deleted temporary file(s))" in captured.out
+    assert (
+        "Session closed (its temporary files are removed once unused)" in captured.out
+    )
 
 
 def test_session_destroyed(capsys):
@@ -471,9 +503,11 @@ def test_session_destroyed(capsys):
     session_context = MagicMock()
     session_context.id = "an_id"
     app_server._session_destroyed(session_context)
-    mock_controller.cleanup_temp_file.assert_called_once()
+    mock_controller.close.assert_called_once()
     captured = capsys.readouterr()
-    assert "Session cleaned up successfully (deleted temporary file(s))" in captured.out
+    assert (
+        "Session closed (its temporary files are removed once unused)" in captured.out
+    )
 
 
 def test_shutdown(capsys):
@@ -485,12 +519,12 @@ def test_shutdown(capsys):
     mock_client.return_value.futures = "some futures"
     pn.state.cache["dask_client"] = mock_client
     app_server._shutdown()
-    mock_controller1.cleanup_temp_file.assert_called_once()
-    mock_controller2.cleanup_temp_file.assert_called_once()
+    mock_controller1.close.assert_called_once()
+    mock_controller2.close.assert_called_once()
     mock_client.cancel.assert_called_once_with(mock_client.futures, force=True)
     mock_client.close.assert_called_once()
     captured = capsys.readouterr()
-    assert captured.out.count("Session cleaned up successfully") == 2
+    assert captured.out.count("Session closed") == 2
     assert "Closing Dask client" in captured.out
     assert "Stopping app" in captured.out
     assert pn.state.cache == {}
