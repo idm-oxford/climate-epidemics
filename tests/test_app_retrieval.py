@@ -1,4 +1,4 @@
-"""Regression tests for choosing, retrieving and using online climate data."""
+"""Unit tests for the _retrieval module of the app subpackage."""
 
 import asyncio
 import threading
@@ -17,7 +17,7 @@ import tornado.testing
 import tornado.web
 import xarray as xr
 
-from climepi.app import _climate_download as download
+from climepi.app import _retrieval as retrieval
 from climepi.climdata._data_getter_class import ClimateDataGetter
 from climepi.climdata._isimip import SubsetPendingError
 
@@ -31,7 +31,7 @@ def _run_async(coroutine):
 @pytest.fixture
 def dialog():
     """Create and release a local climate download dialog."""
-    picker = download.ClimateDownload(lambda *_: None)
+    picker = retrieval.ClimateDownload(lambda *_: None)
     yield picker
     picker.close()
 
@@ -92,8 +92,8 @@ def test_unlisted_source_details():
     class _NewDataGetter(ClimateDataGetter):
         data_source = "new"
 
-    assert download._source_details(_NewDataGetter).name == "NEW"
-    assert download._source_information(_NewDataGetter) == ""
+    assert retrieval._source_details(_NewDataGetter).name == "NEW"
+    assert retrieval._source_information(_NewDataGetter) == ""
 
 
 def test_climate_geometry_validation(dialog):
@@ -137,10 +137,10 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
             {"temperature": ("location", [15.2])}, coords={"location": ["Point"]}
         )
 
-    monkeypatch.setattr(download._base.LENS2DataGetter, "get_data", get_data)
+    monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", get_data)
     address = "Oxford, Oxfordshire, England, United Kingdom"
     monkeypatch.setattr(
-        download,
+        retrieval,
         "geocode",
         lambda _: SimpleNamespace(latitude=51.75, longitude=-1.25, address=address),
     )
@@ -196,7 +196,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
             "source still processing", ["https://files.isimip.org/api/v2/1"]
         )
 
-    monkeypatch.setattr(download._base.ISIMIPDataGetter, "get_data", time_out)
+    monkeypatch.setattr(retrieval._base.ISIMIPDataGetter, "get_data", time_out)
     dialog._source.value = "isimip"
     dialog._longitude.value = 1
     dialog._latitude.value = 52
@@ -209,7 +209,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
     def successful_retry(self, *, download):
         return xr.Dataset({"temperature": ("time", [10.0])})
 
-    monkeypatch.setattr(download._base.ISIMIPDataGetter, "get_data", successful_retry)
+    monkeypatch.setattr(retrieval._base.ISIMIPDataGetter, "get_data", successful_retry)
     _run_async(dialog._retrieve())
     assert dialog._status.value == "Climate data ready."
     assert dialog._result is not None
@@ -228,7 +228,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
 def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
     """A failed replacement request cannot export the old selection."""
     monkeypatch.setattr(
-        download._base.LENS2DataGetter,
+        retrieval._base.LENS2DataGetter,
         "get_data",
         lambda self, *, download: xr.Dataset({"temperature": ("time", [10.0])}),
     )
@@ -246,7 +246,7 @@ def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
     def fail(self, *, download):
         raise OSError("source unavailable")
 
-    monkeypatch.setattr(download._base.LENS2DataGetter, "get_data", fail)
+    monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", fail)
     _run_async(dialog._retrieve())
     assert "Climate retrieval failed" in dialog._status.value
     assert dialog._result is None
@@ -256,9 +256,9 @@ def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
 
 def test_oversized_subset_is_refused(dialog, monkeypatch):
     """A request above the size limit reports the size instead of writing it."""
-    monkeypatch.setattr(download, "_MAX_SUBSET_BYTES", 8)
+    monkeypatch.setattr(retrieval, "_MAX_SUBSET_BYTES", 8)
     monkeypatch.setattr(
-        download._base.LENS2DataGetter,
+        retrieval._base.LENS2DataGetter,
         "get_data",
         lambda self, *, download: xr.Dataset({"temperature": ("time", [1.0, 2.0])}),
     )
@@ -274,7 +274,7 @@ def test_oversized_subset_is_refused(dialog, monkeypatch):
 def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     """The app's reason for rejecting a subset is shown to the user."""
     monkeypatch.setattr(
-        download._base.LENS2DataGetter,
+        retrieval._base.LENS2DataGetter,
         "get_data",
         lambda self, *, download: xr.Dataset({"temperature": ("time", [10.0])}),
     )
@@ -302,11 +302,11 @@ def test_download_handler_streams_until_retired():
     directory = TemporaryDirectory()
     path = Path(directory.name) / "subset.nc"
     path.write_bytes(bytes(range(256)) * 5000)  # larger than one streamed piece
-    result = download._Download(directory, path, "subset")
-    route = rf"/{download.DOWNLOAD_ROUTE}/([\w-]+)"
+    result = retrieval._Download(directory, path, "subset")
+    route = rf"/{retrieval.DOWNLOAD_ROUTE}/([\w-]+)"
 
     async def fetch():
-        app = tornado.web.Application([(route, download.DownloadHandler)])
+        app = tornado.web.Application([(route, retrieval.DownloadHandler)])
         sock, port = tornado.testing.bind_unused_port()
         server = tornado.httpserver.HTTPServer(app)
         server.add_sockets([sock])
@@ -332,7 +332,7 @@ def test_download_open_file_failure_releases_file():
     """A file that cannot be opened does not keep its directory in use."""
     directory = TemporaryDirectory()
     path = Path(directory.name) / "subset.nc"
-    result = download._Download(directory, path, "subset")
+    result = retrieval._Download(directory, path, "subset")
     with pytest.raises(FileNotFoundError):
         result.open_file()
     result.retire()
@@ -343,7 +343,7 @@ def test_download_open_file_failure_releases_file():
 def test_choice_group_toggle():
     """Test selecting and clearing every option of a choice group."""
     members = pn.widgets.CheckBoxGroup(label="Members", options=[0, 1, 2], value=[0])
-    toggle = download._choice_group(members, "members")[0][2]
+    toggle = retrieval._choice_group(members, "members")[0][2]
     assert toggle.label == "Select all members"
     toggle.clicks += 1
     assert members.value == [0, 1, 2]
@@ -389,9 +389,9 @@ def test_unavailable_subset(dialog, monkeypatch, geocode_error, data, message):
             raise ValueError("Could not geocode query")
         return SimpleNamespace(latitude=0, longitude=0, address="Null Island")
 
-    monkeypatch.setattr(download, "geocode", geocode)
+    monkeypatch.setattr(retrieval, "geocode", geocode)
     monkeypatch.setattr(
-        download._base.LENS2DataGetter, "get_data", lambda self, *, download: data
+        retrieval._base.LENS2DataGetter, "get_data", lambda self, *, download: data
     )
     dialog._geometry.value = "place"
     dialog._place.value = "Nowhere"
@@ -417,7 +417,7 @@ def test_downloaded_source_files_removed(dialog, monkeypatch):
             coords={"time": time},
         )
 
-    monkeypatch.setattr(download._base.ISIMIPDataGetter, "get_data", get_data)
+    monkeypatch.setattr(retrieval._base.ISIMIPDataGetter, "get_data", get_data)
     dialog._source.value = "isimip"
     dialog._latitude.value, dialog._longitude.value = 52, 1
     _run_async(dialog._retrieve())
@@ -431,7 +431,7 @@ def test_close_during_retrieval(dialog, monkeypatch):
     """Test that a subset retrieved after the session closes is removed."""
     started, release = threading.Event(), threading.Event()
     paths = []
-    prepare = download._prepare_download
+    prepare = retrieval._prepare_download
 
     def prepare_download(request):
         started.set()
@@ -440,9 +440,9 @@ def test_close_during_retrieval(dialog, monkeypatch):
         paths.append(result.path)
         return result
 
-    monkeypatch.setattr(download, "_prepare_download", prepare_download)
+    monkeypatch.setattr(retrieval, "_prepare_download", prepare_download)
     monkeypatch.setattr(
-        download._base.LENS2DataGetter,
+        retrieval._base.LENS2DataGetter,
         "get_data",
         lambda self, *, download: xr.Dataset({"temperature": ("time", [1.0])}),
     )
@@ -469,7 +469,7 @@ def test_open_dataset_failure_releases_file(tmp_path):
         {"time_bnds": (("time", "bnds"), [[time[0], time[1]]] * 2)},
         coords={"time": time},
     ).to_netcdf(path)
-    result = download._Download(directory, path, "subset")
+    result = retrieval._Download(directory, path, "subset")
     with (
         patch.object(xr.DataArray, "load", side_effect=OSError("unreadable")),
         pytest.raises(OSError, match="unreadable"),

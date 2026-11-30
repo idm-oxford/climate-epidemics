@@ -16,7 +16,7 @@ import tornado.web
 import xarray as xr
 
 from climepi._geocoding import geocode
-from climepi.app._app_ui import CONTROL_HELP, MODAL_CSS, StatusMessage
+from climepi.app._components import CONTROL_HELP, MODAL_CSS, StatusMessage
 from climepi.app._local_files import open_netcdf
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial

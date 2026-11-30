@@ -1,17 +1,14 @@
-"""Shared visual elements for the climepi app."""
+"""Reusable widgets and styling for the climepi app."""
 
 import html
 import re
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import panel as pn
 import param
 
-TEMPLATE_CSS = Path(__file__).with_name("_app.css").read_text(encoding="utf-8")
-
-_HEADING_CSS = """
+HEADING_CSS = """
     h2 {
         color: var(--climepi-ink, #102e55);
         font-size: 1.05rem;
@@ -21,7 +18,7 @@ _HEADING_CSS = """
     }
 """
 
-_CARD_STYLES = {
+CARD_STYLES = {
     "background": "#fff",
     "border": "1px solid var(--climepi-line, #cadcf4)",
     "border-radius": "12px",
@@ -29,46 +26,6 @@ _CARD_STYLES = {
     "padding": "18px",
     "min-width": "0",
 }
-
-TAB_CSS = """
-    .bk-header {
-        margin-bottom: 16px;
-        border-bottom-color: var(--climepi-line, #cadcf4) !important;
-    }
-    .bk-headers-wrapper {
-        width: 100%;
-        gap: 6px;
-    }
-    .bk-tab {
-        font-size: .91rem;
-        font-weight: 600;
-        color: var(--climepi-ink, #102e55);
-        padding: 10px 15px;
-        white-space: normal;
-        align-content: center;
-    }
-    :host(.bk-above) .bk-tab {
-        border-radius: 8px 8px 0 0;
-    }
-    :host(.bk-above) .bk-tab.bk-active {
-        background: #fff;
-        border-color: var(--climepi-line, #cadcf4);
-        border-top-color: var(--climepi-accent, #1759a6);
-        box-shadow: inset 0 2px var(--climepi-accent, #1759a6);
-        color: var(--climepi-accent, #1759a6);
-    }
-    .bk-tab:focus-visible {
-        outline: 2px solid var(--climepi-accent, #1759a6);
-    }
-    @media (max-width: 575px) {
-        .bk-tab {
-            flex: 1 1 0;
-            font-size: .83rem;
-            line-height: 1.25;
-            padding: 8px 5px;
-        }
-    }
-"""
 
 CONTROL_HELP = {
     "color": "var(--climepi-muted, #3e5f8b)",
@@ -287,71 +244,10 @@ def control_section(title: str, *controls: Any, **layout: Any) -> pn.Column:
     defaults = {
         "margin": (0, 0, 14, 0),
         "sizing_mode": "stretch_width",
-        "styles": _CARD_STYLES,
+        "styles": CARD_STYLES,
     }
     return pn.Column(
-        pn.pane.HTML(f"<h2>{title}</h2>", margin=0, stylesheets=[_HEADING_CSS]),
+        pn.pane.HTML(f"<h2>{title}</h2>", margin=0, stylesheets=[HEADING_CSS]),
         *controls,
         **(defaults | layout),
-    )
-
-
-def plot_workspace(plot_controller: Any, prerequisites: str) -> pn.FlexBox:
-    """Place plot controls and the resulting chart in a wrapping layout."""
-    controls, plot_view = plot_controller.controls, plot_controller.view
-    options = control_section(
-        "Plot settings",
-        controls,
-        margin=0,
-        styles={**_CARD_STYLES, "flex": "1 1 16rem"},
-    )
-    heading = pn.pane.HTML(margin=(0, 0, 8, 0), stylesheets=[_HEADING_CSS])
-    spinner = pn.indicators.LoadingSpinner(
-        value=True, size=20, color="primary", margin=(0, 10, 8, 0), align="center"
-    )
-    instructions = pn.pane.Markdown(margin=0, styles=CONTROL_HELP)
-    prompt = pn.Column(
-        pn.Row(spinner, heading, margin=0),
-        instructions,
-        margin=0,
-        sizing_mode="stretch_width",
-    )
-
-    def update_state(_event=None) -> None:
-        generating = plot_controller.plot_generating
-        options.visible = bool(controls)
-        prompt.visible = generating or not plot_view
-        spinner.visible = generating
-        heading.object = (
-            "<h2>Generating plot…</h2>" if generating else "<h2>No plot yet</h2>"
-        )
-        instructions.object = (
-            "Large selections can take a minute."
-            if generating
-            else "Set the plot options and select **Generate plot**."
-            if options.visible
-            else prerequisites
-        )
-
-    update_state()
-    controls.param.watch(update_state, "objects")
-    plot_view.param.watch(update_state, "objects")
-    plot_controller.param.watch(update_state, "plot_generating")
-    plot = pn.Column(
-        prompt,
-        plot_view,
-        margin=0,
-        sizing_mode="stretch_width",
-        styles={**_CARD_STYLES, "flex": "3 1 20rem", "overflow-x": "auto"},
-    )
-    return pn.FlexBox(options, plot, gap="16px", sizing_mode="stretch_width")
-
-
-def model_workspace(plot_view: Any) -> pn.Column:
-    """Render the selected model's suitability chart."""
-    return pn.Column(
-        plot_view,
-        sizing_mode="stretch_width",
-        margin=0,
-        styles={**_CARD_STYLES, "overflow-x": "auto"},
     )

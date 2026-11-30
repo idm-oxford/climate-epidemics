@@ -2,7 +2,7 @@
 
 import argparse
 
-from climepi.app._app_construction import run_app
+from climepi.app._server import run_app
 
 parser = argparse.ArgumentParser(description="Run the climepi app locally.")
 parser.add_argument(

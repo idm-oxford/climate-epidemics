@@ -9,8 +9,8 @@ import time
 
 from dask.distributed import LocalCluster
 
-from climepi.app._app_construction import get_logger
 from climepi.app._dask_port_address import DASK_SCHEDULER_PORT
+from climepi.app._server import get_logger
 
 
 def _start_cluster():

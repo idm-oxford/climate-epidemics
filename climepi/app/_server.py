@@ -12,10 +12,10 @@ import bokeh
 import panel as pn
 from dask.distributed import Client
 
-from climepi.app._app_classes_methods import Controller
-from climepi.app._app_ui import TAB_CSS, TEMPLATE_CSS, model_workspace, plot_workspace
-from climepi.app._climate_download import DOWNLOAD_ROUTE, DownloadHandler
+from climepi.app._controller import Controller
 from climepi.app._dask_port_address import DASK_SCHEDULER_ADDRESS
+from climepi.app._layout import build_page
+from climepi.app._retrieval import DOWNLOAD_ROUTE, DownloadHandler
 
 
 def run_app(
@@ -166,11 +166,16 @@ def _session(
     enable_local_files: bool = False,
 ):
     get_logger(name="session").info("Session created")
-    template, controller = _layout(
+    controller = Controller(
         clim_dataset_example_base_dir=clim_dataset_example_base_dir,
         clim_dataset_example_names=clim_dataset_example_names,
         epi_model_example_names=epi_model_example_names,
         enable_custom_epi_model=enable_custom_epi_model,
+        enable_climate_download=enable_climate_download,
+        enable_local_files=enable_local_files,
+    )
+    template = build_page(
+        controller,
         enable_climate_download=enable_climate_download,
         enable_local_files=enable_local_files,
     )
@@ -185,81 +190,6 @@ def _session(
     pn.state.on_session_destroyed(_session_destroyed)
 
     return template
-
-
-def _layout(
-    *,
-    clim_dataset_example_base_dir: str | os.PathLike | None,
-    clim_dataset_example_names: list[str] | None,
-    epi_model_example_names: list[str] | None,
-    enable_custom_epi_model: bool,
-    enable_climate_download: bool = False,
-    enable_local_files: bool = False,
-):
-    template = pn.template.BootstrapTemplate(
-        title="climepi app",
-        header_background="#123f78",
-        header_color="#fff",
-        sidebar_width=328,
-        main_max_width="1440px",
-    )
-    template.config.raw_css = [TEMPLATE_CSS]
-
-    controller = Controller(
-        clim_dataset_example_base_dir=clim_dataset_example_base_dir,
-        clim_dataset_example_names=clim_dataset_example_names,
-        epi_model_example_names=epi_model_example_names,
-        enable_custom_epi_model=enable_custom_epi_model,
-        enable_climate_download=enable_climate_download,
-        enable_local_files=enable_local_files,
-    )
-
-    assert template.sidebar is not None
-    template.sidebar.append(controller.data_controls)
-
-    assert template.main is not None
-    template.main.append(
-        pn.Tabs(
-            (
-                "Climate data",
-                plot_workspace(
-                    controller.clim_plot_controller,
-                    _climate_prompt(enable_climate_download, enable_local_files),
-                ),
-            ),
-            (
-                "Suitability model",
-                model_workspace(controller.epi_model_plot_view),
-            ),
-            (
-                "Projections",
-                plot_workspace(
-                    controller.epi_plot_controller,
-                    "Load climate data and select **Run model**.",
-                ),
-            ),
-            margin=0,
-            sizing_mode="stretch_width",
-            stylesheets=[TAB_CSS],
-        )
-    )
-    for dialog in (controller.climate_download, controller.local_files):
-        if dialog is not None:
-            template.main.append(dialog.modal)
-
-    return template, controller
-
-
-def _climate_prompt(enable_climate_download: bool, enable_local_files: bool) -> str:
-    # Instructions shown until a climate dataset is loaded.
-    sources = ["Load an example dataset"]
-    if enable_climate_download:
-        sources.append("retrieve online data")
-    if enable_local_files:
-        sources.append("open local files")
-    if len(sources) == 1:
-        return "Choose a climate dataset and select **Load data**."
-    return ", ".join(sources[:-1]) + f" or {sources[-1]}."
 
 
 def _cleanup_session(session_id: str) -> None:

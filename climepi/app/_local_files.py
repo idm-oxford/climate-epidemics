@@ -14,7 +14,7 @@ import panel as pn
 import param
 import xarray as xr
 
-from climepi.app._app_ui import MODAL_CSS, StatusMessage
+from climepi.app._components import MODAL_CSS, StatusMessage
 from climepi.climdata._utils import _drop_string_width_encodings
 
 # How NetCDF classic and NetCDF-4 (HDF5) files begin.
