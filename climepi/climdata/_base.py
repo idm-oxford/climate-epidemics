@@ -1,6 +1,7 @@
 """Module defining get_climate_data and get_climate_data_file_names functions."""
 
 import os
+from collections.abc import Callable
 from typing import Any, Literal
 
 import xarray as xr
@@ -322,8 +323,11 @@ def _get_data_getter(
     subset_check_interval: float = 10,
     max_subset_wait_time: float = 20,
     subset_method: Literal["remote", "local"] = "remote",
+    progress: Callable[[str, float | None], None] | None = None,
     **kwargs: Any,
 ) -> ClimateDataGetter:
+    # Create a data getter for the data source. The progress callback (see
+    # ClimateDataGetter) is passed to the data getter of every source.
     data_getter_classes = _data_getter_classes()
     if data_source not in data_getter_classes:
         raise ValueError(f"Data source '{data_source}' not supported.")
@@ -335,4 +339,4 @@ def _get_data_getter(
         )
     elif subset_method != "remote":
         raise ValueError("subset_method is only available for ISIMIP data sources.")
-    return data_getter_classes[data_source](*args, **kwargs)
+    return data_getter_classes[data_source](*args, progress=progress, **kwargs)

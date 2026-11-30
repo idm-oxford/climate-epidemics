@@ -10,6 +10,7 @@ import tempfile
 from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
+import dask
 import dask.array as da
 import netCDF4  # noqa (avoids warning https://github.com/pydata/xarray/issues/7259)
 import numpy as np
@@ -19,8 +20,13 @@ import xarray as xr
 import xarray.testing as xrt
 
 import climepi  # noqa
+from climepi.climdata import _utils as climdata_utils
 from climepi.climdata._data_getter_class import CACHE_DIR, ClimateDataGetter
 from climepi.testing.fixtures import generate_dataset
+
+
+class Cancelled(Exception):
+    """Exception raised by progress callbacks to cancel a retrieval in tests."""
 
 
 def test_init():
@@ -195,7 +201,10 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
     }
     data_source = "warner"
 
-    data_getter = ClimateDataGetter(subset=subset)
+    # Record the reported steps and the processing calls in order
+    events = []
+    progress = MagicMock(side_effect=lambda message, fraction: events.append(message))
+    data_getter = ClimateDataGetter(subset=subset, progress=progress)
     data_getter.data_source = data_source
     data_getter.remote_open_possible = remote_open_possible
 
@@ -213,10 +222,12 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
             data_getter._ds = "topspinner"
 
     def _open_temp_data_side_effect():
+        events.append("_open_temp_data")
         data_getter._ds_temp = "googly"
         data_getter._ds = "googly"
 
     def _process_data_side_effect():
+        events.append("_process_data")
         data_getter._ds = "flipper"
 
     def _delete_temp_side_effect():
@@ -325,6 +336,170 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
             f"times, expected {count_expected}."
         )
     assert data_getter._temp_save_dir is None
+    if not call_counts_expected["_find_remote_data"]:
+        assert events == []
+    elif call_counts_expected["_download_remote_data"]:
+        assert events == [
+            "Finding data on the server...",
+            "Subsetting data...",
+            "Processing data...",
+            "_open_temp_data",
+            "_process_data",
+        ]
+    else:
+        assert events == [
+            "Finding data on the server...",
+            "Subsetting data...",
+            "Processing data...",
+            "_process_data",
+        ]
+
+
+@pytest.mark.parametrize("subset_before_download", [True, False])
+@pytest.mark.parametrize("download", [True, False])
+def test_get_data_console(subset_before_download, download, capsys):
+    """
+    Test the progress shown in the console by the get_data method by default.
+
+    Each step should be printed, followed by where the data were saved (if they were
+    downloaded), with the progress bars of steps closed.
+    """
+    data_getter = ClimateDataGetter(save_dir="outside/edge")
+    data_getter.remote_open_possible = True
+    data_getter._subset_before_download = subset_before_download
+    for method in [
+        "_find_remote_data",
+        "_subset_remote_data",
+        "_open_temp_data",
+        "_delete_temporary",
+    ]:
+        setattr(data_getter, method, MagicMock())
+    # The saved data are opened at the end of a download
+    data_getter._open_local_data = MagicMock(side_effect=[FileNotFoundError, None])
+    data_getter._download_remote_data = MagicMock(
+        side_effect=lambda: data_getter._report_progress("Downloading data...", 0.5)
+    )
+    data_getter._process_data = MagicMock(
+        side_effect=lambda: setattr(data_getter, "_ds", "flipper")
+    )
+    data_getter._save_processed_data = MagicMock(
+        side_effect=lambda: data_getter._report_progress("Saving formatted data...", 1)
+    )
+    with patch.object(climdata_utils, "tqdm") as mock_tqdm:
+        mock_tqdm.return_value.n = 0
+        data_getter.get_data(download=download)
+    steps = ["Finding data on the server..."]
+    if subset_before_download:
+        steps.append("Subsetting data...")
+    if download:
+        steps.extend(
+            [
+                "Downloading data...",
+                "Processing data...",
+                "Saving formatted data...",
+                f"Formatted data saved to '{pathlib.Path('outside/edge')}'.",
+            ]
+        )
+        assert mock_tqdm.call_count == 2
+        assert mock_tqdm.return_value.close.call_count == 2
+    else:
+        steps.append("Processing data...")
+        mock_tqdm.assert_not_called()
+    assert capsys.readouterr().out.splitlines() == steps
+
+
+@patch("requests.get", autospec=True)
+def test_get_data_cancelled(mock_get, tmp_path):
+    """
+    Test cancelling a retrieval by raising an exception from the progress callback.
+
+    The exception should stop the download at once and be passed on, with the
+    temporary files removed and no data saved.
+    """
+    mock_get.return_value.headers = {"content-length": "3072"}
+    mock_get.return_value.iter_content.return_value = [b"a" * 1024] * 3
+    temp_dirs = []
+
+    def _download_remote_data():
+        temp_dirs.append(data_getter._temp_save_dir)
+        data_getter._download_file("https://example.com/data/gabba.nc")
+
+    def _progress(message, fraction):
+        if message == "Downloading file 1 of 1..." and fraction is not None:
+            raise Cancelled
+
+    data_getter = ClimateDataGetter(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1],
+        },
+        save_dir=tmp_path,
+        progress=_progress,
+    )
+    data_getter._find_remote_data = MagicMock()
+    data_getter._subset_remote_data = MagicMock()
+    data_getter._download_remote_data = MagicMock(side_effect=_download_remote_data)
+    data_getter._open_temp_data = MagicMock()
+    with pytest.raises(Cancelled):
+        data_getter.get_data()
+    mock_get.assert_called_once()
+    data_getter._open_temp_data.assert_not_called()
+    assert len(temp_dirs) == 1
+    assert not temp_dirs[0].exists()
+    assert data_getter._temp_save_dir is None
+    assert not any(tmp_path.iterdir())
+
+
+@patch("climepi.climdata._data_getter_class.time", autospec=True)
+def test_wait(mock_time):
+    """
+    Test the _wait method of the ClimateDataGetter class.
+
+    The step should be reported every second while waiting, so that the progress
+    callback can stop the retrieval.
+    """
+    mock_time.monotonic.side_effect = [0, 0, 1, 2, 2.5]
+    progress = MagicMock()
+    data_getter = ClimateDataGetter(progress=progress)
+    data_getter._wait(2.5, "Waiting...")
+    assert [call.args for call in mock_time.sleep.call_args_list] == [
+        (1,),
+        (1,),
+        (0.5,),
+    ]
+    assert progress.call_count == 4
+    progress.assert_called_with("Waiting...", None)
+
+
+@patch("requests.get", autospec=True)
+def test_download_file(mock_get, tmp_path):
+    """
+    Test the _download_file method of the ClimateDataGetter class.
+
+    The file should be downloaded to the temporary directory, reporting the fraction
+    downloaded.
+    """
+    mock_get.return_value.headers = {"content-length": "2048"}
+    mock_get.return_value.iter_content.return_value = [b"a" * 1024] * 2
+    progress = MagicMock()
+    data_getter = ClimateDataGetter(progress=progress)
+    data_getter._temp_save_dir = tmp_path
+    with patch.object(climdata_utils, "_REPORT_INTERVAL", 0):
+        path = data_getter._download_file(
+            "https://example.com/data/gabba.nc", number=2, count=3
+        )
+    assert path == tmp_path / "gabba.nc"
+    assert path.read_bytes() == b"a" * 2048
+    assert mock_get.call_args.args == ("https://example.com/data/gabba.nc",)
+    assert [call.args for call in progress.call_args_list] == [
+        ("Downloading file 2 of 3...", None),
+        ("Downloading file 2 of 3...", 0.5),
+        ("Downloading file 2 of 3...", 1),
+        ("Downloading file 2 of 3...", 1),
+        ("Downloading file 2 of 3...", 1),
+    ]
 
 
 def test_open_local_data():
@@ -579,6 +754,7 @@ def test_save_processed_data(mock_save_mfdataset, mock_mkdir, named_locations):
         ds = ds.climepi.sel_geo(locations)
 
     save_dir = "outside/edge"
+    progress = MagicMock()
 
     data_getter = ClimateDataGetter(
         frequency="monthly",
@@ -590,6 +766,7 @@ def test_save_processed_data(mock_save_mfdataset, mock_mkdir, named_locations):
             "locations": locations if named_locations else None,
         },
         save_dir=save_dir,
+        progress=progress,
     )
     data_getter.data_source = "broad"
     data_getter._ds = ds
@@ -599,6 +776,8 @@ def test_save_processed_data(mock_save_mfdataset, mock_mkdir, named_locations):
     mock_mkdir.assert_called_once_with(
         pathlib.Path(save_dir), parents=True, exist_ok=True
     )
+    mock_save_mfdataset.return_value.compute.assert_called_once()
+    progress.assert_called_once_with("Saving formatted data...", None)
 
     if named_locations:
         mock_save_mfdataset.assert_called_once_with(
@@ -633,6 +812,50 @@ def test_save_processed_data(mock_save_mfdataset, mock_mkdir, named_locations):
             ],
             compute=False,
         )
+
+
+@pytest.mark.parametrize("unlink_fails", [False, True])
+def test_save_processed_data_cancelled(unlink_fails, tmp_path):
+    """
+    Test cancelling the _save_processed_data method of the ClimateDataGetter class.
+
+    The exception raised by the progress callback should be passed on, and partly
+    written files removed where possible so that later retrievals do not open them.
+    """
+    ds = generate_dataset(
+        data_var="temperature",
+        extra_dims={"scenario": ["overcast"], "model": ["length"], "realization": [1]},
+    )
+
+    def _save_mfdataset(datasets, paths, compute):
+        for path in paths:
+            path.touch()
+        return dask.delayed(sum)([dask.delayed(abs)(i) for i in range(10)])
+
+    def _progress(message, fraction):
+        if fraction:
+            raise Cancelled
+
+    data_getter = ClimateDataGetter(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1],
+        },
+        save_dir=tmp_path,
+        progress=_progress,
+    )
+    data_getter._ds = ds
+    with (
+        patch.object(xr, "save_mfdataset", side_effect=_save_mfdataset),
+        patch.object(pathlib.Path, "unlink", side_effect=PermissionError)
+        if unlink_fails
+        else nullcontext(),
+        pytest.raises(Cancelled),
+    ):
+        data_getter._save_processed_data()
+    assert any(tmp_path.iterdir()) == unlink_fails
 
 
 def test_delete_temporary():

@@ -8,7 +8,7 @@ import itertools
 import pathlib
 import shutil
 import zipfile
-from unittest.mock import patch
+from unittest.mock import ANY, MagicMock, patch
 
 import geopy
 import numpy as np
@@ -26,6 +26,7 @@ from climepi.climdata._isimip import (
     ISIMIP4bDataGetter,
     ISIMIPDataGetter,
 )
+from climepi.climdata._utils import _PoochProgress
 from climepi.testing.fixtures import generate_dataset
 
 
@@ -244,6 +245,71 @@ def test_subset_remote_data(mock_geocode, mock_session, subset, operations, stat
         assert [call.args[0] for call in session.get.call_args_list] == job_urls
 
 
+class Cancelled(Exception):
+    """Exception raised by progress callbacks to cancel a retrieval in tests."""
+
+
+@patch("requests.Session", autospec=True)
+@pytest.mark.parametrize("cancel", [False, True])
+def test_subset_remote_data_progress(mock_session, cancel):
+    """
+    Test the progress reported by the _subset_remote_data method while jobs run.
+
+    Each check should report how many jobs have finished, with the status URLs of the
+    pending jobs. An exception raised by the progress callback should stop the wait.
+    """
+    session = mock_session.return_value.__enter__.return_value
+    job_urls = [f"https://files.isimip.org/api/v2/{i}" for i in range(3)]
+    session.post.return_value.json.side_effect = [
+        {"status": "queued", "job_url": url} for url in job_urls
+    ]
+    started, finished = [
+        [
+            {"status": status, "job_url": url, "file_url": f"{url}.zip"}
+            for url in job_urls
+        ]
+        for status in ["started", "finished"]
+    ]
+    # Each check finds one more job finished.
+    session.get.return_value.json.side_effect = [
+        finished[0],
+        started[1],
+        started[2],
+        finished[1],
+        started[2],
+        finished[2],
+    ]
+    messages = []
+
+    def _progress(message, fraction):
+        messages.append(message)
+        if cancel:
+            raise Cancelled
+
+    getter = ISIMIPDataGetter(
+        subset={"locations": ["A", "B", "C"], "lons": [0, 10, 20], "lats": [0, 10, 20]},
+        subset_check_interval=0,
+        progress=_progress,
+    )
+    getter._client_results = [{"path": "00"}]
+    if cancel:
+        with pytest.raises(Cancelled):
+            getter._subset_remote_data()
+        session.get.assert_not_called()
+    else:
+        getter._subset_remote_data()
+        assert getter._client_results == finished
+    expected = [
+        "Waiting for the ISIMIP server to subset the data (0 of 3 jobs finished). "
+        f"Check progress at:\n{job_urls[0]}\n{job_urls[1]}\n{job_urls[2]}",
+        "Waiting for the ISIMIP server to subset the data (1 of 3 jobs finished). "
+        f"Check progress at:\n{job_urls[1]}\n{job_urls[2]}",
+        "Waiting for the ISIMIP server to subset the data (2 of 3 jobs finished). "
+        f"Check progress at:\n{job_urls[2]}",
+    ]
+    assert messages == (expected[:1] if cancel else expected)
+
+
 @pytest.mark.parametrize(
     "subset",
     [
@@ -293,7 +359,8 @@ def test_download_remote_data(mock_zipfile, mock_unlink, mock_create, data_subse
 
     # Set up DataGetter and run _download_remote_data
 
-    data_getter = ISIMIPDataGetter()
+    progress = MagicMock()
+    data_getter = ISIMIPDataGetter(progress=progress)
     data_getter._temp_save_dir = temp_save_dir
     if data_subsetted:
         data_getter._client_results = [
@@ -325,10 +392,7 @@ def test_download_remote_data(mock_zipfile, mock_unlink, mock_create, data_subse
                 registry={f"batch_{batch}.zip": None},
                 retry_if_failed=5,
             )
-            mock_fetch.assert_any_call(
-                f"batch_{batch}.zip",
-                progressbar=True,
-            )
+            mock_fetch.assert_any_call(f"batch_{batch}.zip", progressbar=ANY)
             mock_zipfile.return_value.__enter__.return_value.extractall.assert_any_call(
                 path=temp_save_dir,
                 members=[f"batch_{batch}_file_{y}.nc" for y in [1, 2, 3, 4]],
@@ -343,12 +407,18 @@ def test_download_remote_data(mock_zipfile, mock_unlink, mock_create, data_subse
                 registry={f"file_{file_no}.nc": "sha512:abc"},
                 retry_if_failed=5,
             )
-            mock_fetch.assert_any_call(
-                f"file_{file_no}.nc",
-                progressbar=True,
-            )
+            mock_fetch.assert_any_call(f"file_{file_no}.nc", progressbar=ANY)
         mock_zipfile.return_value.__enter__.return_value.extractall.assert_not_called()
         mock_unlink.assert_not_called()
+    assert all(
+        isinstance(call.kwargs["progressbar"], _PoochProgress)
+        for call in mock_fetch.call_args_list
+    )
+    count = 2 if data_subsetted else 3
+    assert [call.args for call in progress.call_args_list] == [
+        (f"Downloading file {number} of {count}...", None)
+        for number in range(1, count + 1)
+    ]
 
 
 @patch.object(xr, "open_mfdataset", autospec=True)
@@ -566,7 +636,7 @@ def test_retrieval_subset_methods(
     def find_data(getter):
         getter._client_results = [{"file_url": str(path)} for path in paths]
 
-    def download_file(getter, url, known_hash):
+    def download_file(getter, url, known_hash, **kwargs):
         return pathlib.Path(shutil.copy(url, getter._temp_save_dir))
 
     monkeypatch.setattr(ISIMIPDataGetter, "_find_remote_data", find_data)

@@ -4,8 +4,6 @@
 __lazy_modules__ = ["intake", "siphon.catalog", "requests"]
 
 import functools
-import time
-from copy import deepcopy
 from typing import Any, Literal, cast
 
 import intake
@@ -17,7 +15,7 @@ from requests import HTTPError
 
 from climepi._core import ClimEpiDatasetAccessor  # noqa
 from climepi._xcdat import BoundsAccessor, center_times  # noqa
-from climepi.climdata._data_getter_class import RemoteDatasetGetter
+from climepi.climdata._data_getter_class import RemoteDatasetGetter, SubsetPartial
 from climepi.climdata._utils import _get_data_version, _standardize_names_and_units
 
 
@@ -148,15 +146,14 @@ class LENS2DataGetter(CESMDataGetter):
             "/main/intake-catalogs/aws-cesm2-le.json"
         )
         catalog = intake.open_esm_datastore(catalog_url)
-        print("\n")
         catalog_subset = catalog.search(
             variable=["TREFHT", "PRECC", "PRECL"], frequency=frequency
         )
         ds_dict_in = catalog_subset.to_dataset_dict(
             storage_options={"anon": True},
             xarray_combine_by_coords_kwargs={"coords": "minimal", "compat": "override"},
+            progressbar=False,
         )
-        print("\n")
         ds_cmip6_in = xr.concat(
             [
                 ds_dict_in[f"atm.historical.{frequency}.cmip6"],
@@ -344,16 +341,35 @@ class GLENSDataGetter(CESMDataGetter):
             return super().get_data(*args, **{**kwargs, "download": False})
         except ValueError:
             pass
-        for scenario in scenarios:
-            print(f"Getting data for scenario {scenario}...")
-            data_getter_curr = deepcopy(self)
-            data_getter_curr._subset["scenarios"] = [scenario]
-            data_getter_curr._file_names = None
-            data_getter_curr._file_name_da = None
-            data_getter_curr.get_data(*args, **kwargs).close()
+        # Retrieve each scenario with a separate data getter, which reports its
+        # progress through this one with the scenario named.
+        final_message = None
+        try:
+            for number, scenario in enumerate(scenarios, start=1):
+                subset: SubsetPartial = {**self._subset, "scenarios": [scenario]}
+                data_getter_curr = type(self)(
+                    frequency=self._frequency,
+                    subset=subset,
+                    save_dir=self._save_dir,
+                    api_token=self._api_token,
+                    progress=functools.partial(
+                        self._report_scenario_progress,
+                        f"Scenario {scenario} ({number} of {len(scenarios)})",
+                    ),
+                )
+                data_getter_curr.get_data(*args, **kwargs).close()
+            final_message = f"Formatted data saved to '{self._save_dir}'."
+        finally:
+            self._end_progress(final_message)
         return super().get_data(
             *args, **{**kwargs, "force_remake": False, "download": False}
         )
+
+    def _report_scenario_progress(
+        self, scenario_label: str, message: str, fraction: float | None
+    ) -> None:
+        # Report the progress of the retrieval for one of several scenarios.
+        self._report_progress(f"{scenario_label}: {message}", fraction)
 
     def _find_remote_data(self) -> None:
         frequency = self._frequency
@@ -419,9 +435,11 @@ class GLENSDataGetter(CESMDataGetter):
                 except HTTPError as e:
                     if attempt == 2:
                         raise
-                    print(f"HTTP error opening catalog {catalog_url}: {e}")
-                    print("Retrying in 10 seconds...")
-                    time.sleep(10)
+                    self._wait(
+                        10,
+                        f"Error opening a GLENS catalog ({e}). Retrying in 10 "
+                        "seconds...",
+                    )
             dataset_names = [
                 dataset.url_path.split("/")[-1] for dataset in catalog.datasets.values()
             ]

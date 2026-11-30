@@ -1,12 +1,24 @@
 """Utility functions for the climdata subpackage."""
 
+import math
+import sys
+import time
+from collections.abc import Callable
+from typing import Any
+
+import dask.base
 import numpy as np
 import pooch
 import xarray as xr
+from dask.callbacks import Callback, normalize_callback
+from tqdm.auto import tqdm  # type: ignore[import-untyped]
 
 from climepi._version import get_version_dict
 
 FALLBACK_BRANCH = "main"
+# Minimum time in seconds between reports of the fraction of a step completed, so that
+# frequent updates (e.g. for each chunk of a download) do not flood the callback.
+_REPORT_INTERVAL = 0.1
 
 
 def _get_data_version() -> str:
@@ -45,3 +57,158 @@ def _drop_string_width_encodings(ds: xr.Dataset) -> None:
         encoded = variable.encoding.get("dtype")
         if encoded is not None and np.dtype(encoded).kind == "U":
             del variable.encoding["dtype"]
+
+
+class _ConsoleProgress:
+    """Show the steps of a retrieval in the console, with a bar for their progress."""
+
+    def __init__(self) -> None:
+        self._message: str | None = None
+        self._bar: Any = None
+
+    def __call__(self, message: str, fraction: float | None = None) -> None:
+        """Print each new step, and show the fraction of a step completed in a bar."""
+        if message != self._message:
+            self.close()
+            print(message)
+            self._message = message
+        if fraction is not None:
+            if self._bar is None:
+                self._bar = tqdm(
+                    total=100, bar_format="{l_bar}{bar}| [{elapsed}<{remaining}]"
+                )
+            self._bar.update(round(100 * fraction) - self._bar.n)
+
+    def close(self, message: str | None = None) -> None:
+        """Close the progress bar of the current step, and print a final message."""
+        if self._bar is not None:
+            self._bar.close()
+            self._bar = None
+        self._message = None
+        if message is not None:
+            print(message)
+
+
+class _DaskProgress(Callback):
+    """Dask callback passing the fraction of tasks completed to a function."""
+
+    def __init__(self, report: Callable[[float], None]) -> None:
+        super().__init__()
+        self._report = report
+        self._last_report = -math.inf
+
+    def _start_state(self, dsk: Any, state: dict[str, Any]) -> None:
+        # Report the start of the computation.
+        self._last_report = time.monotonic()
+        self._report(0.0)
+
+    def _posttask(
+        self, key: Any, result: Any, dsk: Any, state: dict[str, Any], worker_id: Any
+    ) -> None:
+        # Report the fraction of tasks completed, unless the last report was within
+        # _REPORT_INTERVAL seconds and tasks remain.
+        done = len(state["finished"])
+        total = done + sum(len(state[k]) for k in ("ready", "waiting", "running"))
+        now = time.monotonic()
+        if done == total or now - self._last_report >= _REPORT_INTERVAL:
+            self._last_report = now
+            self._report(done / total)
+
+
+def _compute_with_progress(obj: Any, report: Callable[[float], None]) -> Any:
+    # Compute a dask object (e.g. the delayed result of xarray.Dataset.to_netcdf with
+    # compute=False), passing the fraction of tasks completed to report at the start,
+    # at most every _REPORT_INTERVAL seconds, and at the end. The callback is used for
+    # this computation only (not registered globally), and an exception raised by
+    # report stops the computation and is passed on. Dask.distributed clients do not
+    # run local callbacks, so no fractions are reported when one is in use.
+    if _distributed_client_in_use():
+        return obj.compute()
+    return obj.compute(callbacks=[normalize_callback(_DaskProgress(report))])
+
+
+def _distributed_client_in_use() -> bool:
+    # Return whether dask computations run on a dask.distributed client. No client can
+    # exist unless distributed has been imported, so avoid the cost of importing it
+    # (which dask.base.get_scheduler would otherwise do).
+    distributed = sys.modules.get("distributed")
+    if distributed is None:
+        return False
+    scheduler = dask.base.get_scheduler()
+    return isinstance(getattr(scheduler, "__self__", None), distributed.Client)
+
+
+class _ReportError(Exception):
+    """Wrapper for an exception raised by a progress callback during a download."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+class _PoochProgress:
+    """
+    Progress bar for pooch downloads, passing the fraction downloaded to a function.
+
+    Pooch sets the total size in bytes (0 if unknown) at the start of each download
+    attempt, calls `update` for each chunk downloaded, and calls `close` once the
+    download completes. The fraction is reported at most every `_REPORT_INTERVAL`
+    seconds and on completion, and is None if the size is unknown. Exceptions raised by
+    the function are wrapped in a `_ReportError` so that pooch does not retry the
+    download.
+    """
+
+    def __init__(self, report: Callable[[float | None], None]) -> None:
+        self._report = report
+        self._total = 0
+        self._downloaded = 0
+        self._last_report = -math.inf
+
+    @property
+    def total(self) -> int:
+        """Size of the file in bytes (0 if unknown)."""
+        return self._total
+
+    @total.setter
+    def total(self, total: int) -> None:
+        self._total = total
+        self._downloaded = 0
+
+    def update(self, n: int) -> None:
+        """Count n more bytes downloaded, and report the fraction downloaded."""
+        self._downloaded += n
+        now = time.monotonic()
+        if now - self._last_report >= _REPORT_INTERVAL:
+            self._last_report = now
+            self._send()
+
+    def reset(self) -> None:
+        """Restart the count of bytes downloaded."""
+        self._downloaded = 0
+
+    def close(self) -> None:
+        """Report the fraction downloaded at the end of the download."""
+        self._send()
+
+    def _send(self) -> None:
+        # Report the fraction downloaded (the count can exceed the size, e.g. for
+        # compressed responses).
+        fraction = min(self._downloaded / self._total, 1) if self._total else None
+        try:
+            self._report(fraction)
+        except Exception as exc:
+            raise _ReportError(exc) from exc
+
+
+def _fetch_with_progress(
+    pup: pooch.Pooch, file_name: str, report: Callable[[float | None], None]
+) -> str:
+    # Fetch a file with pooch, passing the fraction downloaded (None if the size is
+    # unknown) to report. Pooch retries downloads that raise a ValueError, so pass on
+    # exceptions raised by report at once rather than letting pooch see them.
+    progressbar = _PoochProgress(report)
+    try:
+        # Pooch accepts progress bar objects, although it annotates the argument as bool
+        return pup.fetch(file_name, progressbar=progressbar)  # type: ignore[arg-type]
+    except _ReportError as exc:
+        raise exc.error from None

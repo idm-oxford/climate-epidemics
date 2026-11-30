@@ -254,7 +254,12 @@ class ISIMIPDataGetter(ClimateDataGetter):
                         "Pending jobs:\n" + "\n".join(pending),
                         pending,
                     )
-                time.sleep(min(self._subset_check_interval, remaining))
+                self._wait(
+                    min(self._subset_check_interval, remaining),
+                    "Waiting for the ISIMIP server to subset the data "
+                    f"({len(jobs) - len(pending)} of {len(jobs)} jobs finished). "
+                    "Check progress at:\n" + "\n".join(pending),
+                )
                 for url in pending:
                     response = session.get(url, timeout=30)
                     response.raise_for_status()
@@ -269,11 +274,14 @@ class ISIMIPDataGetter(ClimateDataGetter):
         assert self._client_results is not None
         assert self._temp_save_dir is not None
         temp_file_names = []
-        for result in self._client_results:
+        count = len(self._client_results)
+        for number, result in enumerate(self._client_results, start=1):
             known_hash = None
             if result.get("checksum") and result.get("checksum_type"):
                 known_hash = f"{result['checksum_type']}:{result['checksum']}"
-            download_path = self._download_file(result["file_url"], known_hash)
+            download_path = self._download_file(
+                result["file_url"], known_hash, number=number, count=count
+            )
             if download_path.suffix == ".zip":
                 with zipfile.ZipFile(download_path) as archive:
                     files = [

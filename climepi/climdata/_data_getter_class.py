@@ -1,20 +1,28 @@
+import contextlib
+import functools
 import itertools
 import os
 import pathlib
 import re
 import shutil
 import tempfile
+import time
 import warnings
+from collections.abc import Callable
 from typing import Any, Literal
 
-import dask.diagnostics
 import numpy as np
 import pooch
 import pydantic
 import xarray as xr
 from typing_extensions import TypedDict
 
-from climepi.climdata._utils import _drop_string_width_encodings
+from climepi.climdata._utils import (
+    _compute_with_progress,
+    _ConsoleProgress,
+    _drop_string_width_encodings,
+    _fetch_with_progress,
+)
 
 # Cache directory for formatted data.
 CACHE_DIR = pooch.os_cache("climepi")
@@ -133,6 +141,14 @@ class ClimateDataGetter:
         provided, a directory within the OS cache directory is used.
     api_token : str, optional
         API token for accessing the data. Only required for some data sources.
+    progress : callable, optional
+        Function called during a retrieval with a short message naming the current
+        step (e.g. "Downloading file 1 of 4...") and, for steps with measurable
+        progress, the fraction of the step completed (between 0 and 1, otherwise
+        None). It is called whenever the step changes and repeatedly during long steps.
+        An exception raised by the function stops the retrieval (removing temporary
+        files) and is passed on to the caller of `get_data`. If not provided, each
+        step is printed, with a progress bar for steps with measurable progress.
     """
 
     data_source: str = ""
@@ -177,6 +193,8 @@ class ClimateDataGetter:
         subset: SubsetPartial | None = None,
         save_dir: str | os.PathLike | None = None,
         api_token: str | None = None,
+        *,
+        progress: Callable[[str, float | None], None] | None = None,
     ) -> None:
         self._frequency = frequency
         subset_full: Subset = {
@@ -204,6 +222,7 @@ class ClimateDataGetter:
         self._file_name_da: xr.DataArray | None = None
         self._file_names: list[str] | None = None
         self._api_token = api_token
+        self._progress = progress if progress is not None else _ConsoleProgress()
 
     @property
     def file_name_da(self) -> xr.DataArray:
@@ -353,31 +372,57 @@ class ClimateDataGetter:
                 "It is not possible to lazily load the remote data. Set download=True ",
                 "to download the data.",
             )
-        print("Finding data files on server...")
-        self._find_remote_data()
-        print("Data found.")
-        if self._subset_before_download:
-            print("Subsetting data...")
-            self._subset_remote_data()
-            print("Data subsetted.")
-        if download:
-            self._temp_save_dir = pathlib.Path(tempfile.mkdtemp(suffix="_climepi"))
-            try:
-                print("Downloading data...")
-                self._download_remote_data()
-                print("Data downloaded.")
-                self._open_temp_data()
+        final_message = None
+        try:
+            self._report_progress("Finding data on the server...")
+            self._find_remote_data()
+            if self._subset_before_download:
+                self._report_progress("Subsetting data...")
+                self._subset_remote_data()
+            if download:
+                self._temp_save_dir = pathlib.Path(tempfile.mkdtemp(suffix="_climepi"))
+                try:
+                    self._download_remote_data()
+                    self._report_progress("Processing data...")
+                    self._open_temp_data()
+                    self._process_data()
+                    self._save_processed_data()
+                finally:
+                    self._delete_temporary()
+                final_message = f"Formatted data saved to '{self._save_dir}'."
+            else:
+                self._report_progress("Processing data...")
                 self._process_data()
-                print("Processing data...")
-                self._save_processed_data()
-                print(f"Formatted data saved to '{self._save_dir}'")
-            finally:
-                self._delete_temporary()
+        finally:
+            self._end_progress(final_message)
+        if download:
             self._open_local_data(**kwargs)
-        else:
-            self._process_data()
         assert self._ds is not None
         return self._ds
+
+    def _report_progress(self, message: str, fraction: float | None = None) -> None:
+        # Report the current step of a retrieval (a short message, usually ending in
+        # "...") and, for steps with measurable progress, the fraction of the step
+        # completed (0 to 1) to the progress callback, which shows them in the console
+        # by default. An exception raised by the callback stops the retrieval.
+        self._progress(message, fraction)
+
+    def _end_progress(self, message: str | None = None) -> None:
+        # Close the progress bar shown in the console (if progress is shown there) at
+        # the end of a retrieval, and print a final message if one is given.
+        if isinstance(self._progress, _ConsoleProgress):
+            self._progress.close(message)
+
+    def _wait(self, seconds: float, message: str) -> None:
+        # Wait for the given time, reporting the given step every second so that the
+        # progress callback can stop the retrieval while it waits.
+        end = time.monotonic() + seconds
+        while True:
+            self._report_progress(message)
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 1))
 
     def _open_local_data(self, **kwargs: Any) -> None:
         # Open the data from the local files (will raise FileNotFoundError if any
@@ -424,12 +469,20 @@ class ClimateDataGetter:
 
     def _download_remote_data(self) -> None:
         # Method for downloading the remotely held data to be implemented in subclasses.
-        # Should download the data to temporary netCDF file(s) and store the file
-        # name(s) in the _temp_file_names attribute.
+        # Should download the data to temporary netCDF file(s), reporting progress, and
+        # store the file name(s) in the _temp_file_names attribute.
         raise NotImplementedError
 
-    def _download_file(self, url: str, known_hash: str | None = None) -> pathlib.Path:
-        # Download a file to this request's temporary directory.
+    def _download_file(
+        self,
+        url: str,
+        known_hash: str | None = None,
+        *,
+        number: int = 1,
+        count: int = 1,
+    ) -> pathlib.Path:
+        # Download a file (number `number` of `count` files to download) to this
+        # request's temporary directory, reporting the fraction downloaded.
         assert self._temp_save_dir is not None
         base_url, file_name = url.rsplit("/", maxsplit=1)
         downloader = pooch.create(
@@ -438,7 +491,15 @@ class ClimateDataGetter:
             registry={file_name: known_hash},
             retry_if_failed=5,
         )
-        return pathlib.Path(downloader.fetch(file_name, progressbar=True))
+        message = f"Downloading file {number} of {count}..."
+        self._report_progress(message)
+        return pathlib.Path(
+            _fetch_with_progress(
+                downloader,
+                file_name,
+                functools.partial(self._report_progress, message),
+            )
+        )
 
     def _open_temp_data(self, **kwargs: Any) -> None:
         # Open the downloaded data from the temporary file(s), and store the dataset in
@@ -537,9 +598,20 @@ class ClimateDataGetter:
             )
             datasets.append(ds_curr)
             save_paths.append(save_path_curr)
-        delayed_obj = xr.save_mfdataset(datasets, save_paths, compute=False)
-        with dask.diagnostics.ProgressBar():
-            delayed_obj.compute()
+        message = "Saving formatted data..."
+        self._report_progress(message)
+        try:
+            delayed_obj = xr.save_mfdataset(datasets, save_paths, compute=False)
+            _compute_with_progress(
+                delayed_obj, functools.partial(self._report_progress, message)
+            )
+        except BaseException:
+            # Remove partly written files, which would otherwise be opened as complete
+            # data by later retrievals.
+            for save_path in save_paths:
+                with contextlib.suppress(OSError):
+                    save_path.unlink(missing_ok=True)
+            raise
 
     def _delete_temporary(self) -> None:
         # Close and remove temporary files even when retrieval fails partway through.
@@ -609,9 +681,12 @@ class RemoteDatasetGetter(ClimateDataGetter):
         assert self._temp_save_dir is not None
         assert self._ds is not None
         temp_file_name = "temp_data.nc"
+        message = "Downloading data..."
+        self._report_progress(message)
         delayed_obj = self._ds.to_netcdf(
             self._temp_save_dir / temp_file_name, compute=False
         )
-        with dask.diagnostics.ProgressBar():
-            delayed_obj.compute()
+        _compute_with_progress(
+            delayed_obj, functools.partial(self._report_progress, message)
+        )
         self._temp_file_names = [temp_file_name]
