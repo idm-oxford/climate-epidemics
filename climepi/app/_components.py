@@ -1,12 +1,19 @@
 """Reusable widgets and styling for the climepi app."""
 
+import asyncio
 import html
+import logging
 import re
 from typing import Any
 from urllib.parse import urlparse
 
 import panel as pn
 import param
+from panel.widgets.base import CompositeWidget
+
+from climepi._geocoding import geocode
+
+_LOGGER = logging.getLogger(__name__)
 
 HEADING_CSS = """
     h2 {
@@ -251,3 +258,109 @@ def control_section(title: str, *controls: Any, **layout: Any) -> pn.Column:
         *controls,
         **(defaults | layout),
     )
+
+
+def _format_point(latitude: float, longitude: float) -> str:
+    # Write coordinates in degrees north/south and east/west, e.g. "51.75° N, 1.26° W".
+    north_south = "N" if latitude >= 0 else "S"
+    east_west = "E" if longitude >= 0 else "W"
+    return f"{abs(latitude):.2f}° {north_south}, {abs(longitude):.2f}° {east_west}"
+
+
+class PlaceFinder(CompositeWidget):
+    """
+    Enter a place name and look it up, to check which place the name finds.
+
+    Looking up a name shows the address and coordinates found, with a link to a map,
+    before the name is used for data.
+    """
+
+    value = param.String(default="", doc="The place name entered.")
+
+    _composite_type = pn.Column
+
+    def __init__(
+        self,
+        *,
+        placeholder: str = "e.g. Oxford, United Kingdom",
+        description: str | None = None,
+        max_length: int = 160,
+        **params: Any,
+    ) -> None:
+        super().__init__(**params)
+        self._input = pn.widgets.TextInput(
+            label=self.label,
+            placeholder=placeholder,
+            description=description,
+            max_length=max_length,
+            margin=(0, 8, 0, 0),
+            sizing_mode="stretch_width",
+        )
+        self._input.link(self, value="value", bidirectional=True)
+        self._input.param.watch(self._find, "enter_pressed")
+        self._button = pn.widgets.Button(
+            label="Find",
+            icon="search",
+            color="primary",
+            variant="outline",
+            align="end",
+            margin=0,
+            on_click=self._find,
+        )
+        self._result = pn.pane.HTML(
+            "",
+            visible=False,
+            margin=(4, 0, 0, 0),
+            styles=CONTROL_HELP,
+            stylesheets=[LINK_CSS],
+            sizing_mode="stretch_width",
+        )
+        self._composite[:] = [
+            pn.Row(self._input, self._button, margin=0, sizing_mode="stretch_width"),
+            self._result,
+        ]
+
+    @param.depends("disabled", watch=True)
+    def _update_disabled(self) -> None:
+        # Disable the name and the button together.
+        self._input.disabled = self._button.disabled = self.disabled
+
+    @param.depends("value", watch=True)
+    def _clear_result(self) -> None:
+        # A result describes the name it was found for.
+        self._show("")
+
+    def _show(self, message: str) -> None:
+        self._result.object = message
+        self._result.visible = bool(message)
+
+    async def _find(self, _event: Any = None) -> None:
+        # Look up the entered name and show the place found, unless the name has
+        # changed in the meantime.
+        query = (self._input.value_input or "").strip()
+        if not query:
+            self._show("Enter a place name to find it.")
+            return
+        self._button.loading = True
+        try:
+            point = await asyncio.to_thread(geocode, query)
+        except ValueError:
+            message = "Place not found. Try a more specific name."
+        except Exception:
+            _LOGGER.exception("Place search failed")
+            message = "The place search is unavailable. Try again later."
+        else:
+            latitude, longitude = point.latitude, point.longitude
+            url = (
+                f"https://www.openstreetmap.org/?mlat={latitude:.5f}&mlon="
+                f"{longitude:.5f}#map=10/{latitude:.5f}/{longitude:.5f}"
+            )
+            message = (
+                f"Found: {html.escape(point.address)} "
+                f"({_format_point(latitude, longitude)}) · "
+                f'<a href="{url}" target="_blank" rel="noopener">View on map</a>'
+            )
+        finally:
+            self._button.loading = False
+        if (self._input.value_input or "").strip() == query:
+            self._show(message)

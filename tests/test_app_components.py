@@ -1,9 +1,20 @@
 """Unit tests for the _components module of the app subpackage."""
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import param
 import pytest
 
 from climepi.app import _components as app_components
+
+
+def _run_async(coroutine):
+    # Run a coroutine outside any event loop that other tests left running.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coroutine).result()
 
 
 @pytest.mark.parametrize(
@@ -61,3 +72,85 @@ def test_status_message_tone():
     explicit = app_components.StatusMessage(tone="neutral")
     explicit.value = "Place not found."
     assert explicit.tone == "neutral"
+
+
+@pytest.mark.parametrize(
+    "latitude,longitude,expected",
+    [(51.752, -1.2577, "51.75° N, 1.26° W"), (-33.9, 151.2, "33.90° S, 151.20° E")],
+)
+def test_format_point(latitude, longitude, expected):
+    """Test writing coordinates in degrees north/south and east/west."""
+    assert app_components._format_point(latitude, longitude) == expected
+
+
+def _type_place(finder, name):
+    # Enter a place name as a user would, updating the text as it is typed.
+    finder._input.value_input = name
+    finder._input.value = name
+
+
+def test_place_finder_found():
+    """Test that finding a place shows its address, coordinates and a map link."""
+    finder = app_components.PlaceFinder(label="Place name", disabled=False)
+    assert finder._input.label == "Place name"
+    _type_place(finder, " Oxford ")
+    assert finder.value == " Oxford "
+    point = SimpleNamespace(
+        latitude=51.752, longitude=-1.2577, address="Oxford, <England>"
+    )
+    with patch.object(app_components, "geocode", return_value=point) as geocode:
+        _run_async(finder._find())
+    geocode.assert_called_once_with("Oxford")
+    assert finder._result.visible
+    assert "Found: Oxford, &lt;England&gt; (51.75° N, 1.26° W)" in (
+        finder._result.object
+    )
+    assert "mlat=51.75200&mlon=-1.25770#map=10/51.75200/-1.25770" in (
+        finder._result.object
+    )
+    assert not finder._button.loading
+    # Changing the name clears the result.
+    _type_place(finder, "Oxford, Mississippi")
+    assert not finder._result.visible
+
+
+@pytest.mark.parametrize(
+    "error,message",
+    [
+        (ValueError("Could not geocode"), "Place not found"),
+        (RuntimeError("Service down"), "The place search is unavailable"),
+    ],
+)
+def test_place_finder_errors(error, message):
+    """Test that a place that is not found, or a failed search, is explained."""
+    finder = app_components.PlaceFinder(label="Place name")
+    _type_place(finder, "Nowhere")
+    with patch.object(app_components, "geocode", side_effect=error):
+        _run_async(finder._find())
+    assert message in finder._result.object
+    assert not finder._button.loading
+
+
+def test_place_finder_empty_and_stale():
+    """Test finding without a name, and a result arriving after the name changed."""
+    finder = app_components.PlaceFinder(label="Place name")
+    _run_async(finder._find())
+    assert finder._result.object == "Enter a place name to find it."
+
+    def geocode(_query):
+        finder._input.value_input = "Somewhere else"
+        return SimpleNamespace(latitude=0, longitude=0, address="Null Island")
+
+    _type_place(finder, "Null Island")
+    with patch.object(app_components, "geocode", side_effect=geocode):
+        _run_async(finder._find())
+    assert not finder._result.visible
+
+
+def test_place_finder_disabled():
+    """Test that disabling the finder disables the name and the button."""
+    finder = app_components.PlaceFinder(label="Place name")
+    finder.disabled = True
+    assert finder._input.disabled and finder._button.disabled
+    finder.disabled = False
+    assert not finder._input.disabled and not finder._button.disabled

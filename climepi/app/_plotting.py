@@ -16,6 +16,7 @@ from climepi._xcdat import _infer_freq
 from climepi.app._background import SessionTask
 from climepi.app._components import (
     CONTROL_HELP,
+    PlaceFinder,
     StatusMessage,
     parameter_controls,
 )
@@ -337,6 +338,13 @@ class _PlotController(param.Parameterized):
             sizing_mode="stretch_width",
             disabled=self._task.param.busy,
         )
+        self._location_finder = PlaceFinder(
+            label="Location",
+            description="Geocoding uses OpenStreetMap "
+            "(https://openstreetmap.org/copyright).",
+            margin=(6, 0),
+            sizing_mode="stretch_width",
+        )
         self._ds_base: xr.Dataset | None = None
         self._scope_dict_base: dict[str, Any] | None = None
         self.initialize(ds_in)
@@ -356,12 +364,7 @@ class _PlotController(param.Parameterized):
         widgets = {
             "plot_type": {"label": "Plot type"},
             "data_var": {"label": "Data variable"},
-            "location_string": {
-                "label": "Location",
-                "placeholder": "e.g. Oxford, United Kingdom",
-                "description": "Geocoding uses OpenStreetMap "
-                "(https://openstreetmap.org/copyright).",
-            },
+            "location_string": self._location_finder,
             "location_selection": {"label": "Location"},
             "temporal_scope": {"label": "Temporal resolution"},
             "year_range": {"label": "Year range"},

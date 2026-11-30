@@ -541,6 +541,8 @@ class TestPlotController:
                 2000,
             )
             assert plot_controller.location_string == ""
+            plot_controller._location_finder.value = "Tokyo"
+            assert plot_controller.location_string == "Tokyo"
             assert len(plot_controller.controls) == 1
             assert plot_controller.controls[0][0].widgets is not None
             assert len(plot_controller.view) == 0

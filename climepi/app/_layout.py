@@ -90,7 +90,7 @@ def build_page(
                 model_workspace(controller.epi_model_plot_view),
             ),
             (
-                "Projections",
+                "Suitability projections",
                 plot_workspace(
                     controller.epi_plot_controller,
                     "Load climate data and select **Run model**.",

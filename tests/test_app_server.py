@@ -240,7 +240,7 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
             controls["model"].set()
             expect(page.get_by_text("Model run complete", exact=True)).to_be_visible()
 
-            page.get_by_text("Projections", exact=True).click()
+            page.get_by_text("Suitability projections", exact=True).click()
             page.get_by_role("button", name="Generate plot").click()
             expect(page.get_by_text("Generating plot...", exact=True)).to_be_visible()
             controls["plot"].set()

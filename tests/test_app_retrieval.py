@@ -58,10 +58,14 @@ def test_source_selection_and_year_constraints(dialog):
     dialog._source.value = "isimip4b"
     dialog._scenarios.value = ["esm-hist"]
     assert (dialog._start.start, dialog._end.end) == (1850, 2021)
+    assert dialog._years_hint.object == (
+        "Available for the selected scenarios and realizations: 1850–2021."
+    )
     dialog._start.value, dialog._end.value = 2000, 2001
     dialog._longitude.value, dialog._latitude.value = 1, 52
     dialog._scenarios.value = ["esm-hist", "esm-scen7-vl"]
     assert (dialog._start.value, dialog._end.value) == (2000, 2001)
+    assert dialog._years_hint.object == retrieval._NO_COMMON_YEARS
     with pytest.raises(ValueError, match="no years in common"):
         dialog._request()
 
@@ -69,6 +73,7 @@ def test_source_selection_and_year_constraints(dialog):
     assert dialog._scenarios.options == ["historical"]
     assert dialog._models.value == ["era5"]
     assert dialog._realizations.value == [0]
+    assert dialog._realizations.label == "Realizations"
 
     dialog._source.value = "arise"
     assert (dialog._start.start, dialog._end.end) == (2015, 2100)
@@ -342,21 +347,23 @@ def test_download_open_file_failure_releases_file():
 
 def test_choice_group_toggle():
     """Test selecting and clearing every option of a choice group."""
-    members = pn.widgets.CheckBoxGroup(label="Members", options=[0, 1, 2], value=[0])
-    toggle = retrieval._choice_group(members, "members")[0][2]
-    assert toggle.label == "Select all members"
+    realizations = pn.widgets.CheckBoxGroup(
+        label="Realizations", options=[0, 1, 2], value=[0]
+    )
+    toggle = retrieval._choice_group(realizations, "realizations")[0][2]
+    assert toggle.label == "Select all realizations"
     toggle.clicks += 1
-    assert members.value == [0, 1, 2]
-    assert toggle.label == "Clear all members"
+    assert realizations.value == [0, 1, 2]
+    assert toggle.label == "Clear all realizations"
     toggle.clicks += 1
-    assert members.value == []
+    assert realizations.value == []
 
 
 def test_request_validation(dialog):
     """Test that incomplete requests are explained before anything is retrieved."""
     dialog._latitude.value, dialog._longitude.value = 52, 1
     dialog._scenarios.value = []
-    with pytest.raises(ValueError, match="at least one scenario"):
+    with pytest.raises(ValueError, match="scenario, climate model and realization"):
         dialog._request()
     dialog._scenarios.value = ["ssp370"]
     dialog._start.value, dialog._end.value = 2030, 2025

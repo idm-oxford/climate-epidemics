@@ -16,7 +16,7 @@ import tornado.web
 import xarray as xr
 
 from climepi._geocoding import geocode
-from climepi.app._components import CONTROL_HELP, MODAL_CSS, StatusMessage
+from climepi.app._components import CONTROL_HELP, MODAL_CSS, PlaceFinder, StatusMessage
 from climepi.app._local_files import open_netcdf
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
@@ -28,13 +28,16 @@ _LOG = logging.getLogger(__name__)
 _MAX_SUBSET_BYTES = 2 * 1024**3
 # Retrieved files are served from this route (see DownloadHandler and run_app).
 DOWNLOAD_ROUTE = "climepi_download"
+_NO_COMMON_YEARS = (
+    "The selected scenarios have no years in common. Retrieve them separately."
+)
 _FREQUENCIES = {"Daily": "daily", "Monthly": "monthly", "Yearly": "yearly"}
 _GEOMETRIES = {
     "Point by coordinates": "point",
     "Point by place name": "place",
     "Bounding box": "box",
 }
-_MEMBER_CHOICES_CSS = """
+_REALIZATION_CHOICES_CSS = """
 .bk-input-group.bk-inline {
     flex-wrap: wrap;
     gap: 0.25rem 0.5rem;
@@ -105,7 +108,7 @@ _SOURCE_DETAILS = {
         "GLENS",
         "CESM1 simulations comparing stratospheric aerosol injection with an RCP8.5 "
         "reference. Full source grids are downloaded before subsetting, so start with "
-        "a short period and one ensemble member.",
+        "a short period and one realization.",
         "https://rda.ucar.edu/datasets/d651064/",
     ),
     "isimip": _SourceDetails(
@@ -161,7 +164,7 @@ def _choice_group(
     widget: pn.widgets.CheckBoxGroup, noun: str, *, wide: bool = False
 ) -> pn.Column:
     toggle = pn.widgets.Button(
-        variant="outline", color="primary", margin=0, height=28, width=134
+        variant="outline", color="primary", margin=0, height=28, width=172
     )
 
     def update_toggle(*_events) -> None:
@@ -349,7 +352,7 @@ def _prepare_download(request: _SubsetRequest) -> _Download:
                 raise _SubsetUnavailable(
                     f"This selection is about {data.nbytes / 1024**3:.1f} GB, above "
                     f"the {_MAX_SUBSET_BYTES / 1024**3:.0f} GB limit. Choose fewer "
-                    "years or ensemble members, or a smaller area."
+                    "years or realizations, or a smaller area."
                 )
             if request.place:
                 # Match sel_geo, which records the address found for a place name.
@@ -387,7 +390,7 @@ class ClimateDownload:
         self._scenarios = pn.widgets.CheckBoxGroup(label="Scenarios")
         self._models = pn.widgets.CheckBoxGroup(label="Climate models")
         self._realizations = pn.widgets.CheckBoxGroup(
-            label="Ensemble members", inline=True, stylesheets=[_MEMBER_CHOICES_CSS]
+            label="Realizations", inline=True, stylesheets=[_REALIZATION_CHOICES_CSS]
         )
         self._start = pn.widgets.IntInput(label="First year")
         self._end = pn.widgets.IntInput(label="Last year")
@@ -396,17 +399,12 @@ class ClimateDownload:
         )
         self._longitude = self._coordinate("Longitude (°)", 180)
         self._latitude = self._coordinate("Latitude (°)", 90)
-        self._place = pn.widgets.TextInput(
-            label="Place name",
-            placeholder="e.g. Oxford, United Kingdom",
-            max_length=160,
-        )
+        self._place = PlaceFinder(label="Place name", sizing_mode="stretch_width")
         self._west = self._coordinate("West longitude (°)", 180)
         self._east = self._coordinate("East longitude (°)", 180)
         self._south = self._coordinate("South latitude (°)", 90)
         self._north = self._coordinate("North latitude (°)", 90)
         self._point_fields = _row(self._latitude, self._longitude)
-        self._place.sizing_mode = "stretch_width"
         self._place_fields = pn.Column(
             self._place,
             pn.pane.Markdown(
@@ -439,6 +437,9 @@ class ClimateDownload:
             self._north,
         )
         self._source_info = pn.pane.Markdown(
+            margin=(0, 5), styles=CONTROL_HELP, sizing_mode="stretch_width"
+        )
+        self._years_hint = pn.pane.Markdown(
             margin=(0, 5), styles=CONTROL_HELP, sizing_mode="stretch_width"
         )
         self._status = StatusMessage(
@@ -476,11 +477,12 @@ class ClimateDownload:
             pn.FlexBox(
                 _choice_group(self._scenarios, "scenarios"),
                 _choice_group(self._models, "models"),
-                _choice_group(self._realizations, "members", wide=True),
+                _choice_group(self._realizations, "realizations", wide=True),
                 gap="0 0.75rem",
                 sizing_mode="stretch_width",
             ),
             _row(self._start, self._end),
+            self._years_hint,
             self._geometry,
             self._point_fields,
             self._place_fields,
@@ -527,8 +529,8 @@ class ClimateDownload:
         self._scenarios.param.update(options=scenarios, value=scenarios[:1])
         models = source.available_models
         self._models.param.update(options=models, value=models[:1])
-        members = source.available_realizations
-        self._realizations.param.update(options=members, value=members[:1])
+        realizations = source.available_realizations
+        self._realizations.param.update(options=realizations, value=realizations[:1])
         self._update_years(reset=True)
 
     def _update_years(self, *_events, reset: bool = False) -> None:
@@ -537,8 +539,13 @@ class ClimateDownload:
             self._realizations.value,
         )
         if minimum > maximum:
-            # Leave the years as they are; _request explains the problem.
+            # Leave the years as they are; _request also refuses the selection.
+            self._years_hint.object = _NO_COMMON_YEARS
             return
+        self._years_hint.object = (
+            f"Available for the selected scenarios and realizations: "
+            f"{minimum}–{maximum}."
+        )
         if reset:
             first = max(min(2020, maximum), minimum)
             last = min(first + 4, maximum)
@@ -569,24 +576,21 @@ class ClimateDownload:
         start, end = self._start.value, self._end.value
         scenarios = self._scenarios.value
         models = self._models.value
-        members = self._realizations.value
-        if not scenarios or not models or not members:
+        realizations = self._realizations.value
+        if not scenarios or not models or not realizations:
             raise ValueError(
-                "Select at least one scenario, climate model and ensemble member."
+                "Select at least one scenario, climate model and realization."
             )
-        minimum, maximum = source.year_limits(scenarios, members)
+        minimum, maximum = source.year_limits(scenarios, realizations)
         if minimum > maximum:
-            raise ValueError(
-                "The selected scenarios have no years in common. Retrieve them "
-                "separately."
-            )
+            raise ValueError(_NO_COMMON_YEARS)
         if start is None or end is None or not minimum <= start <= end <= maximum:
             raise ValueError(f"Select years in order from {minimum} to {maximum}.")
         subset: SubsetPartial = {
             "years": list(range(start, end + 1)),
             "scenarios": scenarios.copy(),
             "models": models.copy(),
-            "realizations": members.copy(),
+            "realizations": realizations.copy(),
         }
         place = None
         if self._geometry.value == "box":
