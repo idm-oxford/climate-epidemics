@@ -383,7 +383,9 @@ def _prepare_download(
         subset["lats"] = [point.latitude]
         address = point.address
 
-    directory = TemporaryDirectory(prefix="climepi-subset-")
+    # Windows cannot remove a file left open by a write that was stopped, so leave it
+    # rather than hide why the retrieval stopped.
+    directory = TemporaryDirectory(prefix="climepi-subset-", ignore_cleanup_errors=True)
     years = subset["years"]
     filename = f"climepi-{request.source.data_source}-{request.frequency}-{years[0]}"
     if len(years) > 1:
@@ -418,6 +420,8 @@ def _prepare_download(
                 if getter.remote_open_possible
                 else "Saving the NetCDF file..."
             )
+            # Stop a cancelled retrieval before the file is created.
+            progress.report(step)
             _compute_with_progress(
                 data.to_netcdf(path, engine="h5netcdf", compute=False),
                 lambda fraction: progress.report(step, fraction),
