@@ -793,7 +793,9 @@ class ClimEpiDatasetAccessor:
         """
         Generate a map plot of a data variable.
 
-        Wraps :meth:`hvplot.hvPlot.quadmesh`.
+        Wraps :meth:`hvplot.hvPlot.quadmesh`. Data with longitudes from 0 to 360 are
+        plotted with longitudes from -180 to 180 (centering global maps on the prime
+        meridian), unless this would split a region crossing the antimeridian.
 
         Parameters
         ----------
@@ -817,7 +819,7 @@ class ClimEpiDatasetAccessor:
 
         data_var = self._process_data_var_argument(data_var)
         da_plot = (
-            self._obj[data_var]
+            _center_longitudes(self._obj[[data_var]])[data_var]
             .squeeze()
             .astype(
                 # quadmesh with project=True seems to require float dtype
@@ -1124,3 +1126,18 @@ class ClimEpiDatasetAccessor:
             """Multiple data variables present. The data variable to use must be
             specified."""
         )
+
+
+def _center_longitudes(ds: xr.Dataset) -> xr.Dataset:
+    # Express longitudes from -180 to 180 if any exceed 180, unless the largest gap
+    # between neighboring longitudes would grow (as for a region crossing the
+    # antimeridian, e.g. from 170 to 190).
+    if "lon" not in ds.dims or ds.lon.size < 2 or not (ds.lon > 180).any():
+        return ds
+    lon = np.sort(ds.lon.values)
+    swapped = np.sort((lon + 180) % 360 - 180)
+    if np.diff(swapped).max() > np.diff(lon).max():
+        return ds
+    return ds.assign_coords(
+        lon=ds.lon.copy(data=(ds.lon.values + 180) % 360 - 180)
+    ).sortby("lon")

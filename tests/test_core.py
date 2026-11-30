@@ -17,7 +17,7 @@ import xarray.testing as xrt
 import holoviews.testing as hvt
 from scipy.stats import norm
 
-from climepi import ClimEpiDatasetAccessor, _ensemble_stats, epimod
+from climepi import ClimEpiDatasetAccessor, _core, _ensemble_stats, epimod
 from climepi.testing.fixtures import generate_dataset
 
 
@@ -831,6 +831,44 @@ def test_plot_map():
     hvt.assert_element_equal(result.QuadMesh.I, quadmesh_expected)
     assert isinstance(result.Coastline.I, geoviews.element.geo.Feature)
     assert isinstance(result.Ocean.I, geoviews.element.geo.Feature)
+
+
+def test_plot_map_centers_longitudes():
+    """
+    Test that the plot_map method plots longitudes from 0 to 360 from -180 to 180.
+
+    The test dataset's longitudes (0, 1.875, 356.25 and 358.125) cover a region
+    around the prime meridian.
+    """
+    ds = generate_dataset(data_var="temperature").isel(time=0)
+    result = ds.climepi.plot_map(rasterize=False, project=False).QuadMesh.I.data
+    assert result.lon.values.tolist() == [-3.75, -1.875, 0, 1.875]
+    npt.assert_equal(
+        result.temperature.values,
+        ds.temperature.sel(lon=[356.25, 358.125, 0, 1.875]).values,
+    )
+
+
+@pytest.mark.parametrize(
+    "lon,expected",
+    [
+        ([45, 135, 225, 315], [-135, -45, 45, 135]),  # global
+        ([170, 180, 190], [170, 180, 190]),  # crossing the antimeridian
+        ([-10, 0, 10], [-10, 0, 10]),  # already from -180 to 180
+        ([200], [200]),  # a single longitude
+    ],
+)
+def test_center_longitudes(lon, expected):
+    """Test the _center_longitudes function, which keeps regions contiguous."""
+    ds = xr.Dataset(
+        {"temperature": ("lon", np.arange(len(lon), dtype=float))},
+        coords={"lon": lon},
+    )
+    result = _core._center_longitudes(ds)
+    assert result.lon.values.tolist() == expected
+    # Values stay with their longitudes.
+    original = [value if value in lon else value % 360 for value in expected]
+    npt.assert_equal(result.temperature.values, ds.temperature.sel(lon=original).values)
 
 
 @pytest.mark.parametrize("fraction", [True, False])
