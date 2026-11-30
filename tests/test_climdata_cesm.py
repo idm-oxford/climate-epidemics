@@ -903,7 +903,8 @@ class TestGLENSDataGetter:
 
         The parent method should be overriden if full_download is False.
         """
-        data_getter = GLENSDataGetter(frequency="daily")
+        progress = MagicMock()
+        data_getter = GLENSDataGetter(frequency="daily", progress=progress)
         data_getter._urls = [
             "some/url.edu/path/file1.nc",
             "some/url.edu/path/file2.nc",
@@ -917,6 +918,10 @@ class TestGLENSDataGetter:
         data_getter._download_remote_data()
         mock_parent_download.assert_not_called()
         assert mock_pooch_create.call_count == 3
+        # Each file is counted in the progress reported.
+        assert [call.args[0] for call in progress.call_args_list] == [
+            f"Downloading file {number} of 3..." for number in (1, 2, 3)
+        ]
         for kwargs in [
             {
                 "base_url": "some/url.edu/path",

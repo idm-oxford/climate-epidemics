@@ -93,12 +93,14 @@ def linkify(text: str) -> str:
 def status_tone(message: str) -> str:
     """Classify an operation status message for coloring."""
     text = message.strip().lower()
+    # Check outcomes first, since a success message can name a dataset whose name
+    # contains, e.g., "error".
+    if text.startswith(("data loaded", "model run complete", "plot generated")):
+        return "success"
     if any(word in text for word in ("failed", "error", "need to")):
         return "danger"
     if text.endswith(("...", "…")):
         return "info"
-    if text.startswith(("data loaded", "model run complete", "plot generated")):
-        return "success"
     return "neutral"
 
 

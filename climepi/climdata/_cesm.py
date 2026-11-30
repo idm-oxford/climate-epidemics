@@ -472,7 +472,10 @@ class GLENSDataGetter(CESMDataGetter):
         # Download the remote data files to a temporary directory.
         urls = self._urls
         assert urls is not None
-        self._temp_file_names = [self._download_file(url).name for url in urls]
+        self._temp_file_names = [
+            self._download_file(url, number=number, count=len(urls)).name
+            for number, url in enumerate(urls, start=1)
+        ]
 
     def _open_temp_data(self, **kwargs: Any) -> None:
         # Need to preprocess the downloaded data files.

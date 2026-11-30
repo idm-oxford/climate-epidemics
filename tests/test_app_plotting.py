@@ -919,6 +919,29 @@ class TestPlotController:
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["clim"] == (-1, 2)
 
+    def test_display_options_reset_for_other_data(self):
+        """Test that axis and color limits are reset for other data, and kept else."""
+        ds = generate_dataset(data_var=["temperature", "precipitation"])
+        plot_controller = app_plotting._PlotController(ds.climepi.sel_geo("SCG"))
+        plot_controller.param.trigger("plot_initiator")
+        plot_controller.param.update(y_min=0, y_max=30)
+        plot_controller.year_range = (2000, 2001)
+        plot_controller.param.trigger("plot_initiator")
+        assert (plot_controller.y_min, plot_controller.y_max) == (0, 30)
+        plot_controller.data_var = "precipitation"
+        plot_controller.param.trigger("plot_initiator")
+        assert (plot_controller.y_min, plot_controller.y_max) == (None, None)
+
+        plot_controller = app_plotting._PlotController(ds)
+        plot_controller.param.trigger("plot_initiator")
+        plot_controller.param.update(
+            color_range=app_plotting._CUSTOM, color_min=0, color_max=1
+        )
+        plot_controller.data_var = "precipitation"
+        plot_controller.param.trigger("plot_initiator")
+        assert plot_controller.color_range == app_plotting._AUTOMATIC
+        assert (plot_controller.color_min, plot_controller.color_max) == (None, None)
+
     def test_redraw_waits_for_other_operations(self, server_document):
         """Test that display options changed during an operation apply afterwards."""
         task = SessionTask()

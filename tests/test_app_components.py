@@ -44,6 +44,7 @@ def test_linkify(text, expected):
         ("Data not loaded", "neutral"),
         ("Loading data...", "info"),
         ("Data loaded: isimip_cities_daily", "success"),
+        ("Data loaded: error_analysis.nc", "success"),
         ("Data load failed: missing file", "danger"),
         ("Need to load climate data", "danger"),
         ("Model has not been run", "neutral"),

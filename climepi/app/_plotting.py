@@ -4,6 +4,7 @@ import html
 import itertools
 from datetime import timedelta
 from functools import partial
+from threading import Lock
 from typing import Any, NamedTuple, cast
 
 import numpy as np
@@ -25,6 +26,8 @@ from climepi.app._components import (
 )
 from climepi.utils import list_non_bnd_data_vars
 
+# HoloViews and geoviews may not be thread-safe, so sessions draw one plot at a time.
+_RENDER_LOCK = Lock()
 # A cubic fit needs more than four observations to estimate residual variance.
 _MIN_FIT_TIMESTEPS = 5
 _ENSEMBLE_DIMS = ("scenario", "model", "realization")
@@ -224,8 +227,10 @@ class _Plotter:
             "time series": self._time_series_recipe,
             "variance decomposition": self._variance_recipe,
         }[self.plot_type](display)
+        with _RENDER_LOCK:
+            plot = recipe.apply(self._ds)
         pane = pn.pane.HoloViews(
-            recipe.apply(self._ds),
+            plot,
             center=True,
             widget_location="bottom",
             widget_layout=pn.Row,
@@ -772,11 +777,26 @@ class _PlotController(param.Parameterized):
         ds_base = self._ds_base
         if self.plot_generated or self._task.busy or ds_base is None:
             return
+        previous = self._plotter
         self._clear_view()  # figure sizing issue if not done before generating
         revision = self._plot_revision
         self.plot_status = "Generating plot..."
         self.plot_generating = True
         settings = {name: getattr(self, name) for name in _SETTINGS}
+        if previous is not None and any(
+            previous._settings[name] != settings[name]
+            for name in ("plot_type", "data_var", "temporal_scope")
+        ):
+            # Axis and color limits chosen for other data would not fit.
+            self.param.update(
+                y_min=None,
+                y_max=None,
+                color_min=None,
+                color_max=None,
+                color_range=self.param.color_range.default
+                if self.color_range == _CUSTOM
+                else self.color_range,
+            )
 
         def apply(output: _PlotOutput) -> None:
             self.plot_generating = False
