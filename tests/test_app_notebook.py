@@ -46,8 +46,14 @@ def test_example_source():
         ("arise", [2035, 2036], "[2035, 2036]"),
     ],
 )
-def test_retrieved_source(data_source, years, years_code):
-    """Test the code retrieving data, which saves them to open later."""
+@pytest.mark.parametrize("save_dir", [None, r"C:\Users\me\climate data"])
+def test_retrieved_source(data_source, years, years_code, save_dir):
+    """
+    Test the code retrieving data, which saves them to open later.
+
+    Data the app saved to a folder are opened from there, and other data from a folder
+    next to the notebook, where the ZIP archive downloaded from the app is extracted.
+    """
     subset = {
         "years": years,
         "scenarios": ["ssp370"],
@@ -55,7 +61,7 @@ def test_retrieved_source(data_source, years, years_code):
         "lons": [-1.25],
         "lats": [51.75],
     }
-    source = notebook.RetrievedSource(data_source, "monthly", subset)
+    source = notebook.RetrievedSource(data_source, "monthly", subset, save_dir)
     code = source.code("ds")
     assert f'        "years": {years_code},' in code.splitlines()
     assert ("max_subset_wait_time=600" in code) == (data_source == "isimip")
@@ -66,9 +72,15 @@ def test_retrieved_source(data_source, years, years_code):
         data_source,
         frequency="monthly",
         subset=subset,
-        save_dir="climate_data",
+        save_dir=save_dir or "climate_data",
         **kwargs,
     )
+    if save_dir is None:
+        assert "`climate_data` folder" in source.note
+        assert "extract it next to this notebook" in source.note
+    else:
+        assert f"saved in `{save_dir}`" in source.note
+        assert "ZIP" not in source.note
 
 
 def test_model_spec():

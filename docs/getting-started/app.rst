@@ -26,22 +26,33 @@ application can also be run from the command line:
 In the local app, select **Retrieve online data** to request data from any source
 supported by :func:`~climepi.climdata.get_climate_data`. Choose the frequency, years
 (the years available for the selected scenarios and realizations are shown under the
-year fields), and a point, place name, or bounding box. You can also select scenarios,
+year fields), and a point, place name, or bounding box. Longitudes run from -180 to 180
+(east positive, west negative) for every source; a box crossing the antimeridian has a
+west longitude above its east one (e.g. 170 and -170). You can also select scenarios,
 models, and realizations where applicable. Select **Find** next to a place name to see
 the address and coordinates found, with a link to a map, before retrieving data. While
 data are retrieved, the app shows each step with the time taken and, where it can be
 measured, how much of the step is done; select **Cancel** to stop at the next step.
-Under **Save to**, choose whether to keep the data in a temporary file, removed when the
-session ends (use **Download NetCDF** afterwards to save a copy), or to save them in a
-folder on your computer, where they are kept and used in place. Selections larger than
-2 GB wait for you to select **Continue** before they are saved, and selections larger
-than the free disk space are refused. Select **Use dataset in app** to plot the data
-and run a model. Some requests can take several minutes and GLENS may need to download
-full source files before subsetting. If ISIMIP is still preparing a subset, the app links to
-the ISIMIP job so that you can check its progress and retrieve the same selection later.
+
+The data are saved as :func:`~climepi.climdata.get_climate_data` saves them, in one
+NetCDF file per scenario, model and realization, so that the notebook downloaded from
+the app (see below) opens them rather than retrieving them again. Under **Save to**,
+choose whether to keep the data in a temporary folder, removed when the session ends,
+or to save them in a folder on your computer, where they are kept and used in place.
+Select **Download data (ZIP)** to save a copy of data kept in a temporary folder; the
+archive holds a ``climate_data`` folder, which the notebook opens once the archive is
+extracted next to it. Retrieving a selection whose files are already saved in the chosen
+folder opens them without retrieving them again, and the app asks before saving files
+in a folder that holds other files. Selections larger than 2 GB from LENS2, ARISE-SAI
+and ERA5 wait for you to select **Continue** before they are downloaded, and selections
+larger than the free disk space are refused. Select **Use dataset in app** to plot the
+data and run a model. Some requests can take several minutes and GLENS may need to
+download full source files before subsetting. If ISIMIP is still preparing a subset, the
+app links to the ISIMIP job so that you can check its progress and retrieve the same
+selection later.
 
 Select **Open local files** to open your own NetCDF files, such as data saved earlier
-with **Download NetCDF**. **Choose files** and **Choose folder** show your computer's
+with **Retrieve online data**. **Choose files** and **Choose folder** show your computer's
 file dialog, or you can enter the path of a file or folder instead. A folder contributes
 the NetCDF files directly inside it, and several files are combined into one dataset by
 their coordinates, for example one file per variable or period. The data need a time

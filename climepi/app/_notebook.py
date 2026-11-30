@@ -11,8 +11,8 @@ from climepi.app._code import Call, Expression, PlotRecord, assignment, literal_
 from climepi.climdata._data_getter_class import SubsetPartial
 
 _INDENT = "    "
-# Where retrieved data are saved, relative to the notebook.
-_SAVE_DIR = "climate_data"
+# Where data retrieved for the session only are saved, relative to the notebook.
+SAVE_DIR = "climate_data"
 
 
 class ClimateSource(Protocol):
@@ -22,8 +22,11 @@ class ClimateSource(Protocol):
     packages: ClassVar[tuple[str, ...]]
     #: climepi subpackages used by the code.
     modules: ClassVar[tuple[str, ...]]
-    #: A note on loading the data, shown above the code.
-    note: ClassVar[str]
+
+    @property
+    def note(self) -> str:
+        """A note on loading the data, shown above the code."""
+        ...
 
     def code(self, target: str) -> str:
         """Write code loading the data into a variable."""
@@ -67,18 +70,34 @@ class RetrievedSource:
         Frequency of the data ("daily", "monthly" or "yearly").
     subset : dict
         The subset retrieved, as passed to :func:`climepi.climdata.get_climate_data`.
+    save_dir : str, optional
+        Absolute path of the folder the data were saved in, or None if they were kept
+        for the session only (the code then saves them next to the notebook).
     """
 
     data_source: str
     frequency: str
     subset: SubsetPartial = field(hash=False)
+    save_dir: str | None = None
 
     packages: ClassVar[tuple[str, ...]] = ()
     modules: ClassVar[tuple[str, ...]] = ("climdata",)
-    note: ClassVar[str] = (
-        f"The data are downloaded to the `{_SAVE_DIR}` folder the first time this "
-        "cell runs, and opened from there after that."
-    )
+
+    @property
+    def note(self) -> str:
+        """Say where the data are opened from, or retrieved to."""
+        if self.save_dir is not None:
+            return (
+                "The data are opened from the files the app saved in "
+                f"`{self.save_dir}`, and retrieved to that folder again if they are no "
+                "longer there."
+            )
+        return (
+            f"The data are downloaded to the `{SAVE_DIR}` folder the first time this "
+            "cell runs, and opened from there after that. If you downloaded the data "
+            "from the app as a ZIP archive, extract it next to this notebook so that "
+            "they are opened rather than retrieved again."
+        )
 
     def code(self, target: str) -> str:
         """Write code retrieving the data, or opening them once saved."""
@@ -93,7 +112,8 @@ class RetrievedSource:
             if years is not None and years.size > 2 and np.all(np.diff(years) == 1):
                 value = Expression(f"list(range({years[0]}, {years[-1] + 1}))")
             lines.append(f"{_INDENT * 2}{literal_code(key)}: {literal_code(value)},")
-        lines += [f"{_INDENT}}},", f"{_INDENT}save_dir={literal_code(_SAVE_DIR)},"]
+        save_dir = literal_code(self.save_dir or SAVE_DIR)
+        lines += [f"{_INDENT}}},", f"{_INDENT}save_dir={save_dir},"]
         if self.data_source.startswith("isimip"):
             # ISIMIP prepares subsets on its server, which can take several minutes.
             lines.append(f"{_INDENT}max_subset_wait_time=600,")
