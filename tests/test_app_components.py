@@ -101,7 +101,7 @@ def test_place_finder_found():
     )
     with patch.object(app_components, "geocode", return_value=point) as geocode:
         _run_async(finder._find())
-    geocode.assert_called_once_with("Oxford")
+    geocode.assert_called_once_with("Oxford", language="en")
     assert finder._result.visible
     assert "Found: Oxford, &lt;England&gt; (51.75° N, 1.26° W)" in (
         finder._result.object
@@ -138,7 +138,7 @@ def test_place_finder_empty_and_stale():
     _run_async(finder._find())
     assert finder._result.object == "Enter a place name to find it."
 
-    def geocode(_query):
+    def geocode(_query, **_kwargs):
         finder._input.value_input = "Somewhere else"
         return SimpleNamespace(latitude=0, longitude=0, address="Null Island")
 

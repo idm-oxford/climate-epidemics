@@ -197,6 +197,7 @@ class Controller(param.Parameterized):
         # Where the climate data in use came from, the model selected and the run
         # shown, which a notebook reproduces.
         self._clim_source: ClimateSource | None = None
+        self._clim_name = ""
         self._model_spec = ModelSpec()
         self._epi_run: EpiRun | None = None
         self._temp_dir = tempfile.TemporaryDirectory(
@@ -308,6 +309,12 @@ class Controller(param.Parameterized):
         """Return the epidemiological model plot."""
         epi_model = self._epi_model
         if epi_model is None:
+            if self.epi_model_option != "Example model":
+                low, high = self.epi_temperature_range
+                if not low < high:
+                    return pn.Row(
+                        "Choose a temperature range with its minimum below its maximum."
+                    )
             return pn.Row(
                 "Select a valid epidemiological model to see its suitability curve."
             )
@@ -385,11 +392,12 @@ class Controller(param.Parameterized):
         self, ds_clim: xr.Dataset, *, name: str, source: ClimateSource
     ) -> None:
         # Initializing the plot controls validates the dataset before it is adopted.
-        self.clim_plot_controller.initialize(ds_clim)
+        self.clim_plot_controller.initialize(ds_clim, name=name)
         self.epi_plot_controller.initialize()
         self._clear_epi_output()
         self._clim_source = source
         previous, self._ds_clim = self._ds_clim, ds_clim
+        self._clim_name = name
         self._close_if_unused(previous)
         plot_scope = self.clim_plot_controller.scope
         if (
@@ -468,6 +476,9 @@ class Controller(param.Parameterized):
         elif self.epi_model_option == "Custom temperature-dependent suitability model":
             example_name = None
             temperature_range = self.epi_temperature_range
+            if not temperature_range[0] < temperature_range[1]:
+                # A model suitable at no temperatures is refused.
+                return
         else:
             self.epi_model_status = (
                 f"Unrecognised epidemiological model option: {self.epi_model_option}"
@@ -515,6 +526,7 @@ class Controller(param.Parameterized):
         if self._ds_epi is not None:
             save_path = save_path.with_name(f"ds_epi_{uuid4().hex}.nc")
         self.epi_model_status = "Running model..."
+        projection_name = f"{self._model_spec.label}, run on {self._clim_name}"
         run = EpiRun(
             self._model_spec,
             return_yearly_portion_suitable=self.epi_output_choice == _YEARLY_PORTION,
@@ -530,7 +542,7 @@ class Controller(param.Parameterized):
                 discard(ds_epi)
                 return
             try:
-                self.epi_plot_controller.initialize(ds_epi)
+                self.epi_plot_controller.initialize(ds_epi, name=projection_name)
             except Exception:
                 discard(ds_epi)
                 raise

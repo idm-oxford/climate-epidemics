@@ -18,6 +18,7 @@ from geopy.location import Location
 import climepi  # noqa
 import climepi.app._plotting as app_plotting
 from climepi.app._background import SessionTask
+from climepi.app._components import format_point
 from climepi.testing.fixtures import generate_dataset
 
 dask.config.set(scheduler="synchronous")  # enforce synchronous scheduler
@@ -44,7 +45,7 @@ def offline_geocoding():
     def geocode(query, **kwargs):
         return Location(query, coordinates[query.lower()], {})
 
-    with patch("climepi.app._plotting.geocode", side_effect=geocode):
+    with patch("climepi.app._components.geocode", side_effect=geocode):
         yield
 
 
@@ -481,7 +482,8 @@ class TestPlotter:
         _check_code(ds, plotter, output)
         grid = _yearly({"realization": 1})
         plotter, _ = _plot(grid, plot_type="map", uncertainty_level=50)
-        assert plotter.steps[-3].kwargs["uncertainty_level"] == 50
+        stats = [s for s in plotter.steps if s.method == "climepi.ensemble_stats"]
+        assert stats[0].kwargs["uncertainty_level"] == 50
 
     def test_time_series_line_styles(self):
         """Test that a few separate groups have their own line styles and labels."""
@@ -504,8 +506,7 @@ class TestPlotter:
         }
         assert layers[3][-2].args == ({"realization": "example realization"},)
         assert [call.kwargs for call in output.record.recipe.post] == [
-            {"legend_position": "top_left"},
-            {"ylim": (0, 2)},
+            {"legend_position": "top_left", "title": "SCG", "ylim": (0, 2)}
         ]
         _check_code(ds, plotter, output)
 
@@ -613,6 +614,8 @@ class TestPlotter:
             expected["clim"] = plotter._automatic_color_range(
                 symmetric=temporal_scope == "difference between years"
             )
+        if temporal_scope == "difference between years":
+            expected["title"] = "Change from 2000 to 2002"
         assert output.record.recipe.layers[0][-1].kwargs == expected
         _check_code(ds, plotter, output)
 
@@ -637,6 +640,74 @@ class TestPlotter:
         antarctic = ds.isel(lat=[0, 1])
         plotter, output = _plot(antarctic, plot_type="map")
         assert plotter._automatic_color_range(symmetric=False) is None
+
+    def test_color_limits(self):
+        """Test the range a custom color range starts from."""
+        ds = generate_dataset(random=False)  # latitudes -90, -88.75, 88.75 and 90
+        plotter, _ = _plot(ds, plot_type="map")
+        assert plotter.color_limits() is None  # constant values
+        ds["temperature"] = ds.temperature.where(ds.lat > 0, -50.0).copy()
+        plotter, _ = _plot(ds, plot_type="map")
+        assert plotter.color_limits() == (-50.0, 1.0)  # constant north of 60° S
+        ds["temperature"].loc[{"lat": 90}] = 30.0
+        plotter, _ = _plot(ds, plot_type="map")
+        assert plotter.color_limits() == plotter._automatic_color_range(symmetric=False)
+
+    @pytest.mark.parametrize(
+        "extra_dims,settings,expected",
+        [
+            (None, {}, {}),
+            (
+                {"realization": 3},
+                {"ensemble_stat": "var"},
+                {
+                    "title": "Ensemble variance",
+                    "clabel": "Variance of temperature (°C²)",
+                },
+            ),
+            (
+                {"realization": 3},
+                {"ensemble_stat": "lower", "uncertainty_level": 80},
+                {"title": "Ensemble 10th percentile"},
+            ),
+            (
+                {"realization": 1},
+                {"year_range": (2000, 2005)},
+                {"title": "Ensemble mean (estimated from trends)"},
+            ),
+            (
+                {"realization": 3},
+                {"temporal_scope": "difference between years"},
+                {
+                    "title": "Ensemble mean, change from 2000 to 2002",
+                    "clabel": "Change in temperature (°C)",
+                },
+            ),
+        ],
+    )
+    def test_map_labels(self, extra_dims, settings, expected):
+        """Test map titles naming the statistic and years, and color bar labels."""
+        ds = _yearly(extra_dims)
+        ds["temperature"].attrs = {"long_name": "Temperature", "units": "°C"}
+        settings = {"year_range": (2000, 2002), **settings}
+        plotter, output = _plot(ds, plot_type="map", **settings)
+        kwargs = output.record.recipe.layers[0][-1].kwargs
+        labels = {key: kwargs[key] for key in ("title", "clabel") if key in kwargs}
+        assert labels == expected
+        _check_code(ds, plotter, output)
+
+    def test_time_series_titles(self):
+        """Test that time series are titled by place, or else by coordinates."""
+        ds = generate_dataset(random=False).isel(lat=[0], lon=[0])
+        _, output = _plot(ds, year_range=(2000, 2002))
+        assert output.record.recipe.post[0].kwargs["title"] == "90.00° S, 0.00° E"
+        point = ds.climepi.sel_geo("SCG").assign_coords(location="Point")
+        _, output = _plot(point, location_string="", year_range=(2000, 2002))
+        assert output.record.recipe.post[0].kwargs["title"] == format_point(
+            point.lat.item(), point.lon.item()
+        )
+        with pytest.raises(ValueError, match="y-axis minimum below the maximum"):
+            _plot(point, display={"y_min": 2, "y_max": 1}, location_string="")
 
     @pytest.mark.parametrize("limits", [(None, 1), (2, 1)])
     def test_map_custom_range_errors(self, limits):
@@ -909,15 +980,15 @@ class TestPlotController:
         assert "clim" not in plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert plot_controller.plot_generated
 
-        # Incomplete and reversed custom ranges are explained, keeping the plot.
-        view = plot_controller.view[0]
+        # A custom range starts from the automatic one. Reversed ranges are explained,
+        # keeping the plot.
         plot_controller.color_range = app_plotting._CUSTOM
-        assert plot_controller.display_status == (
-            "Enter a minimum and a maximum for the color range."
+        assert (plot_controller.color_min, plot_controller.color_max) == (
+            plotter.color_limits()
         )
         assert plot_controller.param.color_min.precedence == 1
         plot_controller.color_min = -1
-        assert plot_controller.view[0] is view
+        view = plot_controller.view[0]
         with pytest.raises(ValueError, match="minimum below the maximum"):
             plot_controller.color_max = -2
         assert plot_controller.display_status.startswith("Could not update the plot")
@@ -926,6 +997,16 @@ class TestPlotController:
         assert plot_controller.display_status == ""
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["clim"] == (-1, 2)
+
+    def test_custom_range_without_limits(self):
+        """Test that a custom range is asked for when the map has no range to start."""
+        plot_controller = app_plotting._PlotController(generate_dataset(random=False))
+        plot_controller.param.trigger("plot_initiator")
+        plot_controller.color_range = app_plotting._CUSTOM
+        assert plot_controller.color_min is None
+        assert plot_controller.display_status == (
+            "Enter a minimum and a maximum for the color range."
+        )
 
     def test_display_options_reset_for_other_data(self):
         """Test that axis and color limits are reset for other data, and kept else."""

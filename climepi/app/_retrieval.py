@@ -17,7 +17,6 @@ import panel as pn
 import xarray as xr
 from geopy.exc import GeopyError
 
-from climepi._geocoding import geocode
 from climepi.app._components import (
     CONTROL_HELP,
     format_latitude,
@@ -27,6 +26,7 @@ from climepi.app._components import (
     MODAL_CSS,
     PlaceFinder,
     StatusMessage,
+    find_place,
 )
 from climepi.app._downloads import RetrievedFile
 from climepi.app._local_files import choose_paths
@@ -346,11 +346,9 @@ def _prepare_download(
     if request.place:
         progress.report("Finding the place...")
         try:
-            point = geocode(request.place)
+            point = find_place(request.place)
         except ValueError as exc:
-            raise _SubsetUnavailable(
-                "Place not found. Try a more specific name or enter coordinates."
-            ) from exc
+            raise _SubsetUnavailable(f"{exc} Or enter coordinates.") from exc
         except GeopyError as exc:
             raise _SubsetUnavailable(
                 "The place search is unavailable. Try again later, or enter "

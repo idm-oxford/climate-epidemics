@@ -14,6 +14,7 @@ import xarray as xr
 import xarray.testing as xrt
 from geopy.exc import GeocoderUnavailable
 
+from climepi.app import _components as app_components
 from climepi.app import _downloads as downloads
 from climepi.app import _retrieval as retrieval
 from climepi.climdata._data_getter_class import ClimateDataGetter
@@ -154,9 +155,11 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", get_data)
     address = "Oxford, Oxfordshire, England, United Kingdom"
     monkeypatch.setattr(
-        retrieval,
+        app_components,
         "geocode",
-        lambda _: SimpleNamespace(latitude=51.75, longitude=-1.25, address=address),
+        lambda _name, **_kwargs: SimpleNamespace(
+            latitude=51.75, longitude=-1.25, address=address
+        ),
     )
     dialog._geometry.value = "place"
     dialog._place.value = location
@@ -437,10 +440,10 @@ def test_retrieval_os_error_explained(dialog, monkeypatch):
 def test_place_search_unavailable(dialog, monkeypatch):
     """Test that an unavailable place search is explained."""
 
-    def geocode(_):
+    def geocode(_name, **_kwargs):
         raise GeocoderUnavailable("Service down")
 
-    monkeypatch.setattr(retrieval, "geocode", geocode)
+    monkeypatch.setattr(app_components, "geocode", geocode)
     dialog._geometry.value = "place"
     dialog._place.value = "Oxford"
     _run_async(dialog._retrieve())
@@ -591,12 +594,12 @@ def test_request_validation(dialog):
 def test_unavailable_subset(dialog, monkeypatch, geocode_error, data, message):
     """Test that a place that cannot be found, or an empty subset, is explained."""
 
-    def geocode(_):
+    def geocode(_name, **_kwargs):
         if geocode_error:
             raise ValueError("Could not geocode query")
         return SimpleNamespace(latitude=0, longitude=0, address="Null Island")
 
-    monkeypatch.setattr(retrieval, "geocode", geocode)
+    monkeypatch.setattr(app_components, "geocode", geocode)
     monkeypatch.setattr(
         retrieval._base.LENS2DataGetter, "get_data", lambda self, *, download: data
     )

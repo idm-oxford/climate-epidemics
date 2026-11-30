@@ -495,6 +495,12 @@ class TestController:
         controller.epi_temperature_range = (10, 20)
         assert controller._epi_model.temperature_range == (10, 20)
 
+        # A range suitable at no temperatures is explained.
+        controller.epi_temperature_range = (20, 20)
+        assert controller._epi_model is None
+        assert "minimum below its maximum" in controller.epi_model_plot_view()[0].object
+        controller.epi_temperature_range = (10, 20)
+
         # Provide an unsupported epi_model_option value
         controller.param.epi_model_option.objects.append("Some unsupported option")
         with pytest.raises(

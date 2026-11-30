@@ -126,12 +126,16 @@ class Call:
         Keyword arguments that only change how the app shows a plot (e.g. its size),
         which are applied but not written as code. A dictionary value is merged into
         the keyword argument of the same name.
+    call : bool, optional
+        Whether to call the method. If False, the attribute at the path is taken
+        instead (e.g. "time.dt.year"), without arguments. Default is True.
     """
 
     method: str
     args: tuple[Any, ...] = ()
     kwargs: Mapping[str, Any] = field(default_factory=dict)
     display_kwargs: Mapping[str, Any] = field(default_factory=dict)
+    call: bool = True
 
     def __post_init__(self) -> None:
         # Store arguments as code-compatible values, and fail early for others.
@@ -145,6 +149,8 @@ class Call:
         method = obj
         for name in self.method.split("."):
             method = getattr(method, name)
+        if not self.call:
+            return method
         kwargs = _resolve(dict(self.kwargs), obj)
         for key, value in self.display_kwargs.items():
             if isinstance(value, dict) and isinstance(kwargs.get(key), dict):
@@ -167,6 +173,8 @@ class Call:
         str
             Code for the call, e.g. ``.sel(time=slice("2000", "2010"))``.
         """
+        if not self.call:
+            return f".{self.method}"
         arguments = self._arguments(receiver)
         if self.method == "__getitem__":
             return "[" + ", ".join(arguments) + "]"

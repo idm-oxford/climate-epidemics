@@ -116,6 +116,15 @@ class ModelSpec:
     example_name: str | None = None
     temperature_range: tuple[float, float] | None = None
 
+    @property
+    def label(self) -> str:
+        """Name the model, e.g. for plots of its results."""
+        if self.example_name is not None:
+            return self.example_name
+        assert self.temperature_range is not None
+        low, high = self.temperature_range
+        return f"custom model suitable from {low:g} to {high:g} °C"
+
     def code(self, target: str = "suitability_model") -> str:
         """Write code defining the model."""
         if self.example_name is not None:

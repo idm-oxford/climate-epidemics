@@ -144,7 +144,7 @@ class CsvSource:
         variables ("temperature" and optionally "precipitation") made from them.
     date_options : dict, optional
         Keyword arguments to :func:`pandas.to_datetime` reading the dates (e.g.
-        ``{"format": "%Y"}`` for years, or ``{"dayfirst": True}``).
+        ``{"format": "ISO8601"}``, or ``{"dayfirst": True}``).
     """
 
     path: str
@@ -190,7 +190,7 @@ class CsvSource:
         if "temperature" not in columns.values():
             raise ValueError(f"{path.name} needs a temperature column.")
         date_column = next(key for key, name in columns.items() if name == "time")
-        dates = pd.read_csv(path, usecols=[date_column])[date_column]
+        dates = pd.read_csv(path, usecols=[date_column], dtype=str)[date_column]
         return cls(str(path), columns, _date_options(dates, path.name))
 
     def open(self) -> xr.Dataset:
@@ -203,7 +203,7 @@ class CsvSource:
             Temperature, and optionally precipitation, along a time coordinate.
         """
         name = Path(self.path).name
-        table = pd.read_csv(self.path, usecols=list(self.columns))
+        table = pd.read_csv(self.path, usecols=list(self.columns), dtype=self._dtypes)
         table = table.rename(columns=self.columns)
         table["time"] = pd.to_datetime(table["time"], **self.date_options)
         if table["time"].duplicated().any():
@@ -219,7 +219,11 @@ class CsvSource:
 
     def code(self, target: str) -> str:
         """Write code reading the time series, as `open` does."""
-        read = Call("read_csv", (self.path,), {"usecols": list(self.columns)})
+        read = Call(
+            "read_csv",
+            (self.path,),
+            {"usecols": list(self.columns), "dtype": self._dtypes},
+        )
         renames = {key: name for key, name in self.columns.items() if key != name}
         lines = [
             assignment("table", "pd", read),
@@ -248,17 +252,20 @@ class CsvSource:
         return "\n".join(lines)
 
     @property
+    def _dtypes(self) -> dict[str, str]:
+        # Read the dates as text, which pandas parses with the date options.
+        return {key: "str" for key, name in self.columns.items() if name == "time"}
+
+    @property
     def _variables(self) -> list[str]:
         # Names of the data variables read (the columns other than the dates).
         return [name for name in self.columns.values() if name != "time"]
 
 
 def _date_options(dates: pd.Series, name: str) -> dict[str, Any]:
-    # Find how to read a CSV file's dates: whole numbers as years, ISO dates (e.g.
-    # 2001-02-28), or other dates (e.g. 28/02/2001) in whichever order of day and
-    # month makes sense. Refuse dates that make different sense in both orders.
-    if pd.api.types.is_integer_dtype(dates):
-        return {"format": "%Y"}
+    # Find how to read a CSV file's dates: ISO dates (e.g. 2001-02-28, or 2001 for a
+    # year), or other dates (e.g. 28/02/2001) in whichever order of day and month
+    # makes sense. Refuse dates that make different sense in both orders.
     with contextlib.suppress(TypeError, ValueError):
         pd.to_datetime(dates, format="ISO8601")
         return {"format": "ISO8601"}

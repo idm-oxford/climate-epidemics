@@ -14,7 +14,6 @@ import xarray as xr
 from panel.layout.base import ListLike
 
 from climepi._core import ClimEpiDatasetAccessor  # noqa
-from climepi._geocoding import geocode
 from climepi._xcdat import _infer_freq
 from climepi.app._background import SessionTask
 from climepi.app._code import Call, PlotRecipe, PlotRecord
@@ -22,6 +21,8 @@ from climepi.app._components import (
     CONTROL_HELP,
     PlaceFinder,
     StatusMessage,
+    find_place,
+    format_point,
     parameter_controls,
 )
 from climepi.utils import list_non_bnd_data_vars
@@ -49,7 +50,9 @@ _DIFFERENCE = "difference between years"
 _LINE_STYLES = ("solid", "dashed", "dotted", "dashdot")
 _TRAJECTORY_COLOR = "#1759a6"
 _CHART_SIZE = {"responsive": True, "height": 340}
-_TIME_AXIS = {**_CHART_SIZE, "xticks": 4}
+# Space between the edges of an options card and its contents.
+_CARD_CONTENT_MARGIN = (4, 12, 12, 12)
+_TIME_AXIS = _CHART_SIZE
 _FULL = "Full"
 _CUSTOM = "Custom"
 _AUTOMATIC = "Automatic"
@@ -284,7 +287,7 @@ class _Plotter:
         if not name:
             raise ValueError("Enter a location for this plot.")
         # Geocode here, so that the code selects the same point without doing so.
-        point = geocode(name)
+        point = find_place(name)
         self._address = point.address
         self._call("climepi.sel_geo", name, lon=point.longitude, lat=point.latitude)
 
@@ -335,6 +338,13 @@ class _Plotter:
             self._method = "polyfit"
         if self.plot_type == "map" and "realization" not in self._separate:
             self._summarize_realizations()
+        if (
+            self.plot_type == "map"
+            and self._settings["temporal_scope"] == "yearly"
+            and "time" in self._ds.dims
+        ):
+            # Label the maps of each year by the year, rather than mid-year dates.
+            self._call("assign_coords", time=Call("time.dt.year", call=False))
 
     def _summarize_realizations(self) -> None:
         # Map an ensemble statistic of the realizations.
@@ -369,10 +379,31 @@ class _Plotter:
             for combination in itertools.product(*values)
         ]
 
+    def _time_series_options(
+        self, display: dict[str, Any], legend: bool = False
+    ) -> list[Call]:
+        # Options of a time series: its title (the place, if one is plotted), y-axis
+        # range and legend position.
+        options: dict[str, Any] = {}
+        if legend:
+            options["legend_position"] = "top_left"
+        coords = self._ds.coords
+        location = coords.get("location")
+        # A point retrieved by its coordinates is named "Point", so name it by them.
+        if location is not None and location.size == 1 and location.item() != "Point":
+            options["title"] = str(location.item())
+        elif all(name in coords and coords[name].size == 1 for name in ("lat", "lon")):
+            options["title"] = format_point(coords["lat"].item(), coords["lon"].item())
+        low, high = display["y_min"], display["y_max"]
+        if low is not None and high is not None and not low < high:
+            raise ValueError("Enter a y-axis minimum below the maximum.")
+        if (low, high) != (None, None):
+            options["ylim"] = (low, high)
+        return [Call("opts", kwargs=options)] if options else []
+
     def _time_series_recipe(self, display: dict[str, Any]) -> PlotRecipe:
         # Draw uncertainty bands, means and example trajectories, or lines, over time.
-        ylim = (display["y_min"], display["y_max"])
-        post = [Call("opts", kwargs={"ylim": ylim})] if ylim != (None, None) else []
+        post = self._time_series_options(display)
         if self._ds.sizes.get("time", 0) == 1:
             # Bokeh can leave a datetime scatter's range collapsed to the point.
             timestamp = self._ds.indexes["time"][0]
@@ -416,8 +447,7 @@ class _Plotter:
                 ]
                 for group, style in zip(groups, _LINE_STYLES, strict=False)
             ]
-            legend = Call("opts", kwargs={"legend_position": "top_left"})
-            return PlotRecipe(layers, post=[legend, *post])
+            return PlotRecipe(layers, post=self._time_series_options(display, True))
         layers = []
         examples = {dim: f"example {dim}" for dim in self._pooled}
         for index, group in enumerate(groups):
@@ -458,8 +488,7 @@ class _Plotter:
                     ),
                 ]
             )
-        legend = Call("opts", kwargs={"legend_position": "top_left"})
-        return PlotRecipe(layers, post=[legend, *post])
+        return PlotRecipe(layers, post=self._time_series_options(display, True))
 
     @staticmethod
     def _select_group(group: dict[str, Any]) -> list[Call]:
@@ -504,8 +533,54 @@ class _Plotter:
         for feature in ("mask_ocean", "mask_lakes"):
             if not display[feature]:
                 kwargs[feature] = False
+        kwargs.update(self._map_labels())
         plot = Call("climepi.plot_map", kwargs=kwargs, display_kwargs=_CHART_SIZE)
         return PlotRecipe([[plot]])
+
+    def _map_labels(self) -> dict[str, str]:
+        # A title naming the ensemble statistic and years compared, if any, and a
+        # color bar label for variances and changes.
+        stat = next(
+            (step.kwargs["stat"] for step in self.steps if "stat" in step.kwargs),
+            None,
+        )
+        difference = self._settings["temporal_scope"] == _DIFFERENCE
+        parts = []
+        if stat is not None:
+            level = self._settings["uncertainty_level"]
+            percentile = {"lower": (100 - level) / 2, "upper": (100 + level) / 2}
+            name = {
+                "mean": "Ensemble mean",
+                "std": "Ensemble standard deviation",
+                "var": "Ensemble variance",
+            }.get(stat) or f"Ensemble {percentile[stat]:g}th percentile"
+            estimated = " (estimated from trends)" if self._method == "polyfit" else ""
+            parts.append(name + estimated)
+        if difference:
+            start, end = self._settings["year_range"]
+            change = f"change from {start} to {end}"
+            parts.append(change if parts else change.capitalize())
+        labels = {"title": ", ".join(parts)} if parts else {}
+        attrs = self._ds[self._settings["data_var"]].attrs
+        quantity, units = attrs.get("long_name"), attrs.get("units")
+        if quantity and units and (difference or stat == "var"):
+            quantity = quantity[0].lower() + quantity[1:]
+            if difference:
+                labels["clabel"] = f"Change in {quantity} ({units})"
+            else:
+                labels["clabel"] = f"Variance of {quantity} ({units}²)"
+        return labels
+
+    def color_limits(self) -> tuple[float, float] | None:
+        """Return the automatic color range of a map, or else its full range."""
+        automatic = self._automatic_color_range(symmetric=False)
+        if automatic is not None:
+            return automatic
+        values = self._ds[self._settings["data_var"]].values
+        values = values[np.isfinite(values)]
+        if not values.size or values.min() == values.max():
+            return None
+        return float(values.min()), float(values.max())
 
     def _automatic_color_range(self, symmetric: bool) -> tuple[float, float] | None:
         # The 2nd to 98th percentiles of the values mapped (in every frame) north of
@@ -627,28 +702,32 @@ class _PlotController(param.Parameterized):
             sizing_mode="stretch_width",
         )
         self.display_controls = pn.Card(
-            parameter_controls(
-                self,
-                {
-                    "color_range": {
-                        "label": "Color range",
-                        "description": "Automatic covers most values (the 2nd to 98th "
-                        "percentiles) north of 60° S, so that Antarctica does not "
-                        "stretch the colors.",
+            pn.Column(
+                parameter_controls(
+                    self,
+                    {
+                        "color_range": {
+                            "label": "Color range",
+                            "description": "Automatic covers most values (the 2nd to 98th "
+                            "percentiles) north of 60° S, so that Antarctica does not "
+                            "stretch the colors.",
+                        },
+                        "color_min": {"label": "Color minimum"},
+                        "color_max": {"label": "Color maximum"},
+                        "colormap": {"label": "Colormap"},
+                        "mask_ocean": {"label": "Mask oceans"},
+                        "mask_lakes": {"label": "Mask lakes"},
+                        "y_min": {"label": "y-axis minimum (blank for automatic)"},
+                        "y_max": {"label": "y-axis maximum (blank for automatic)"},
                     },
-                    "color_min": {"label": "Color minimum"},
-                    "color_max": {"label": "Color maximum"},
-                    "colormap": {"label": "Colormap"},
-                    "mask_ocean": {"label": "Mask oceans"},
-                    "mask_lakes": {"label": "Mask lakes"},
-                    "y_min": {"label": "y-axis minimum (blank for automatic)"},
-                    "y_max": {"label": "y-axis maximum (blank for automatic)"},
-                },
-            ),
-            StatusMessage(
-                value=self.param.display_status,
-                tone="warning",
-                margin=(6, 0, 0, 0),
+                ),
+                StatusMessage(
+                    value=self.param.display_status,
+                    tone="warning",
+                    margin=(6, 0, 0, 0),
+                    sizing_mode="stretch_width",
+                ),
+                margin=_CARD_CONTENT_MARGIN,
                 sizing_mode="stretch_width",
             ),
             title="Display options",
@@ -668,8 +747,17 @@ class _PlotController(param.Parameterized):
         return self._scope_dict_base
 
     @param.depends()
-    def initialize(self, ds_in: xr.Dataset | None = None) -> None:
-        """Initialize the plot controller."""
+    def initialize(self, ds_in: xr.Dataset | None = None, name: str = "") -> None:
+        """
+        Set up plot settings for a dataset, or remove them.
+
+        Parameters
+        ----------
+        ds_in : xarray.Dataset, optional
+            The data to plot.
+        name : str, optional
+            A name for the data, shown with the settings.
+        """
         scope = _get_scope_dict(ds_in) if ds_in is not None else None
         self._clear_view()
         self.controls.clear()
@@ -697,24 +785,40 @@ class _PlotController(param.Parameterized):
             },
         }
         advanced = pn.Card(
-            parameter_controls(
-                self,
-                {
-                    "uncertainty_level": {
-                        "widget_type": pn.widgets.IntInput,
-                        "label": "Uncertainty level (%)",
-                        "description": "Coverage of uncertainty intervals, and of the "
-                        "lower and upper ensemble statistics.",
-                    }
-                },
+            pn.Column(
+                parameter_controls(
+                    self,
+                    {
+                        "uncertainty_level": {
+                            "widget_type": pn.widgets.IntSlider,
+                            "label": "Uncertainty level (%)",
+                        }
+                    },
+                ),
+                pn.pane.Markdown(
+                    "The coverage of uncertainty intervals, and of the lower and "
+                    "upper ensemble statistics.",
+                    margin=0,
+                    styles=CONTROL_HELP,
+                ),
+                margin=_CARD_CONTENT_MARGIN,
+                sizing_mode="stretch_width",
             ),
             title="Advanced options",
             collapsed=True,
             margin=(6, 0),
             sizing_mode="stretch_width",
         )
+        source = pn.pane.HTML(
+            f"Plotting: {html.escape(name)}",
+            visible=bool(name),
+            margin=(4, 0, 0, 0),
+            styles=CONTROL_HELP,
+            sizing_mode="stretch_width",
+        )
         self.controls.append(
             pn.Column(
+                source,
                 parameter_controls(self, widgets),
                 advanced,
                 self._generate_button,
@@ -839,8 +943,12 @@ class _PlotController(param.Parameterized):
         self._task.run(partial(_get_view_func, plotter, self._display()), apply, fail)
 
     def _display(self) -> dict[str, Any]:
-        # The display options chosen.
-        return {name: getattr(self, name) for name in _DISPLAY_OPTIONS}
+        # The display options chosen, treating a cleared number (NaN) as blank.
+        values = {name: getattr(self, name) for name in _DISPLAY_OPTIONS}
+        return {
+            name: None if isinstance(value, float) and np.isnan(value) else value
+            for name, value in values.items()
+        }
 
     def _show(self, plotter: _Plotter, output: _PlotOutput) -> None:
         # Show a plot, keeping how it was made for redrawing and for code.
@@ -866,7 +974,14 @@ class _PlotController(param.Parameterized):
         if plotter is None:
             return
         if self.color_range == _CUSTOM and None in (self.color_min, self.color_max):
-            self.display_status = "Enter a minimum and a maximum for the color range."
+            # Start a custom range from the automatic one, which the user can adjust.
+            limits = plotter.color_limits() if plotter.plot_type == "map" else None
+            if limits is not None:
+                self.param.update(color_min=limits[0], color_max=limits[1])
+            else:
+                self.display_status = (
+                    "Enter a minimum and a maximum for the color range."
+                )
             return
         if self._task.busy:
             self._redraw_pending = True

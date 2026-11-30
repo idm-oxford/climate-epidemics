@@ -273,6 +273,31 @@ def control_section(title: str, *controls: Any, **layout: Any) -> pn.Column:
     )
 
 
+def find_place(name: str) -> Any:
+    """
+    Find a place by name, with its address in English.
+
+    Parameters
+    ----------
+    name : str
+        The place name.
+
+    Returns
+    -------
+    geopy.Location
+        The place found.
+
+    Raises
+    ------
+    ValueError
+        If no place is found.
+    """
+    try:
+        return geocode(name, language="en")
+    except ValueError as exc:
+        raise ValueError("Place not found. Try a more specific name.") from exc
+
+
 def format_latitude(latitude: float) -> str:
     """Write a latitude in degrees north or south, e.g. "51.75° N"."""
     return f"{abs(latitude):.2f}° {'N' if latitude >= 0 else 'S'}"
@@ -366,9 +391,9 @@ class PlaceFinder(CompositeWidget):
             return
         self._button.loading = True
         try:
-            point = await asyncio.to_thread(geocode, query)
-        except ValueError:
-            message = "Place not found. Try a more specific name."
+            point = await asyncio.to_thread(find_place, query)
+        except ValueError as exc:
+            message = str(exc)
         except Exception:
             _LOGGER.exception("Place search failed")
             message = "The place search is unavailable. Try again later."

@@ -352,7 +352,7 @@ def test_csv_source_temperature_only(tmp_path):
         (["12/01/2001", "13/01/2001"], {"dayfirst": True}, [1, 1]),
         (["01/01/2001", "01/01/2002"], {}, [1, 1]),
         (["1 Feb 2001", "1 Mar 2001"], {}, [2, 3]),
-        ([2001, 2002], {"format": "%Y"}, [1, 1]),
+        ([2001, 2002], {"format": "ISO8601"}, [1, 1]),
     ],
 )
 def test_csv_source_dates(tmp_path, dates, options, months):
