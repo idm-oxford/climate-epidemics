@@ -19,6 +19,7 @@ import xarray as xr
 from climepi._geocoding import geocode
 from climepi.app._components import CONTROL_HELP, MODAL_CSS, PlaceFinder, StatusMessage
 from climepi.app._local_files import open_netcdf
+from climepi.app._notebook import ClimateSource, RetrievedSource
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
 from climepi.climdata._isimip import SubsetPendingError
@@ -279,6 +280,8 @@ class _Download:
     directory: TemporaryDirectory[str]
     path: Path
     name: str
+    # How the file was retrieved, so that the retrieval can be repeated in code.
+    source: RetrievedSource | None = None
     # Full address found for a place name, if one was searched for.
     address: str = ""
     _users: int = 0
@@ -418,13 +421,16 @@ def _prepare_download(
     except BaseException:
         directory.cleanup()
         raise
-    return _Download(directory, path, request.name, address)
+    source = RetrievedSource(request.source.data_source, request.frequency, subset)
+    return _Download(directory, path, request.name, source, address)
 
 
 class ClimateDownload:
     """Build the local app's climate data retrieval dialog."""
 
-    def __init__(self, on_loaded: Callable[[xr.Dataset, str], None]) -> None:
+    def __init__(
+        self, on_loaded: Callable[[xr.Dataset, str, ClimateSource], None]
+    ) -> None:
         self._on_loaded = on_loaded
         self._sources = _base._data_getter_classes()
         self._result: _Download | None = None
@@ -788,7 +794,8 @@ class ClimateDownload:
         dataset = None
         try:
             dataset = self._result.open_dataset()
-            self._on_loaded(dataset, self._result.name)
+            assert self._result.source is not None
+            self._on_loaded(dataset, self._result.name, self._result.source)
         except ValueError as exc:
             # A busy session, or data the app cannot plot; the message says which.
             if dataset is not None:

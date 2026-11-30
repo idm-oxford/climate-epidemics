@@ -90,11 +90,17 @@ _DISPLAY_OPTIONS = (
 
 
 def _get_scope_dict(ds_in: xr.Dataset) -> dict[str, str]:
-    if not ds_in.sizes.get("time") or not all(
-        coord in ds_in and ds_in[coord].size for coord in ("lat", "lon")
+    # Data without latitude and longitude (e.g. a time series read from a CSV file)
+    # are for a single place.
+    spatial_coords = [ds_in[coord] for coord in ("lat", "lon") if coord in ds_in]
+    if (
+        not ds_in.sizes.get("time")
+        or len(spatial_coords) == 1
+        or any(not coord.size for coord in spatial_coords)
     ):
         raise ValueError(
-            "Climate data must have nonempty time, latitude and longitude coordinates."
+            "Climate data must have a nonempty time coordinate, and nonempty latitude "
+            "and longitude coordinates if either is present."
         )
     if not list_non_bnd_data_vars(ds_in):
         raise ValueError("No climate or suitability variables found in the dataset.")
@@ -111,7 +117,7 @@ def _get_scope_dict(ds_in: xr.Dataset) -> dict[str, str]:
     temporal_scope = xcdat_freq_map[temporal_scope_xcdat]
     spatial_scope = (
         "single"
-        if ds_in.lon.size == 1 and ds_in.lat.size == 1
+        if all(coord.size == 1 for coord in spatial_coords)
         else "list"
         if "location" in ds_in.dims
         else "grid"

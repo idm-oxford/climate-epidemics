@@ -1,12 +1,13 @@
 """Session state and workflow (climate data, model and runs) of the climepi app."""
 
+import io
 import os
 import pathlib
 import tempfile
 from collections.abc import Callable
 from functools import partial
 from threading import Lock
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import numpy as np
@@ -27,6 +28,13 @@ from climepi.app._components import (
     source_divider,
 )
 from climepi.app._local_files import LocalFiles
+from climepi.app._notebook import (
+    ClimateSource,
+    EpiRun,
+    ExampleSource,
+    ModelSpec,
+    session_notebook,
+)
 from climepi.app._plotting import _PlotController
 from climepi.app._retrieval import ClimateDownload
 
@@ -37,6 +45,13 @@ _RETRIEVED_DATA = "Retrieved data"
 _LOCAL_DATA = "Local files"
 _YEARLY_PORTION = "Suitable portion of each year"
 _SUITABILITY = "Suitability values"
+
+
+class _OwnClimate(NamedTuple):
+    # A retrieved or local dataset, its name, and where it came from.
+    dataset: xr.Dataset
+    name: str
+    source: ClimateSource
 
 
 def _load_clim_data_func(
@@ -164,10 +179,15 @@ class Controller(param.Parameterized):
         self._update_epi_example_doc()
         self._clim_dataset_example_base_dir = clim_dataset_example_base_dir
         self._ds_clim: xr.Dataset | None = None
-        # Retrieved or local datasets and their names, by climate data option.
-        self._own_climate: dict[str, tuple[xr.Dataset, str]] = {}
+        # Retrieved or local datasets, by climate data option.
+        self._own_climate: dict[str, _OwnClimate] = {}
         self._epi_model: epimod.SuitabilityModel | None = None
         self._ds_epi: xr.Dataset | None = None
+        # Where the climate data in use came from, the model selected and the run
+        # shown, which a notebook reproduces.
+        self._clim_source: ClimateSource | None = None
+        self._model_spec = ModelSpec()
+        self._epi_run: EpiRun | None = None
         self._temp_dir = tempfile.TemporaryDirectory(suffix="_climepi_app")
         self._ds_epi_path = pathlib.Path(self._temp_dir.name) / "ds_epi.nc"
         self.climate_download: ClimateDownload | None = None
@@ -232,6 +252,16 @@ class Controller(param.Parameterized):
                 sizing_mode="stretch_width",
             )
         )
+        self._notebook_button = pn.widgets.FileDownload(
+            callback=self._notebook_file,
+            filename="climepi_session.ipynb",
+            label="Download notebook",
+            icon="notebook",
+            color="primary",
+            variant="outline",
+            margin=(6, 0),
+            sizing_mode="stretch_width",
+        )
         self.data_controls = pn.Column(
             climate_section,
             control_section(
@@ -242,6 +272,16 @@ class Controller(param.Parameterized):
                     margin=(6, 0, 0, 0),
                     sizing_mode="stretch_width",
                 ),
+            ),
+            control_section(
+                "Reproduce in Python",
+                pn.pane.Markdown(
+                    "Download a Jupyter notebook with the code for the data, model "
+                    "and plots in this session.",
+                    margin=(6, 0, 0, 0),
+                    styles=CONTROL_HELP,
+                ),
+                self._notebook_button,
             ),
             margin=0,
             sizing_mode="stretch_width",
@@ -273,8 +313,8 @@ class Controller(param.Parameterized):
         if self.clim_data_loaded or self._task.busy:
             return
         if self.clim_data_option != _EXAMPLE_DATA:
-            dataset, name = self._own_climate[self.clim_data_option]
-            self._set_climate_dataset(dataset, name=name)
+            own = self._own_climate[self.clim_data_option]
+            self._set_climate_dataset(own.dataset, name=own.name, source=own.source)
             return
         self._load_in_background(
             partial(
@@ -283,6 +323,7 @@ class Controller(param.Parameterized):
                 self._clim_dataset_example_base_dir,
             ),
             name=self.clim_example_name,
+            source=ExampleSource(self.clim_example_name),
         )
 
     def _load_in_background(
@@ -290,6 +331,7 @@ class Controller(param.Parameterized):
         open_dataset: Callable[[], xr.Dataset],
         *,
         name: str,
+        source: ClimateSource,
         keep_as: str | None = None,
     ) -> None:
         # Open climate data on a worker thread, then use it unless the selection
@@ -302,12 +344,12 @@ class Controller(param.Parameterized):
                 ds_clim.close()
                 return
             try:
-                self._set_climate_dataset(ds_clim, name=name)
+                self._set_climate_dataset(ds_clim, name=name, source=source)
             except Exception:
                 ds_clim.close()
                 raise
             if keep_as is not None:
-                self._keep_own_climate(keep_as, ds_clim, name)
+                self._keep_own_climate(keep_as, _OwnClimate(ds_clim, name, source))
 
         def fail(exc: Exception) -> None:
             if self._clim_revision == revision:
@@ -315,11 +357,14 @@ class Controller(param.Parameterized):
 
         self._task.run(open_dataset, apply, fail, discard=xr.Dataset.close)
 
-    def _set_climate_dataset(self, ds_clim: xr.Dataset, *, name: str = "") -> None:
+    def _set_climate_dataset(
+        self, ds_clim: xr.Dataset, *, name: str, source: ClimateSource
+    ) -> None:
         # Initializing the plot controls validates the dataset before it is adopted.
         self.clim_plot_controller.initialize(ds_clim)
         self.epi_plot_controller.initialize()
         self._clear_epi_output()
+        self._clim_source = source
         previous, self._ds_clim = self._ds_clim, ds_clim
         self._close_if_unused(previous)
         plot_scope = self.clim_plot_controller._scope_dict_base
@@ -332,41 +377,45 @@ class Controller(param.Parameterized):
         else:
             self.epi_output_choice = _SUITABILITY
             self.param.epi_output_choice.objects = [_SUITABILITY]
-        self.clim_data_status = f"Data loaded: {name}" if name else "Data loaded"
+        self.clim_data_status = f"Data loaded: {name}"
         self.clim_data_loaded = True
         self._revert_epi_model_run_status()
 
-    def _use_retrieved_climate(self, dataset: xr.Dataset, name: str) -> None:
-        if self._task.busy:
-            raise ValueError("Wait for the current operation to finish and try again.")
-        self._set_climate_dataset(dataset, name=name)
-        self._keep_own_climate(_RETRIEVED_DATA, dataset, name)
-
-    def _load_local_climate(
-        self, open_dataset: Callable[[], xr.Dataset], name: str
+    def _use_retrieved_climate(
+        self, dataset: xr.Dataset, name: str, source: ClimateSource
     ) -> None:
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
-        self._load_in_background(open_dataset, name=name, keep_as=_LOCAL_DATA)
+        self._set_climate_dataset(dataset, name=name, source=source)
+        self._keep_own_climate(_RETRIEVED_DATA, _OwnClimate(dataset, name, source))
 
-    def _keep_own_climate(self, option: str, dataset: xr.Dataset, name: str) -> None:
+    def _load_local_climate(
+        self, open_dataset: Callable[[], xr.Dataset], name: str, source: ClimateSource
+    ) -> None:
+        if self._task.busy:
+            raise ValueError("Wait for the current operation to finish and try again.")
+        self._load_in_background(
+            open_dataset, name=name, source=source, keep_as=_LOCAL_DATA
+        )
+
+    def _keep_own_climate(self, option: str, own: _OwnClimate) -> None:
         # Offer the dataset in use as a climate data option, replacing an earlier one.
         previous = self._own_climate.get(option)
-        self._own_climate[option] = (dataset, name)
+        self._own_climate[option] = own
         if previous is not None:
-            self._close_if_unused(previous[0])
+            self._close_if_unused(previous.dataset)
         selector = self.param.clim_data_option
         if option not in selector.objects:
             selector.objects = [*selector.objects, option]
             selector.precedence = 1
         # Switching the option reverts the load status, so restore it afterwards.
         self.clim_data_option = option
-        self.clim_data_status = f"Data loaded: {name}"
+        self.clim_data_status = f"Data loaded: {own.name}"
         self.clim_data_loaded = True
 
     def _close_if_unused(self, dataset: xr.Dataset | None) -> None:
         # Retrieved and local datasets stay open so they can be selected again.
-        kept = [self._ds_clim, *(own for own, _ in self._own_climate.values())]
+        kept = [self._ds_clim, *(own.dataset for own in self._own_climate.values())]
         if dataset is not None and all(dataset is not other for other in kept):
             dataset.close()
 
@@ -394,6 +443,14 @@ class Controller(param.Parameterized):
             self.epi_model_status = f"Error getting epidemiological model: {exc}"
             raise
         self._epi_model = epi_model
+        self._model_spec = ModelSpec(
+            example_name=example_name,
+            temperature_range=(
+                None
+                if temperature_range is None
+                else (temperature_range[0], temperature_range[1])
+            ),
+        )
         self._update_suitability_threshold()
 
     @param.depends("epi_model_run_initiator", watch=True)
@@ -413,6 +470,11 @@ class Controller(param.Parameterized):
         if self._ds_epi is not None:
             save_path = save_path.with_name(f"ds_epi_{uuid4().hex}.nc")
         self.epi_model_status = "Running model..."
+        run = EpiRun(
+            self._model_spec,
+            return_yearly_portion_suitable=self.epi_output_choice == _YEARLY_PORTION,
+            suitability_threshold=self.suitability_threshold,
+        )
 
         def discard(ds_epi: xr.Dataset) -> None:
             ds_epi.close()
@@ -430,6 +492,7 @@ class Controller(param.Parameterized):
             self._clear_epi_output()
             self._ds_epi = ds_epi
             self._ds_epi_path = save_path
+            self._epi_run = run
             self.epi_model_status = "Model run complete"
             self.epi_model_ran = True
 
@@ -443,10 +506,8 @@ class Controller(param.Parameterized):
                 _run_epi_model_func,
                 ds_clim,
                 epi_model,
-                return_yearly_portion_suitable=(
-                    self.epi_output_choice == _YEARLY_PORTION
-                ),
-                suitability_threshold=self.suitability_threshold,
+                return_yearly_portion_suitable=run.return_yearly_portion_suitable,
+                suitability_threshold=run.suitability_threshold,
                 save_path=save_path,
             ),
             apply,
@@ -454,7 +515,19 @@ class Controller(param.Parameterized):
             discard=discard,
         )
 
+    def _notebook_file(self) -> io.BytesIO:
+        # A notebook reproducing the data, model, run and plots shown.
+        notebook = session_notebook(
+            climate=self._clim_source,
+            climate_plot=self.clim_plot_controller.plot_record,
+            model=self._model_spec,
+            run=self._epi_run,
+            suitability_plot=self.epi_plot_controller.plot_record,
+        )
+        return io.BytesIO(notebook.encode("utf-8"))
+
     def _clear_epi_output(self) -> None:
+        self._epi_run = None
         if self._ds_epi is not None:
             self._ds_epi.close()
             self._ds_epi = None
@@ -564,7 +637,7 @@ class Controller(param.Parameterized):
             # Closing an xarray dataset twice is harmless if both refer to one.
             for dataset in (
                 self._ds_clim,
-                *(ds for ds, _ in self._own_climate.values()),
+                *(own.dataset for own in self._own_climate.values()),
             ):
                 if dataset is not None:
                     dataset.close()

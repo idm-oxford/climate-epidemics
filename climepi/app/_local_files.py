@@ -6,21 +6,34 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
+import pandas as pd
 import panel as pn
 import param
 import xarray as xr
 
+from climepi.app._code import Call, assignment, literal_code
 from climepi.app._components import MODAL_CSS, StatusMessage
+from climepi.app._notebook import ClimateSource
 from climepi.climdata._utils import _drop_string_width_encodings
 
 # How NetCDF classic and NetCDF-4 (HDF5) files begin.
 _NETCDF_SIGNATURES = (b"CDF", b"\x89HDF\r\n\x1a\n")
 _NETCDF_SUFFIXES = (".nc", ".nc4")
-_FILES_TITLE = "Choose NetCDF files"
+_CSV_SUFFIX = ".csv"
+# Columns of a CSV time series, matched ignoring case and surrounding spaces, and the
+# attributes of the variables made from them, in climepi's standard units.
+_CSV_DATE_COLUMNS = ("date", "time")
+_CSV_VARIABLES = {
+    "temperature": {"long_name": "Temperature", "units": "°C"},
+    "precipitation": {"long_name": "Precipitation", "units": "mm/day"},
+}
+_LOCAL_NOTE = "The data are read from the files on the computer that ran the app."
+_FILES_TITLE = "Choose NetCDF files, or a CSV file"
 _FOLDERS_TITLE = "Choose folders of NetCDF files"
 # Windows dialogs are created in PowerShell, kept in front of the browser.
 _WINDOWS_DIALOG_START = """
@@ -32,7 +45,7 @@ _WINDOWS_FILES_DIALOG = f"""
 $dialog = New-Object System.Windows.Forms.OpenFileDialog -Property @{{
     Multiselect = $true
     Title = '{_FILES_TITLE}'
-    Filter = 'NetCDF files (*.nc, *.nc4)|*.nc;*.nc4|All files (*.*)|*.*'
+    Filter = 'Climate data (*.nc, *.nc4, *.csv)|*.nc;*.nc4;*.csv|All files (*.*)|*.*'
 }}
 if ($dialog.ShowDialog($owner) -eq 'OK') {{ $dialog.FileNames }}
 """
@@ -88,6 +101,133 @@ def open_netcdf(
     return dataset
 
 
+@dataclass(frozen=True)
+class NetcdfSource:
+    """
+    NetCDF files opened where they are saved.
+
+    Parameters
+    ----------
+    paths : tuple of str
+        The files, combined by their coordinates.
+    """
+
+    paths: tuple[str, ...]
+
+    packages: ClassVar[tuple[str, ...]] = ("import xarray as xr",)
+    modules: ClassVar[tuple[str, ...]] = ()
+    note: ClassVar[str] = _LOCAL_NOTE
+
+    def code(self, target: str) -> str:
+        """Write code opening the files."""
+        call = Call(
+            "open_mfdataset",
+            ([*self.paths],),
+            {"data_vars": "minimal", "coords": "minimal", "compat": "override"},
+        )
+        return assignment(target, "xr", call)
+
+
+@dataclass(frozen=True)
+class CsvSource:
+    """
+    A time series for one place, read from a CSV file where it is saved.
+
+    Parameters
+    ----------
+    path : str
+        The file.
+    columns : dict
+        The columns read, mapped to the names of the coordinate ("time") and data
+        variables ("temperature" and optionally "precipitation") made from them.
+    """
+
+    path: str
+    columns: dict[str, str] = field(hash=False)
+
+    packages: ClassVar[tuple[str, ...]] = ("import pandas as pd", "import xarray as xr")
+    modules: ClassVar[tuple[str, ...]] = ()
+    note: ClassVar[str] = (
+        f"{_LOCAL_NOTE} Temperature is in °C and precipitation in mm/day."
+    )
+
+    @classmethod
+    def from_file(cls, path: Path) -> "CsvSource":
+        """
+        Find the columns to read from a CSV time series.
+
+        Parameters
+        ----------
+        path : pathlib.Path
+            The file.
+
+        Returns
+        -------
+        CsvSource
+            The file and its columns.
+        """
+        columns: dict[str, str] = {}
+        for column in pd.read_csv(path, nrows=0).columns:
+            name = str(column).strip().lower()
+            name = "time" if name in _CSV_DATE_COLUMNS else name
+            if name not in ("time", *_CSV_VARIABLES):
+                continue
+            if name in columns.values():
+                raise ValueError(f"{path.name} has more than one {name} column.")
+            columns[str(column)] = name
+        if "time" not in columns.values():
+            raise ValueError(f"{path.name} needs a date column, named date or time.")
+        if "temperature" not in columns.values():
+            raise ValueError(f"{path.name} needs a temperature column.")
+        return cls(str(path), columns)
+
+    def open(self) -> xr.Dataset:
+        """
+        Read the time series.
+
+        Returns
+        -------
+        xarray.Dataset
+            Temperature, and optionally precipitation, along a time coordinate.
+        """
+        name = Path(self.path).name
+        table = pd.read_csv(self.path, usecols=list(self.columns))
+        table = table.rename(columns=self.columns)
+        try:
+            table["time"] = pd.to_datetime(table["time"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Could not read the dates in {name}.") from exc
+        if table["time"].duplicated().any():
+            raise ValueError(f"{name} has more than one row for some dates.")
+        for variable in self._variables:
+            if not pd.api.types.is_numeric_dtype(table[variable]):
+                raise ValueError(f"The {variable} values in {name} must be numbers.")
+        dataset = xr.Dataset.from_dataframe(table.set_index("time").sort_index())
+        for variable in self._variables:
+            dataset[variable].attrs = dict(_CSV_VARIABLES[variable])
+        return dataset
+
+    def code(self, target: str) -> str:
+        """Write code reading the time series, as `open` does."""
+        read = Call("read_csv", (self.path,), {"usecols": list(self.columns)})
+        lines = [
+            assignment("table", "pd", read),
+            f"table = table.rename(columns={literal_code(self.columns)})",
+            'table["time"] = pd.to_datetime(table["time"])',
+            f'{target} = xr.Dataset.from_dataframe(table.set_index("time").sort_index())',
+            *(
+                f"{target}[{literal_code(variable)}].attrs = "
+                f"{literal_code(_CSV_VARIABLES[variable])}"
+                for variable in self._variables
+            ),
+        ]
+        return "\n".join(lines)
+
+    @property
+    def _variables(self) -> list[str]:
+        return [name for name in self.columns.values() if name != "time"]
+
+
 def _dialog_command(folders: bool) -> list[str]:
     # Return a command showing the system's dialog for choosing files or folders,
     # which prints each chosen path on its own line.
@@ -95,7 +235,7 @@ def _dialog_command(folders: bool) -> list[str]:
         choose = (
             f'choose folder with prompt "{_FOLDERS_TITLE}"'
             if folders
-            else f'choose file with prompt "{_FILES_TITLE}" of type {{"nc", "nc4"}}'
+            else f'choose file with prompt "{_FILES_TITLE}" of type {{"nc", "nc4", "csv"}}'
         )
         script = [
             "activate",
@@ -124,7 +264,7 @@ def _dialog_command(folders: bool) -> list[str]:
     return [
         *command,
         f"--title={_FILES_TITLE}",
-        "--file-filter=NetCDF files | *.nc *.nc4",
+        "--file-filter=Climate data | *.nc *.nc4 *.csv",
         "--file-filter=All files | *",
     ]
 
@@ -190,7 +330,7 @@ class LocalFiles(param.Parameterized):
 
     def __init__(
         self,
-        on_open: Callable[[Callable[[], xr.Dataset], str], None],
+        on_open: Callable[[Callable[[], xr.Dataset], str, ClimateSource], None],
         *,
         busy: Any = False,
         **params: Any,
@@ -239,7 +379,12 @@ class LocalFiles(param.Parameterized):
                 "Choose NetCDF (.nc) files, or a folder containing them, on this "
                 "computer. Several files are combined into one dataset by their "
                 "coordinates, such as one file per variable or period. The data need "
-                "time, latitude and longitude coordinates.\n\n"
+                "a time coordinate, and latitude and longitude coordinates for "
+                "maps.\n\n"
+                "Or choose a CSV (.csv) file with a time series for one place: a "
+                "column of dates named **date** or **time** (in any format pandas "
+                "can read), a **temperature** column in °C and, optionally, a "
+                "**precipitation** column in mm/day. Other columns are ignored.\n\n"
                 "The app reads the files where they are, so nothing is copied or "
                 "changed. Files saved with **Retrieve online data** can be opened here."
             ),
@@ -299,15 +444,22 @@ class LocalFiles(param.Parameterized):
         # Open the file or folder at the path entered, as copied from a file manager.
         text = (self._path.value_input or "").strip().strip("\"'")
         if not text:
-            self._set_status("Enter the path of a NetCDF file or folder.", "warning")
+            self._set_status("Enter the path of a NetCDF or CSV file, or a folder.", "warning")
             return
         self._open([Path(text).expanduser().absolute()])
 
     def _open(self, paths: list[Path]) -> None:
         # Check the chosen files, then hand them to the app to open in the background.
         try:
-            files = _netcdf_files(paths)
-            self._on_open(partial(open_netcdf, files), _data_name(paths))
+            if any(path.suffix.lower() == _CSV_SUFFIX for path in paths):
+                if len(paths) > 1:
+                    raise ValueError("Open a CSV file on its own.")
+                csv = CsvSource.from_file(paths[0])
+                self._on_open(csv.open, paths[0].name, csv)
+            else:
+                files = _netcdf_files(paths)
+                source = NetcdfSource(tuple(str(file) for file in files))
+                self._on_open(partial(open_netcdf, files), _data_name(paths), source)
         except (OSError, ValueError) as exc:
             self._set_status(str(exc), "warning")
             return

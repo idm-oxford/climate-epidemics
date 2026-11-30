@@ -18,7 +18,13 @@ from geopy.location import Location
 import climepi  # noqa
 import climepi.app._controller as app_controller
 from climepi import epimod
+from climepi.app._local_files import NetcdfSource
+from climepi.app._notebook import ExampleSource, RetrievedSource
 from climepi.testing.fixtures import generate_dataset
+
+# Where test datasets supposedly came from.
+RETRIEVED = RetrievedSource("lens2", "monthly", {"years": [2020]})
+LOCAL = NetcdfSource(("local.nc",))
 
 dask.config.set(scheduler="synchronous")  # enforce synchronous scheduler
 
@@ -222,7 +228,7 @@ class TestController:
         )
         assert controller.epi_plot_controller._ds_base is None
         assert isinstance(controller.data_controls, pn.Column)
-        assert len(controller.data_controls) == 2
+        assert len(controller.data_controls) == 3
         climate_section = list(controller.data_controls[0])
         assert controller.climate_download is not None
         assert controller.local_files is not None
@@ -384,7 +390,7 @@ class TestController:
 
         # Test loading local files
 
-        controller._load_local_climate(lambda: ds1, "local.nc")
+        controller._load_local_climate(lambda: ds1, "local.nc", LOCAL)
         assert controller.clim_data_option == "Local files"
         assert controller.clim_data_loaded
         assert controller.clim_data_status == "Data loaded: local.nc"
@@ -639,23 +645,25 @@ class TestController:
         try:
             with pytest.raises(ValueError, match="nonempty time"):
                 controller._use_retrieved_climate(
-                    tracked("invalid").isel(time=[]), "empty"
+                    tracked("invalid").isel(time=[]), "empty", RETRIEVED
                 )
             assert controller._own_climate == {}
             assert controller.clim_data_option == "Example dataset"
             assert selector.precedence == -1
 
             first, second = tracked("first"), tracked("second")
-            controller._use_retrieved_climate(first, "first")
-            controller._use_retrieved_climate(second, "second")
+            controller._use_retrieved_climate(first, "first", RETRIEVED)
+            controller._use_retrieved_climate(second, "second", RETRIEVED)
             assert closed == ["first"]
             assert controller._ds_clim is second
             assert selector.precedence == 1
 
             controller.clim_data_option = "Example dataset"
-            controller._set_climate_dataset(tracked("example"))
+            controller._set_climate_dataset(
+                tracked("example"), name="example", source=ExampleSource("example")
+            )
             assert closed == ["first"]  # the retrieved data stay available
-            controller._load_local_climate(lambda: tracked("local"), "local.nc")
+            controller._load_local_climate(lambda: tracked("local"), "local.nc", LOCAL)
             assert closed == ["first", "example"]
             assert selector.objects == [
                 "Example dataset",
@@ -682,7 +690,7 @@ class TestController:
         dataset = generate_dataset(data_var="temperature", frequency="yearly")
         controller = app_controller.Controller(enable_climate_download=True)
         try:
-            controller._use_retrieved_climate(dataset, "LENS2 subset")
+            controller._use_retrieved_climate(dataset, "LENS2 subset", RETRIEVED)
             assert controller.clim_data_option == "Retrieved data"
             assert controller.clim_data_status == "Data loaded: LENS2 subset"
             assert controller.clim_plot_controller._ds_base is dataset
@@ -790,7 +798,9 @@ class TestController:
         assert controller.param.clim_example_doc.precedence == 1
         # Change to retrieved data
         controller._use_retrieved_climate(
-            generate_dataset(data_var="temperature", frequency="monthly"), "subset"
+            generate_dataset(data_var="temperature", frequency="monthly"),
+            "subset",
+            RETRIEVED,
         )
         assert controller.clim_data_option == "Retrieved data"
         assert controller.param.clim_example_name.precedence == -1
@@ -1018,9 +1028,9 @@ def test_controller_results_in_server(
         # A subset cannot replace the data while an operation is running.
         controller.param.trigger("epi_model_run_initiator")
         with pytest.raises(ValueError, match="Wait for the current operation"):
-            controller._use_retrieved_climate(controller._ds_clim, "subset")
+            controller._use_retrieved_climate(controller._ds_clim, "subset", RETRIEVED)
         with pytest.raises(ValueError, match="Wait for the current operation"):
-            controller._load_local_climate(lambda: controller._ds_clim, "local")
+            controller._load_local_climate(lambda: controller._ds_clim, "local", LOCAL)
         # A model result for previous settings is discarded.
         controller.epi_output_choice = "Suitability values"
         server_document.tick()

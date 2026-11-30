@@ -154,7 +154,9 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     dialog._geometry.value = "place"
     dialog._place.value = location
     received = []
-    dialog._on_loaded = lambda dataset, label: received.append((dataset, label))
+    dialog._on_loaded = lambda dataset, label, source: received.append(
+        (dataset, label, source)
+    )
 
     async def retrieve():
         task = asyncio.create_task(dialog._retrieve())
@@ -186,7 +188,10 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     assert f'href="{dialog._result.url}"' in dialog._download.object
 
     dialog._use_result()
-    dataset, label = received[0]
+    dataset, label, source = received[0]
+    # The source records the retrieval, to repeat it in a notebook.
+    requested = {key: value for key, value in captured.items() if value is not None}
+    assert source == retrieval.RetrievedSource("lens2", "monthly", requested)
     try:
         assert label == "LENS2 · 2020–2024 · monthly"
         dialog.close()
@@ -228,7 +233,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
     assert dialog._result is not None
     path = dialog._result.path
 
-    def reject(dataset, label):
+    def reject(dataset, label, source):
         raise RuntimeError("other job active")
 
     dialog._on_loaded = reject
@@ -297,7 +302,7 @@ def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     assert dialog._result is not None
     path = dialog._result.path
 
-    def busy(dataset, label):
+    def busy(dataset, label, source):
         raise ValueError("Wait for the current operation to finish and try again.")
 
     dialog._on_loaded = busy

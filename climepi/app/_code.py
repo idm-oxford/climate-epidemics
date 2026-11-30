@@ -12,10 +12,24 @@ _LINE_LENGTH = 88
 _INDENT = "    "
 
 
+@dataclass(frozen=True)
+class Expression:
+    """
+    Code written as it is, such as the name of a variable, in place of a value.
+
+    Parameters
+    ----------
+    code : str
+        The code.
+    """
+
+    code: str
+
+
 def _literal(value: Any) -> Any:
     # Convert a value to one that can be written as Python code, so that the code
     # rebuilds the value exactly.
-    if isinstance(value, Call):
+    if isinstance(value, (Call, Expression)):
         return value
     if isinstance(value, np.generic):
         value = value.item()
@@ -40,6 +54,8 @@ def _value_code(value: Any, receiver: str) -> str:
     # Write a value as code, with strings in double quotes as ruff would format them.
     if isinstance(value, Call):
         return receiver + value.code(receiver)
+    if isinstance(value, Expression):
+        return value.code
     if isinstance(value, str):
         text = repr(value)
         if text.startswith("'") and '"' not in value:
@@ -60,6 +76,23 @@ def _value_code(value: Any, receiver: str) -> str:
         bounds = [value.start, value.stop] + ([value.step] if value.step else [])
         return "slice(" + ", ".join(_value_code(b, receiver) for b in bounds) + ")"
     return repr(value)
+
+
+def literal_code(value: Any) -> str:
+    """
+    Write a value as Python code that rebuilds it.
+
+    Parameters
+    ----------
+    value : Any
+        A value that can be written as code (see `Call`), or an `Expression`.
+
+    Returns
+    -------
+    str
+        The code, e.g. ``["ssp245", "sai15"]``.
+    """
+    return _value_code(_literal(value), "")
 
 
 def _resolve(value: Any, obj: Any) -> Any:
@@ -176,6 +209,27 @@ def _split_arguments(text: str) -> list[str]:
     return [part for part in parts if part]
 
 
+def assignment(target: str, receiver: str, call: Call) -> str:
+    """
+    Write a statement assigning the result of a call on an object to a variable.
+
+    Parameters
+    ----------
+    target : str
+        Name of the variable assigned to.
+    receiver : str
+        Code for the object the method is called on (e.g. a module or variable name).
+    call : Call
+        The call.
+
+    Returns
+    -------
+    str
+        The statement, with the arguments one per line if it is long.
+    """
+    return _statement(target, "=", *_chain_code(receiver, [call]))
+
+
 def _chain_code(receiver: str, calls: Sequence[Call]) -> tuple[str, str]:
     # Write calls chained on an object, returning the code and the last call's
     # bracketed arguments (for wrapping).
@@ -263,7 +317,7 @@ class PlotRecord:
     steps: Sequence[Call]
     recipe: PlotRecipe
 
-    def code(self, source: str, target: str) -> str:
+    def code(self, source: str, target: str, plot: str = "plot") -> str:
         """
         Write code preparing the data in one variable and plotting it.
 
@@ -273,6 +327,8 @@ class PlotRecord:
             Name of the variable holding the dataset (e.g. "ds_clim").
         target : str
             Name of the variable for the prepared data (e.g. "ds_clim_plot").
+        plot : str, optional
+            Name of the plot variable. Default is "plot".
 
         Returns
         -------
@@ -285,5 +341,5 @@ class PlotRecord:
             expression, arguments = _chain_code(receiver, [step])
             statements.append(_statement(target, "=", expression, arguments))
             receiver = target
-        statements.extend(self.recipe.code(receiver))
+        statements.extend(self.recipe.code(receiver, plot))
         return "\n".join(statements)

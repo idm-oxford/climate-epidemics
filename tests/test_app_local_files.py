@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import numpy.testing as npt
 import pytest
 import xarray as xr
 import xarray.testing as xrt
@@ -26,7 +27,7 @@ def dialog():
     """Return a local files dialog that records what it hands over."""
     received = []
     result = local_files.LocalFiles(
-        lambda opener, name: received.append((opener, name))
+        lambda opener, name, source: received.append((opener, name, source))
     )
     result.received = received
     return result
@@ -105,7 +106,7 @@ def test_dialog_command_macos(folders):
         "set chosen to choose folder" if folders else "set chosen to choose file"
     )
     assert script[1].endswith("with multiple selections allowed")
-    assert ('of type {"nc", "nc4"}' in script[1]) is not folders
+    assert ('of type {"nc", "nc4", "csv"}' in script[1]) is not folders
     assert script[-1] == "return chosenPaths"
 
 
@@ -138,7 +139,7 @@ def test_dialog_command_linux():
         missing = local_files._dialog_command(False)
     start = ["/usr/bin/zenity", "--file-selection", "--multiple", "--separator=\n"]
     assert files[:4] == start
-    assert "--file-filter=NetCDF files | *.nc *.nc4" in files
+    assert "--file-filter=Climate data | *.nc *.nc4 *.csv" in files
     assert "--directory" not in files
     assert folders[:4] == start
     assert "--directory" in folders
@@ -213,8 +214,11 @@ def test_local_files_choose_folder(dialog, folder):
     assert not dialog._choose_files_button.disabled
     assert not dialog.modal.open
     assert dialog._status.value == ""
-    [(opener, name)] = dialog.received
+    [(opener, name, source)] = dialog.received
     assert name == "london"
+    assert source == local_files.NetcdfSource(
+        (str(path / "precipitation.nc"), str(path / "temperature.nc"))
+    )
     dataset = opener()
     xrt.assert_allclose(dataset.compute(), ds)
     dataset.close()
@@ -237,7 +241,7 @@ def test_local_files_choose_files(dialog, folder):
 
     with patch.object(local_files, "_choose_paths", return_value=files):
         _run_async(dialog._choose_files())
-    [(_opener, name)] = dialog.received
+    [(_opener, name, _source)] = dialog.received
     assert name == "temperature.nc and precipitation.nc"
 
 
@@ -258,7 +262,9 @@ def test_local_files_typed_path(dialog, folder, monkeypatch):
     """Test opening a path entered by the user, as copied from a file manager."""
     path, _ds = folder
     dialog._open_typed()
-    assert dialog._status.value == "Enter the path of a NetCDF file or folder."
+    assert (
+        dialog._status.value == "Enter the path of a NetCDF or CSV file, or a folder."
+    )
     assert dialog._status.tone == "warning"
 
     dialog._path.value_input = "missing"
@@ -272,14 +278,14 @@ def test_local_files_typed_path(dialog, folder, monkeypatch):
     dialog._open_typed()
     assert not dialog.modal.open
     assert dialog._status.value == ""
-    [(_opener, name)] = dialog.received
+    [(_opener, name, _source)] = dialog.received
     assert name == "london"
 
 
 def test_local_files_refused():
     """Test that files the app cannot take now are explained in the dialog."""
 
-    def refuse(_opener, _name):
+    def refuse(_opener, _name, _source):
         raise ValueError("Wait for the current operation to finish and try again.")
 
     dialog = local_files.LocalFiles(refuse, busy=False)
@@ -290,3 +296,110 @@ def test_local_files_refused():
     assert dialog._status.value == (
         "Wait for the current operation to finish and try again."
     )
+
+
+def _write_csv(path, text):
+    # Write a CSV file, returning its path.
+    path.write_text(text)
+    return path
+
+
+def test_csv_source(tmp_path):
+    """Test reading a CSV time series, and the code that reads it in the same way."""
+    path = _write_csv(
+        tmp_path / "station.csv",
+        " Date ,Temperature,notes,PRECIPITATION\n"
+        "2000-03-01,12.5,mild,0.2\n"
+        "2000-01-01,3.0,,1.5\n"
+        "2000-02-01,4.25,cold,\n",
+    )
+    source = local_files.CsvSource.from_file(path)
+    assert source.columns == {
+        " Date ": "time",
+        "Temperature": "temperature",
+        "PRECIPITATION": "precipitation",
+    }
+    dataset = source.open()
+    assert list(dataset.data_vars) == ["temperature", "precipitation"]
+    assert dataset.time.dt.month.values.tolist() == [1, 2, 3]  # sorted
+    npt.assert_allclose(dataset.temperature, [3.0, 4.25, 12.5])
+    npt.assert_allclose(dataset.precipitation, [1.5, np.nan, 0.2])
+    assert dataset.temperature.attrs == {"long_name": "Temperature", "units": "°C"}
+    assert dataset.precipitation.attrs["units"] == "mm/day"
+    namespace = {}
+    exec("import pandas as pd\nimport xarray as xr\n" + source.code("ds"), namespace)
+    xrt.assert_identical(namespace["ds"], dataset)
+    assert source.packages == ("import pandas as pd", "import xarray as xr")
+
+
+def test_csv_source_temperature_only(tmp_path):
+    """Test a CSV time series with dates in another format and no precipitation."""
+    path = _write_csv(
+        tmp_path / "t.csv", "time,temperature\n1 Jan 2001,1\n1 Jan 2002,2\n"
+    )
+    dataset = local_files.CsvSource.from_file(path).open()
+    assert list(dataset.data_vars) == ["temperature"]
+    assert dataset.time.dt.year.values.tolist() == [2001, 2002]
+
+
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        ("temperature\n1\n", "needs a date column, named date or time"),
+        ("date,precipitation\n2000-01-01,1\n", "needs a temperature column"),
+        ("date,time,temperature\n2000,2000,1\n", "more than one time column"),
+    ],
+)
+def test_csv_source_columns_explained(tmp_path, text, match):
+    """Test that missing or repeated columns are explained."""
+    path = _write_csv(tmp_path / "bad.csv", text)
+    with pytest.raises(ValueError, match=match):
+        local_files.CsvSource.from_file(path)
+
+
+@pytest.mark.parametrize(
+    "text,match",
+    [
+        ("date,temperature\nnot a date,1\n", "Could not read the dates in bad.csv"),
+        (
+            "date,temperature\n2000-01-01,1\n2000-01-01,2\n",
+            "more than one row for some dates",
+        ),
+        (
+            "date,temperature\n2000-01-01,warm\n",
+            "temperature values in bad.csv must be numbers",
+        ),
+    ],
+)
+def test_csv_source_values_explained(tmp_path, text, match):
+    """Test that unreadable dates, repeated dates and non-numbers are explained."""
+    path = _write_csv(tmp_path / "bad.csv", text)
+    with pytest.raises(ValueError, match=match):
+        local_files.CsvSource.from_file(path).open()
+
+
+def test_netcdf_source_code(folder):
+    """Test the code opening NetCDF files, which gives the dataset the app opens."""
+    path, ds = folder
+    paths = (str(path / "precipitation.nc"), str(path / "temperature.nc"))
+    source = local_files.NetcdfSource(paths)
+    namespace = {}
+    exec("import xarray as xr\n" + source.code("ds"), namespace)
+    xrt.assert_allclose(namespace["ds"].compute(), ds)
+    namespace["ds"].close()
+    assert source.packages == ("import xarray as xr",)
+
+
+def test_local_files_open_csv(dialog, tmp_path):
+    """Test opening a CSV file from the dialog, on its own only."""
+    path = _write_csv(tmp_path / "series.csv", "date,temperature\n2000-01-01,1\n")
+    dialog._open([path, tmp_path / "other.nc"])
+    assert dialog._status.value == "Open a CSV file on its own."
+    assert not dialog.received
+    dialog._open([path])
+    [(opener, name, source)] = dialog.received
+    assert name == "series.csv"
+    assert source == local_files.CsvSource(str(path), source.columns)
+    assert opener().temperature.values.tolist() == [1.0]
+    dialog._open([tmp_path / "missing.csv"])
+    assert "missing.csv" in dialog._status.value

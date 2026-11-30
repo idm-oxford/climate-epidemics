@@ -1,0 +1,256 @@
+"""Jupyter notebooks reproducing the steps carried out in an app session."""
+
+from dataclasses import dataclass, field
+from typing import Any, ClassVar, Protocol
+
+import nbformat
+import numpy as np
+
+import climepi
+from climepi.app._code import Call, Expression, PlotRecord, assignment, literal_code
+from climepi.climdata._data_getter_class import SubsetPartial
+
+_INDENT = "    "
+# Where retrieved data are saved, relative to the notebook.
+_SAVE_DIR = "climate_data"
+
+
+class ClimateSource(Protocol):
+    """Where a session's climate data came from, and how to load them in code."""
+
+    #: Import statements for packages other than climepi used by the code.
+    packages: ClassVar[tuple[str, ...]]
+    #: climepi subpackages used by the code.
+    modules: ClassVar[tuple[str, ...]]
+    #: A note on loading the data, shown above the code.
+    note: ClassVar[str]
+
+    def code(self, target: str) -> str:
+        """Write code loading the data into a variable."""
+        ...
+
+
+@dataclass(frozen=True)
+class ExampleSource:
+    """
+    An example climate dataset.
+
+    Parameters
+    ----------
+    name : str
+        Name of the example dataset.
+    """
+
+    name: str
+
+    packages: ClassVar[tuple[str, ...]] = ()
+    modules: ClassVar[tuple[str, ...]] = ("climdata",)
+    note: ClassVar[str] = (
+        "Example datasets are downloaded the first time they are used."
+    )
+
+    def code(self, target: str) -> str:
+        """Write code loading the example dataset into a variable."""
+        return assignment(target, "climdata", Call("get_example_dataset", (self.name,)))
+
+
+@dataclass(frozen=True)
+class RetrievedSource:
+    """
+    Climate data retrieved from a data source supported by climdata.
+
+    Parameters
+    ----------
+    data_source : str
+        Identifier of the data source (e.g. "lens2").
+    frequency : str
+        Frequency of the data ("daily", "monthly" or "yearly").
+    subset : dict
+        The subset retrieved, as passed to :func:`climepi.climdata.get_climate_data`.
+    """
+
+    data_source: str
+    frequency: str
+    subset: SubsetPartial = field(hash=False)
+
+    packages: ClassVar[tuple[str, ...]] = ()
+    modules: ClassVar[tuple[str, ...]] = ("climdata",)
+    note: ClassVar[str] = (
+        f"The data are downloaded to the `{_SAVE_DIR}` folder the first time this "
+        "cell runs, and opened from there after that."
+    )
+
+    def code(self, target: str) -> str:
+        """Write code retrieving the data, or opening them once saved."""
+        lines = [
+            f"{target} = climdata.get_climate_data(",
+            f"{_INDENT}{literal_code(self.data_source)},",
+            f"{_INDENT}frequency={literal_code(self.frequency)},",
+            f"{_INDENT}subset={{",
+        ]
+        for key, value in self.subset.items():
+            years = np.asarray(value) if key == "years" else None
+            if years is not None and years.size > 2 and np.all(np.diff(years) == 1):
+                value = Expression(f"list(range({years[0]}, {years[-1] + 1}))")
+            lines.append(f"{_INDENT * 2}{literal_code(key)}: {literal_code(value)},")
+        lines += [f"{_INDENT}}},", f"{_INDENT}save_dir={literal_code(_SAVE_DIR)},"]
+        if self.data_source.startswith("isimip"):
+            # ISIMIP prepares subsets on its server, which can take several minutes.
+            lines.append(f"{_INDENT}max_subset_wait_time=600,")
+        return "\n".join([*lines, ")"])
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """
+    A suitability model, either an example model or one with a temperature range.
+
+    Parameters
+    ----------
+    example_name : str, optional
+        Name of the example model.
+    temperature_range : tuple of float, optional
+        Temperatures (°C) between which conditions are suitable.
+    """
+
+    example_name: str | None = None
+    temperature_range: tuple[float, float] | None = None
+
+    def code(self, target: str = "suitability_model") -> str:
+        """Write code defining the model."""
+        if self.example_name is not None:
+            call = Call("get_example_model", (self.example_name,))
+        else:
+            assert self.temperature_range is not None
+            call = Call(
+                "SuitabilityModel",
+                kwargs={"temperature_range": tuple(self.temperature_range)},
+            )
+        return assignment(target, "epimod", call)
+
+
+@dataclass(frozen=True)
+class EpiRun:
+    """
+    A run of a suitability model on the climate data.
+
+    Parameters
+    ----------
+    model : ModelSpec
+        The model run.
+    return_yearly_portion_suitable : bool
+        Whether the portion of each year that is suitable was computed.
+    suitability_threshold : float
+        Suitability above which conditions count as suitable for the portion.
+    """
+
+    model: ModelSpec
+    return_yearly_portion_suitable: bool
+    suitability_threshold: float = 0
+
+    def code(self) -> str:
+        """Write code running the model on the climate data."""
+        kwargs: dict[str, Any] = {}
+        if self.return_yearly_portion_suitable:
+            kwargs["return_yearly_portion_suitable"] = True
+            if self.suitability_threshold:
+                kwargs["suitability_threshold"] = self.suitability_threshold
+        call = Call("climepi.run_epi_model", (Expression("suitability_model"),), kwargs)
+        return assignment("ds_suitability", "ds_clim", call)
+
+
+def _imports(climate: ClimateSource | None) -> str:
+    # Import statements for the packages and climepi subpackages the code uses.
+    packages = sorted(climate.packages) if climate is not None else []
+    modules = sorted({"epimod", *(climate.modules if climate is not None else ())})
+    lines = [
+        *packages,
+        *([""] if packages else []),
+        "import climepi  # noqa (registers the climepi accessor for xarray datasets)",
+        f"from climepi import {', '.join(modules)}",
+    ]
+    return "\n".join(lines)
+
+
+def session_notebook(
+    *,
+    climate: ClimateSource | None,
+    climate_plot: PlotRecord | None,
+    model: ModelSpec,
+    run: EpiRun | None,
+    suitability_plot: PlotRecord | None,
+) -> str:
+    """
+    Write a Jupyter notebook reproducing the steps carried out in an app session.
+
+    Parameters
+    ----------
+    climate : ClimateSource, optional
+        Where the climate data came from, if they were loaded.
+    climate_plot : PlotRecord, optional
+        How the climate data plot shown was made, if any.
+    model : ModelSpec
+        The suitability model shown (or run, if a run is given).
+    run : EpiRun, optional
+        The model run, if any.
+    suitability_plot : PlotRecord, optional
+        How the suitability plot shown was made, if any.
+
+    Returns
+    -------
+    str
+        The notebook, in Jupyter's JSON format.
+    """
+    v4 = nbformat.v4
+    cells = [
+        v4.new_markdown_cell(
+            "# climepi app session\n\n"
+            "This notebook reproduces the steps carried out in the climepi app "
+            f"(climepi {climepi.__version__}). See the climepi documentation "
+            "(https://climate-epidemics.readthedocs.io/en/latest/) for more options."
+        ),
+        v4.new_code_cell(_imports(climate)),
+    ]
+    if climate is not None:
+        cells += [
+            v4.new_markdown_cell(f"## Climate data\n\n{climate.note}"),
+            v4.new_code_cell(climate.code("ds_clim") + "\nds_clim"),
+        ]
+        if climate_plot is not None:
+            cells += [
+                v4.new_markdown_cell("## Climate data plot"),
+                v4.new_code_cell(
+                    climate_plot.code("ds_clim", "ds_clim_plot", "climate_plot")
+                ),
+            ]
+    model = run.model if run is not None else model
+    cells += [
+        v4.new_markdown_cell("## Suitability model"),
+        v4.new_code_cell(model.code() + "\nsuitability_model.plot_suitability()"),
+    ]
+    if climate is not None and run is not None:
+        cells += [
+            v4.new_markdown_cell("## Suitability projections"),
+            v4.new_code_cell(run.code() + "\nds_suitability"),
+        ]
+        if suitability_plot is not None:
+            cells += [
+                v4.new_markdown_cell("## Suitability projections plot"),
+                v4.new_code_cell(
+                    suitability_plot.code(
+                        "ds_suitability", "ds_suitability_plot", "suitability_plot"
+                    )
+                ),
+            ]
+    notebook = v4.new_notebook(
+        cells=cells,
+        metadata={
+            "kernelspec": {
+                "display_name": "Python 3",
+                "language": "python",
+                "name": "python3",
+            },
+            "language_info": {"name": "python"},
+        },
+    )
+    return nbformat.writes(notebook)

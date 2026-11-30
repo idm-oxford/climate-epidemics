@@ -171,8 +171,12 @@ def test_get_scope_dict(temporal, spatial, ensemble, scenario, model):
 def test_get_scope_dict_unusable_data():
     """Test that _get_scope_dict rejects data the app cannot plot."""
     ds = generate_dataset(data_var="temperature", frequency="monthly")
-    with pytest.raises(ValueError, match="nonempty time, latitude and longitude"):
-        app_plotting._get_scope_dict(ds.isel(lat=[]))
+    for unusable in (ds.isel(lat=[]), ds.isel(time=[]), ds.drop_vars("lon")):
+        with pytest.raises(ValueError, match="nonempty time coordinate"):
+            app_plotting._get_scope_dict(unusable)
+    # A time series without latitude and longitude is for one place.
+    series = ds.isel(lat=0, lon=0).drop_vars(["lat", "lon", "lat_bnds", "lon_bnds"])
+    assert app_plotting._get_scope_dict(series)["spatial"] == "single"
     with pytest.raises(ValueError, match="No climate or suitability variables"):
         app_plotting._get_scope_dict(ds.drop_vars("temperature"))
     single = ds.isel(time=[0]).drop_vars("time_bnds")
