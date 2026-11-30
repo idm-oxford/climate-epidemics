@@ -19,8 +19,10 @@ import xarray as xr
 from xarray.plot.utils import label_from_attrs
 
 from climepi._ensemble_stats import (
+    _DEFAULT_POLYFIT_DEG,
     _ensemble_stats_direct,
     _ensemble_stats_fit,
+    _resolve_internal_variability_method,
 )
 from climepi._geocoding import geocode
 from climepi._xcdat import (
@@ -392,7 +394,7 @@ class ClimEpiDatasetAccessor:
         uncertainty_level: float = 90,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
     ) -> xr.Dataset:
         """
@@ -407,15 +409,17 @@ class ClimEpiDatasetAccessor:
             Uncertainty level (percentage) for computing ensemble percentiles. Default
             is 90.
         internal_variability_method : str, optional
-            Whether to compute statistics directly at each time point ('direct') or
-            to estimate them using a polynomial ('polyfit') or spline ('splinefit')
-            fit to the time series, assuming the variance is constant in time. By
-            default, the 'direct' method is used if multiple realizations are available
-            (i.e., the dataset has a non-singleton 'realization' dimension), and the
-            'polyfit' method is used if only a single realization is available. Note
-            that if the 'splinefit' method is used and the dataset has a non-singleton
-            'realization' dimension, then the spline fit is applied to the mean of the
-            realizations at each time point.
+            Whether to compute statistics directly at each time point ('direct') or to
+            estimate them using a polynomial ('polyfit') or spline ('splinefit') fit to
+            the time series, assuming the variance is constant in time. By default, the
+            'direct' method is used if multiple realizations are available (i.e., the
+            dataset has a non-singleton 'realization' dimension), and the 'polyfit'
+            method is used if only a single realization is available, provided there are
+            more than ``deg + 1`` time points to estimate the variance from (otherwise,
+            internal variability is not estimated). Note that if the 'splinefit' method
+            is used and the dataset has a non-singleton 'realization' dimension, then
+            the spline fit is applied to the mean of the realizations at each time
+            point.
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -434,12 +438,9 @@ class ClimEpiDatasetAccessor:
         data_var_list = self._process_data_var_argument(data_var, as_list=True)
         # Drop bounds for now (re-add at end)
         ds_raw = self._obj[data_var_list]
-        if internal_variability_method is None:
-            internal_variability_method = (
-                "direct"
-                if ("realization" in self._obj.dims and self._obj.realization.size > 1)
-                else "polyfit"
-            )
+        internal_variability_method = _resolve_internal_variability_method(
+            self._obj, internal_variability_method, deg=deg
+        )
         if internal_variability_method == "direct":
             ds_stat = _ensemble_stats_direct(
                 ds_raw, uncertainty_level=uncertainty_level
@@ -469,7 +470,7 @@ class ClimEpiDatasetAccessor:
         fraction: bool = False,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
     ) -> xr.Dataset:
         """
@@ -492,7 +493,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -584,7 +587,7 @@ class ClimEpiDatasetAccessor:
         uncertainty_level: float = 90,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
     ) -> xr.Dataset:
         """
@@ -607,7 +610,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -623,6 +628,9 @@ class ClimEpiDatasetAccessor:
             selected data variable(s) along a new 'level' dimension.
         """
         data_var_list = self._process_data_var_argument(data_var, as_list=True)
+        internal_variability_method = _resolve_internal_variability_method(
+            self._obj, internal_variability_method, deg=deg
+        )
         ds_raw = self._obj[data_var_list].squeeze()  # drops bounds for now
         # Make "scenario", "model" and "realization" dimensions of the data variable if
         # they are not present or are (singleton) non-dimension coordinates (reduces
@@ -850,7 +858,7 @@ class ClimEpiDatasetAccessor:
         fraction: bool = False,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
         **kwargs: Any,
     ) -> param.Parameterized:
@@ -878,7 +886,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -937,7 +947,7 @@ class ClimEpiDatasetAccessor:
         uncertainty_level: float = 90,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
         kwargs_baseline: dict[str, Any] | None = None,
         **kwargs_area: Any,
@@ -965,7 +975,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -988,6 +1000,9 @@ class ClimEpiDatasetAccessor:
         import hvplot.xarray  # noqa  (registers Dataset.hvplot accessor)
 
         data_var = self._process_data_var_argument(data_var)
+        internal_variability_method = _resolve_internal_variability_method(
+            self._obj, internal_variability_method, deg=deg
+        )
         da_decomp = self.uncertainty_interval_decomposition(
             data_var,
             uncertainty_level=uncertainty_level,

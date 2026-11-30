@@ -1017,6 +1017,7 @@ class TestPlotUncertaintyIntervalDecomposition:
         """Test with no model uncertainty, estimating internal variability."""
         ds = generate_dataset(
             data_var="temperature",
+            frequency="monthly",
             extra_dims={"scenario": 17},
         ).isel(lon=0, lat=0)
         result = ds.climepi.plot_uncertainty_interval_decomposition()
@@ -1024,6 +1025,15 @@ class TestPlotUncertaintyIntervalDecomposition:
             ("Area", "Scenario_uncertainty"),
             ("Area", "I"),  # unlabelled upper portion due to scenario uncertainty
             ("Area", "Internal_variability"),
+            ("Curve", "Mean"),
+        ]
+        # Internal variability is not estimated from too few time points to fit.
+        result = ds.isel(
+            time=[0, 1, 2]
+        ).climepi.plot_uncertainty_interval_decomposition()
+        assert list(result.data.keys()) == [
+            ("Area", "Scenario_uncertainty"),
+            ("Area", "I"),
             ("Curve", "Mean"),
         ]
 
