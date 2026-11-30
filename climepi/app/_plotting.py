@@ -17,8 +17,13 @@ from climepi._core import ClimEpiDatasetAccessor  # noqa
 from climepi._xcdat import _infer_freq
 from climepi.app._background import SessionTask
 from climepi.app._code import Call, PlotRecipe, PlotRecord
+from climepi._ensemble_stats import (
+    _DEFAULT_POLYFIT_DEG,
+    _resolve_internal_variability_method,
+)
 from climepi.app._components import (
     CONTROL_HELP,
+    Checklist,
     PlaceFinder,
     StatusMessage,
     find_place,
@@ -29,30 +34,28 @@ from climepi.utils import list_non_bnd_data_vars
 
 # HoloViews and geoviews may not be thread-safe, so sessions draw one plot at a time.
 _RENDER_LOCK = Lock()
-# A cubic fit needs more than four observations to estimate residual variance.
-_MIN_FIT_TIMESTEPS = 5
 _ENSEMBLE_DIMS = ("scenario", "model", "realization")
-# Settings of the scenario, model and realization for using all their values, either
-# pooled (in an uncertainty interval, a decomposition or an ensemble statistic) or
-# plotted separately. Any other setting selects a single value.
+_DIM_NOUNS = {"scenario": "scenarios", "model": "models", "realization": "realizations"}
+# How the scenarios, models or realizations selected are shown: pooled (in an
+# uncertainty interval, a decomposition or an ensemble statistic) or each separately.
 _POOLED = "<pooled>"
 _SEPARATE = "<separate>"
-_POOLED_LABELS = {
-    "time series": "All – in uncertainty interval",
-    "variance decomposition": "All – in decomposition",
-    "map": "All – ensemble statistic",
+_MODE_LABELS = {
+    "time series": {"Uncertainty interval": _POOLED, "Separate lines": _SEPARATE},
+    "variance decomposition": {"Variance decomposition": _POOLED},
+    "map": {"Ensemble statistic": _POOLED, "Separate maps": _SEPARATE},
 }
-_SEPARATE_LABEL = "All – plot separately"
 _ENSEMBLE_STATS = ["mean", "std", "var", "lower", "upper"]
 _DEFAULT_UNCERTAINTY_LEVEL = 90
 _DIFFERENCE = "difference between years"
 # Groups plotted separately are told apart by line style if there are this few.
 _LINE_STYLES = ("solid", "dashed", "dotted", "dashdot")
 _TRAJECTORY_COLOR = "#1759a6"
-_CHART_SIZE = {"responsive": True, "height": 340}
+_TIME_AXIS = {"responsive": True, "height": 340}
+# Maps keep their aspect ratio, so they are sized by the height of the map itself.
+_MAP_SIZE = {"frame_height": 340}
 # Space between the edges of an options card and its contents.
 _CARD_CONTENT_MARGIN = (4, 12, 12, 12)
-_TIME_AXIS = _CHART_SIZE
 _FULL = "Full"
 _CUSTOM = "Custom"
 _AUTOMATIC = "Automatic"
@@ -81,8 +84,10 @@ _SETTINGS = (
     "temporal_scope",
     "year_range",
     *_ENSEMBLE_DIMS,
+    *(f"{dim}_mode" for dim in _ENSEMBLE_DIMS),
     "ensemble_stat",
     "uncertainty_level",
+    "fit_trend",
 )
 _DISPLAY_OPTIONS = (
     "color_range",
@@ -183,7 +188,8 @@ def _style_plot_widgets(widget_box: ListLike) -> None:
     for widget in widget_box:
         # The pane matches widgets to dimensions by label, so capitalize the
         # dimension name (e.g. "example model") for display only.
-        widget.stylesheets = [*widget.stylesheets, _CAPITALIZED_LABEL_CSS]
+        if _CAPITALIZED_LABEL_CSS not in widget.stylesheets:
+            widget.stylesheets = [*widget.stylesheets, _CAPITALIZED_LABEL_CSS]
         if isinstance(widget, pn.widgets.Select):
             widget.width = 200
 
@@ -197,7 +203,7 @@ class _Plotter:
     """
 
     def __init__(self, ds_in: xr.Dataset, plot_settings: dict[str, Any]) -> None:
-        if plot_settings["plot_type"] not in _POOLED_LABELS:
+        if plot_settings["plot_type"] not in _MODE_LABELS:
             raise ValueError(f"Unsupported plot type: {plot_settings['plot_type']}")
         self.plot_type: str = plot_settings["plot_type"]
         self.steps: list[Call] = []
@@ -225,9 +231,7 @@ class _Plotter:
         self._select_location()
         self._select_years()
         for dim in _ENSEMBLE_DIMS:
-            choice = self._settings[dim]
-            if self._ds.sizes.get(dim, 1) > 1 and choice not in (_POOLED, _SEPARATE):
-                self._call("sel", **{dim: choice})
+            self._select_values(dim)
         self._average_in_time()
         self._group_ensemble()
         self._call("compute")
@@ -291,6 +295,20 @@ class _Plotter:
         self._address = point.address
         self._call("climepi.sel_geo", name, lon=point.longitude, lat=point.latitude)
 
+    def _select_values(self, dim: str) -> None:
+        # Select the scenarios, models or realizations chosen (all if None), keeping
+        # their order in the data. A single value is selected without its dimension.
+        chosen = self._settings[dim]
+        if self._ds.sizes.get(dim, 1) <= 1 or chosen is None:
+            return
+        values = [value for value in self._ds[dim].values.tolist() if value in chosen]
+        if not values:
+            raise ValueError(f"Select at least one of the {_DIM_NOUNS[dim]}.")
+        if len(values) == 1:
+            self._call("sel", **{dim: values[0]})
+        elif len(values) < self._ds.sizes[dim]:
+            self._call("sel", **{dim: values})
+
     def _select_years(self) -> None:
         # Select the years plotted, or the two years compared.
         start, end = self._settings["year_range"]
@@ -324,18 +342,23 @@ class _Plotter:
             self._call(averages[temporal_scope])
 
     def _group_ensemble(self) -> None:
-        # Find which dimensions are pooled or plotted separately, and whether internal
-        # variability is estimated from a fit to a single realization (only sensible
-        # for yearly data, where there is no seasonal cycle).
+        # Find which dimensions are pooled or plotted separately (maps show scenarios
+        # and models separately), and whether internal variability is estimated from
+        # a trend fitted to a single realization, as climepi does by default (only
+        # for yearly data, which have no seasonal cycle).
         varying = [dim for dim in _ENSEMBLE_DIMS if self._ds.sizes.get(dim, 1) > 1]
-        self._pooled = [dim for dim in varying if self._settings[dim] == _POOLED]
-        self._separate = [dim for dim in varying if self._settings[dim] == _SEPARATE]
-        if (
-            "realization" not in varying
-            and self._settings["temporal_scope"] == "yearly"
-            and self._ds.sizes.get("time", 0) >= _MIN_FIT_TIMESTEPS
-        ):
-            self._method = "polyfit"
+        pooled = {
+            dim
+            for dim in varying
+            if self._settings[f"{dim}_mode"] == _POOLED
+            and (self.plot_type != "map" or dim == "realization")
+        }
+        self._pooled = [dim for dim in varying if dim in pooled]
+        self._separate = [dim for dim in varying if dim not in pooled]
+        if self._settings["temporal_scope"] == "yearly" and self._settings["fit_trend"]:
+            self._method = _resolve_internal_variability_method(
+                self._ds, None, deg=_DEFAULT_POLYFIT_DEG
+            )
         if self.plot_type == "map" and "realization" not in self._separate:
             self._summarize_realizations()
         if (
@@ -358,8 +381,9 @@ class _Plotter:
             self._call("sel", stat=stat)
         elif stat != "mean":
             raise ValueError(
-                "With one realization, statistics other than the mean can only be "
-                "estimated for yearly data with at least five timestamps."
+                "With one realization, statistics other than the mean are estimated "
+                "from a trend, which needs yearly data with more than "
+                f"{_DEFAULT_POLYFIT_DEG + 1} years (see Advanced options)."
             )
         elif "realization" in self._ds.dims:
             self._call("squeeze", "realization", drop=True)
@@ -534,7 +558,7 @@ class _Plotter:
             if not display[feature]:
                 kwargs[feature] = False
         kwargs.update(self._map_labels())
-        plot = Call("climepi.plot_map", kwargs=kwargs, display_kwargs=_CHART_SIZE)
+        plot = Call("climepi.plot_map", kwargs=kwargs, display_kwargs=_MAP_SIZE)
         return PlotRecipe([[plot]])
 
     def _map_labels(self) -> dict[str, str]:
@@ -607,8 +631,10 @@ class _Plotter:
             )
         if not self._pooled and self._method == "direct":
             raise ValueError(
-                "Nothing varies in this selection. Include several realizations, "
-                "models or scenarios, or use yearly data with at least five timestamps."
+                "Nothing varies in this selection. Select several realizations, "
+                "models or scenarios, or yearly data with more than "
+                f"{_DEFAULT_POLYFIT_DEG + 1} years to estimate internal variability "
+                "from a trend."
             )
         layers = [
             [
@@ -636,15 +662,20 @@ class _PlotController(param.Parameterized):
     location_selection = param.ObjectSelector(precedence=-1)
     temporal_scope = param.ObjectSelector(precedence=1)
     year_range = param.Range(precedence=1)
-    scenario = param.ObjectSelector(precedence=1)
-    model = param.ObjectSelector(precedence=1)
-    realization = param.ObjectSelector(precedence=1)
+    # The scenarios, models and realizations selected, and how each is shown.
+    scenario = param.ListSelector(default=[], objects=[], precedence=1)
+    scenario_mode = param.ObjectSelector(precedence=1)
+    model = param.ListSelector(default=[], objects=[], precedence=1)
+    model_mode = param.ObjectSelector(precedence=1)
+    realization = param.ListSelector(default=[], objects=[], precedence=1)
+    realization_mode = param.ObjectSelector(precedence=1)
     ensemble_stat = param.ObjectSelector(
         default="mean", objects=_ENSEMBLE_STATS, precedence=1
     )
     uncertainty_level = param.Integer(
         default=_DEFAULT_UNCERTAINTY_LEVEL, bounds=(50, 99), precedence=1
     )
+    fit_trend = param.Boolean(default=True, precedence=1)
     plot_initiator = param.Event(precedence=1)
     plot_generated = param.Boolean(default=False, precedence=-1)
     plot_generating = param.Boolean(default=False, precedence=-1)
@@ -775,9 +806,26 @@ class _PlotController(param.Parameterized):
             "location_selection": {"label": "Location"},
             "temporal_scope": {"label": "Temporal resolution"},
             "year_range": {"label": "Year range"},
-            "scenario": {"label": "Scenario"},
-            "model": {"label": "Model"},
-            "realization": {"label": "Realization"},
+            **{
+                name: spec
+                for dim, label in (
+                    ("scenario", "Scenarios"),
+                    ("model", "Climate models"),
+                    ("realization", "Realizations"),
+                )
+                for name, spec in (
+                    (
+                        dim,
+                        {
+                            "widget_type": Checklist,
+                            "label": label,
+                            "noun": _DIM_NOUNS[dim],
+                            "inline": dim == "realization",
+                        },
+                    ),
+                    (f"{dim}_mode", {"label": f"Show {label.lower()} as"}),
+                )
+            },
             "ensemble_stat": {
                 "label": "Ensemble statistic",
                 "description": "With one realization, estimated from a trend fitted "
@@ -798,6 +846,22 @@ class _PlotController(param.Parameterized):
                 pn.pane.Markdown(
                     "The coverage of uncertainty intervals, and of the lower and "
                     "upper ensemble statistics.",
+                    margin=0,
+                    styles=CONTROL_HELP,
+                ),
+                parameter_controls(
+                    self,
+                    {
+                        "fit_trend": {
+                            "widget_type": pn.widgets.Checkbox,
+                            "label": "Estimate internal variability from a trend",
+                        }
+                    },
+                ),
+                pn.pane.Markdown(
+                    "For one realization of yearly data, from its spread around a "
+                    f"fitted polynomial of degree {_DEFAULT_POLYFIT_DEG} (needs more "
+                    f"than {_DEFAULT_POLYFIT_DEG + 1} years).",
                     margin=0,
                     styles=CONTROL_HELP,
                 ),
@@ -862,7 +926,12 @@ class _PlotController(param.Parameterized):
         steps = np.unique(np.diff(years))
         year_range.step = steps[0] if steps.size == 1 else 1
         for dim in _ENSEMBLE_DIMS:
-            self.param[dim].precedence = 1 if ds_base.sizes.get(dim, 0) > 1 else -1
+            varying = ds_base.sizes.get(dim, 0) > 1
+            values = ds_base[dim].values.tolist() if varying else []
+            selector = self.param[dim]
+            selector.objects = {str(value): value for value in values}
+            selector.default = values
+            selector.precedence = 1 if varying else -1
         # The ensemble choices depend on the plot type, so set it first.
         self.plot_type = self.param.plot_type.default
         self._update_ensemble_choices()
@@ -878,26 +947,20 @@ class _PlotController(param.Parameterized):
 
     @param.depends("plot_type", watch=True)
     def _update_ensemble_choices(self) -> None:
-        # Offer pooling or plotting all values of each varying ensemble dimension, as
-        # the plot type allows, as well as each value.
-        ds_base = self._ds_base
-        if ds_base is None:
+        # Offer the ways of showing several scenarios, models or realizations that
+        # the plot type allows: maps show scenarios and models separately, and
+        # variance decompositions pool everything.
+        if self._ds_base is None:
             return
         for dim in _ENSEMBLE_DIMS:
-            selector = self.param[dim]
-            if ds_base.sizes.get(dim, 0) <= 1:
-                selector.objects, selector.default = [], None
-                continue
-            modes = {}
-            if self.plot_type != "map" or dim == "realization":
-                modes[_POOLED_LABELS[self.plot_type]] = _POOLED
-            if self.plot_type != "variance decomposition":
-                modes[_SEPARATE_LABEL] = _SEPARATE
-            values = {str(value): value for value in ds_base[dim].values.tolist()}
-            selector.objects = {**modes, **values}
+            modes = _MODE_LABELS[self.plot_type]
+            if self.plot_type == "map" and dim != "realization":
+                modes = {"Separate maps": _SEPARATE}
+            selector = self.param[f"{dim}_mode"]
+            selector.objects = modes
             selector.default = next(iter(modes.values()))
-            if getattr(self, dim) not in [*modes.values(), *values.values()]:
-                setattr(self, dim, selector.default)
+            if getattr(self, f"{dim}_mode") not in modes.values():
+                setattr(self, f"{dim}_mode", selector.default)
 
     @param.depends("plot_initiator", watch=True)
     def _update_view(self) -> None:
@@ -950,10 +1013,20 @@ class _PlotController(param.Parameterized):
             for name, value in values.items()
         }
 
-    def _show(self, plotter: _Plotter, output: _PlotOutput) -> None:
-        # Show a plot, keeping how it was made for redrawing and for code.
-        self.view.clear()
-        self.view.append(output.view)
+    def _show(
+        self, plotter: _Plotter, output: _PlotOutput, *, redraw: bool = False
+    ) -> None:
+        # Show a plot, keeping how it was made for redrawing and for code. A plot
+        # redrawn with other display options replaces the chart in place, so that the
+        # layout around it does not move while it updates.
+        shown = self.view.select(pn.pane.HoloViews) if redraw else []
+        if shown:
+            pane = cast(pn.pane.HoloViews, shown[0])
+            new = cast(pn.pane.HoloViews, output.view.select(pn.pane.HoloViews)[0])
+            pane.object = new.object
+            _style_plot_widgets(pane.widget_box)
+        else:
+            self.view.objects = [output.view]
         self._plotter = plotter
         self.plot_record = output.record
         self.display_status = ""
@@ -989,7 +1062,7 @@ class _PlotController(param.Parameterized):
 
         def apply(output: _PlotOutput) -> None:
             if plotter is self._plotter:
-                self._show(plotter, output)
+                self._show(plotter, output, redraw=True)
 
         def fail(exc: Exception) -> None:
             if plotter is self._plotter:
@@ -1030,9 +1103,14 @@ class _PlotController(param.Parameterized):
                 choice for choice in selector.objects if choice != _DIFFERENCE
             ]
 
-    @param.depends("plot_type", "realization", watch=True)
+    @param.depends(
+        "plot_type",
+        *_ENSEMBLE_DIMS,
+        *(f"{dim}_mode" for dim in _ENSEMBLE_DIMS),
+        watch=True,
+    )
     def _update_precedence(self) -> None:
-        # Show the settings that apply to the plot type and realization chosen.
+        # Show the settings that apply to the plot type and ensemble selection.
         scope = self._scope_dict_base
         assert scope is not None
         grid_series = scope["spatial"] == "grid" and self.plot_type != "map"
@@ -1040,9 +1118,17 @@ class _PlotController(param.Parameterized):
         self.param.location_selection.precedence = (
             1 if scope["spatial"] == "list" else -1
         )
+        # How to show the values of a dimension is asked when several are selected
+        # and the plot type offers a choice.
+        several = {dim: len(getattr(self, dim)) > 1 for dim in _ENSEMBLE_DIMS}
+        for dim in _ENSEMBLE_DIMS:
+            choice = several[dim] and len(self.param[f"{dim}_mode"].objects) > 1
+            self.param[f"{dim}_mode"].precedence = 1 if choice else -1
         # A statistic is mapped unless realizations are mapped separately (for one
         # realization, it is estimated from a fitted trend).
-        statistic = self.plot_type == "map" and self.realization != _SEPARATE
+        statistic = self.plot_type == "map" and (
+            not several["realization"] or self.realization_mode == _POOLED
+        )
         self.param.ensemble_stat.precedence = 1 if statistic else -1
         self._revert_plot_status()
 

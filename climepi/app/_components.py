@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 import panel as pn
 import param
+from panel.custom import JSComponent
 from panel.widgets.base import CompositeWidget
 
 from climepi._geocoding import geocode
@@ -412,3 +413,224 @@ class PlaceFinder(CompositeWidget):
             self._button.loading = False
         if (self._input.value_input or "").strip() == query:
             self._show(message)
+
+
+class DragCheckboxes(JSComponent):
+    """
+    Checkboxes that can be checked or cleared by dragging over them with a mouse.
+
+    Pressing a box with a mouse and moving over others gives each the new state of
+    the first. Touch and keyboard presses toggle a single box.
+    """
+
+    labels = param.List(default=[], doc="The label of each box.")
+    selected = param.List(default=[], doc="The positions of the checked boxes.")
+    disabled = param.Boolean(default=False, doc="Whether the boxes are locked.")
+    inline = param.Boolean(default=False, doc="Whether to lay the boxes out in rows.")
+
+    _esm = """
+    export function render({ model, el }) {
+      const list = document.createElement("div");
+      list.className = "checklist";
+      let boxes = [];
+      let dragState = null;
+      let pressed = false;
+      const set = (index, on) => {
+        const selected = new Set(model.selected);
+        if (on) { selected.add(index); } else { selected.delete(index); }
+        model.selected = [...selected].sort((a, b) => a - b);
+      };
+      const update = () => {
+        const selected = new Set(model.selected);
+        boxes.forEach((box, index) => {
+          box.checked = selected.has(index);
+          box.disabled = model.disabled;
+        });
+        list.classList.toggle("inline", model.inline);
+        list.classList.toggle("disabled", model.disabled);
+      };
+      const build = () => {
+        list.replaceChildren();
+        boxes = model.labels.map((label, index) => {
+          const item = document.createElement("label");
+          item.className = "item";
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          item.append(box, document.createTextNode(label));
+          item.addEventListener("pointerdown", (event) => {
+            if (event.pointerType !== "mouse" || event.button !== 0 || model.disabled) {
+              return;
+            }
+            event.preventDefault();  // no text selection while dragging
+            pressed = true;
+            dragState = !box.checked;
+            set(index, dragState);
+          });
+          item.addEventListener("pointerenter", () => {
+            if (dragState !== null) { set(index, dragState); }
+          });
+          // A mouse press has set the box already; other presses toggle it.
+          item.addEventListener("click", (event) => {
+            if (pressed) { event.preventDefault(); }
+          });
+          box.addEventListener("change", () => set(index, box.checked));
+          list.append(item);
+          return box;
+        });
+        update();
+      };
+      const release = () => {
+        dragState = null;
+        setTimeout(() => { pressed = false; });
+      };
+      document.addEventListener("pointerup", release);
+      document.addEventListener("pointercancel", release);
+      model.on("remove", () => {
+        document.removeEventListener("pointerup", release);
+        document.removeEventListener("pointercancel", release);
+      });
+      model.on("labels", build);
+      model.on("selected", update);
+      model.on("disabled", update);
+      model.on("inline", update);
+      build();
+      el.append(list);
+    }
+    """
+
+    _stylesheets = [
+        """
+        .checklist {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          font-size: 0.9rem;
+          user-select: none;
+        }
+        .checklist.inline {
+          flex-direction: row;
+          flex-wrap: wrap;
+          column-gap: 14px;
+        }
+        .item {
+          align-items: center;
+          cursor: pointer;
+          display: inline-flex;
+          gap: 6px;
+          min-width: 3.5rem;
+        }
+        .checklist.disabled .item {
+          color: #6b7a90;
+          cursor: default;
+        }
+        """
+    ]
+
+
+class Checklist(CompositeWidget):
+    """
+    Check any of a list of values, with a button checking or clearing them all.
+
+    Dragging over the boxes with a mouse checks or clears each box passed over.
+    """
+
+    value = param.List(default=[], doc="The values checked.")
+    options = param.ClassSelector(
+        class_=(list, dict),
+        default=[],
+        doc="The values to choose from, or a dictionary of them by label.",
+    )
+    noun = param.String(
+        default="", doc="What the values are, for the button (e.g. 'scenarios')."
+    )
+    inline = param.Boolean(default=False, doc="Whether to lay the boxes out in rows.")
+
+    _composite_type = pn.Column
+
+    def __init__(self, **params: Any) -> None:
+        super().__init__(**params)
+        self._boxes = DragCheckboxes(margin=0, sizing_mode="stretch_width")
+        self._toggle = pn.widgets.Button(
+            variant="outline",
+            color="primary",
+            margin=0,
+            height=28,
+            on_click=self._toggle_all,
+        )
+        self._heading = pn.pane.HTML(
+            margin=(0, 6), stylesheets=["div { font-weight: 600; }"]
+        )
+        self._composite[:] = [
+            pn.Row(
+                self._heading,
+                pn.HSpacer(),
+                self._toggle,
+                margin=(0, 0, 4, 0),
+                align="center",
+                sizing_mode="stretch_width",
+            ),
+            pn.Column(
+                self._boxes,
+                margin=0,
+                sizing_mode="stretch_width",
+                # Panel's max_height resolves against an auto-height parent and is
+                # ignored, so set the scroll limit directly.
+                styles={"max-height": "8.5rem", "overflow-y": "auto"},
+            ),
+        ]
+        self._composite.param.update(
+            styles={
+                "border": "1px solid var(--climepi-line, #cadcf4)",
+                "border-radius": "8px",
+                "padding": "8px",
+            }
+        )
+        self._boxes.param.watch(self._select_boxes, "selected")
+        self._update_options()
+
+    def _choices(self) -> tuple[list[str], list[Any]]:
+        # The labels and values of the options.
+        options = self.options
+        if isinstance(options, dict):
+            return [str(label) for label in options], list(options.values())
+        return [str(value) for value in options], list(options)
+
+    @param.depends("options", watch=True)
+    def _update_options(self) -> None:
+        # Show a box for each option, keeping the values still offered checked.
+        labels, values = self._choices()
+        self._boxes.labels = labels
+        kept = [value for value in self.value if value in values]
+        if kept != self.value:
+            self.value = kept
+        else:
+            self._update_value()
+
+    @param.depends("value", "label", "noun", "disabled", "inline", watch=True)
+    def _update_value(self) -> None:
+        # Check the boxes of the values, and label the button for what it will do.
+        _, values = self._choices()
+        selected = [index for index, value in enumerate(values) if value in self.value]
+        self._boxes.param.update(
+            selected=selected, disabled=self.disabled, inline=self.inline
+        )
+        noun = self.noun or (self.label or "").lower()
+        every = len(selected) == len(values)
+        self._toggle.param.update(
+            name=f"Clear all {noun}" if every else f"Select all {noun}",
+            visible=len(values) > 1,
+            disabled=self.disabled,
+        )
+        self._heading.object = html.escape(self.label or "")
+
+    def _select_boxes(self, event: param.parameterized.Event) -> None:
+        # Take the values of the boxes checked in the browser.
+        _, values = self._choices()
+        value = [values[index] for index in sorted(event.new)]
+        if value != self.value:
+            self.value = value
+
+    def _toggle_all(self, _event: Any = None) -> None:
+        # Check every box, or clear them all if all are checked.
+        _, values = self._choices()
+        self.value = [] if len(self.value) == len(values) else values

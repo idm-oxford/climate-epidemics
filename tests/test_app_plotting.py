@@ -73,11 +73,15 @@ def _settings(**overrides):
         "location_selection": "all",
         "temporal_scope": "yearly",
         "year_range": (2000, 2005),
-        "scenario": POOLED,
-        "model": POOLED,
-        "realization": POOLED,
+        "scenario": None,
+        "model": None,
+        "realization": None,
+        "scenario_mode": POOLED,
+        "model_mode": POOLED,
+        "realization_mode": POOLED,
         "ensemble_stat": "mean",
         "uncertainty_level": 90,
+        "fit_trend": True,
         **overrides,
     }
 
@@ -218,7 +222,7 @@ class TestPlotter:
             extra_dims={"realization": [0, 1, 2], "model": ["a", "b"]},
         )
         plotter = app_plotting._Plotter(
-            ds, _settings(year_range=(2000, 2000), realization=1, model=SEPARATE)
+            ds, _settings(year_range=(2000, 2000), realization=[1], model_mode=SEPARATE)
         )
         plotter.prepare()
         assert [step.code() for step in plotter.steps] == [
@@ -324,20 +328,22 @@ class TestPlotter:
         _check_code(ds, plotter, output)
 
     @pytest.mark.parametrize(
-        "frequency,temporal_scope,realizations,realization,method",
+        "frequency,temporal_scope,realizations,settings,method",
         [
-            ("yearly", "yearly", 1, None, "polyfit"),
-            ("monthly", "yearly", 1, None, "direct"),  # only two years
-            ("monthly", "monthly", 1, None, "direct"),
-            ("yearly", "yearly", 3, POOLED, "direct"),
-            ("yearly", "yearly", 3, SEPARATE, "direct"),
-            ("yearly", "yearly", 3, 1, "polyfit"),
+            ("yearly", "yearly", 1, {}, "polyfit"),
+            ("yearly", "yearly", 1, {"fit_trend": False}, "direct"),
+            ("yearly", "yearly", 1, {"year_range": (2000, 2003)}, "direct"),
+            ("monthly", "yearly", 1, {}, "direct"),  # only three years
+            ("monthly", "monthly", 1, {}, "direct"),
+            ("yearly", "yearly", 3, {}, "direct"),
+            ("yearly", "yearly", 3, {"realization_mode": SEPARATE}, "direct"),
+            ("yearly", "yearly", 3, {"realization": [1]}, "polyfit"),
         ],
     )
     def test_internal_variability_method(
-        self, frequency, temporal_scope, realizations, realization, method
+        self, frequency, temporal_scope, realizations, settings, method
     ):
-        """Test that only yearly series of one realization are fitted."""
+        """Test that only yearly series of one realization are fitted, if asked."""
         ds = (
             _yearly({"realization": realizations})
             if frequency == "yearly"
@@ -346,23 +352,45 @@ class TestPlotter:
             )
         )
         plotter = app_plotting._Plotter(
-            ds, _settings(temporal_scope=temporal_scope, realization=realization)
+            ds, _settings(temporal_scope=temporal_scope, **settings)
         )
         plotter.prepare()
         assert plotter._method == method
 
     @pytest.mark.parametrize(
-        "dataset,realization,stat,expected",
+        "values,expected",
+        [
+            (None, None),
+            ([2, 0], [0, 2]),
+            ([1], 1),
+            ([0, 1, 2], None),
+        ],
+    )
+    def test_select_values(self, values, expected):
+        """Test selecting some, one or all values of a dimension, in data order."""
+        ds = _yearly({"realization": 3}).climepi.sel_geo("SCG")
+        plotter, _ = _plot(ds, location_string="", realization=values)
+        selections = [
+            step.kwargs["realization"]
+            for step in plotter.steps
+            if step.method == "sel" and "realization" in step.kwargs
+        ]
+        assert selections == ([] if expected is None else [expected])
+        with pytest.raises(ValueError, match="Select at least one of the realizations"):
+            _plot(ds, location_string="", realization=[])
+
+    @pytest.mark.parametrize(
+        "dataset,mode,stat,expected",
         [
             ("pooled", POOLED, "std", "direct"),
-            ("fitted", None, "upper", "polyfit"),
-            ("monthly", None, "mean", "squeezed"),
-            ("monthly", None, "std", "error"),
-            ("no realization", None, "mean", "unchanged"),
+            ("fitted", POOLED, "upper", "polyfit"),
+            ("monthly", POOLED, "mean", "squeezed"),
+            ("monthly", POOLED, "std", "error"),
+            ("no realization", POOLED, "mean", "unchanged"),
             ("pooled", SEPARATE, "mean", "separate"),
         ],
     )
-    def test_map_statistics(self, dataset, realization, stat, expected):
+    def test_map_statistics(self, dataset, mode, stat, expected):
         """Test mapping ensemble statistics, computed or estimated where possible."""
         ds = {
             "pooled": lambda: _yearly({"realization": [0, 1, 2]}),
@@ -374,7 +402,7 @@ class TestPlotter:
         }[dataset]()
         settings = _settings(
             plot_type="map",
-            realization=realization,
+            realization_mode=mode,
             ensemble_stat=stat,
             temporal_scope="monthly" if dataset == "monthly" else "yearly",
         )
@@ -449,7 +477,7 @@ class TestPlotter:
             # Separate scenarios, with pooled realizations.
             (
                 {"scenario": ["ssp1", "ssp2"], "realization": 3},
-                {"scenario": SEPARATE},
+                {"scenario_mode": SEPARATE},
                 {
                     "Internal variability",
                     "Mean (ssp1)",
@@ -459,7 +487,7 @@ class TestPlotter:
                 },
             ),
             # Separate realizations, with nothing pooled.
-            ({"realization": 2}, {"realization": SEPARATE}, {"0", "1"}),
+            ({"realization": 2}, {"realization_mode": SEPARATE}, {"0", "1"}),
         ],
     )
     def test_time_series(self, extra_dims, settings, labels):
@@ -490,7 +518,10 @@ class TestPlotter:
         ds = _yearly({"scenario": ["ssp1", "ssp2"], "realization": 3})
         ds = ds.climepi.sel_geo("SCG")
         plotter, output = _plot(
-            ds, display={"y_min": 0, "y_max": 2}, location_string="", scenario=SEPARATE
+            ds,
+            display={"y_min": 0, "y_max": 2},
+            location_string="",
+            scenario_mode=SEPARATE,
         )
         layers = output.record.recipe.layers
         assert len(layers) == 4
@@ -513,7 +544,7 @@ class TestPlotter:
     def test_time_series_many_groups(self):
         """Test that many separate groups are drawn alike, without their own labels."""
         ds = _yearly({"scenario": 2, "realization": 5}).climepi.sel_geo("SCG")
-        plotter, output = _plot(ds, location_string="", realization=SEPARATE)
+        plotter, output = _plot(ds, location_string="", realization_mode=SEPARATE)
         layers = output.record.recipe.layers
         assert len(layers) == 10
         assert all(
@@ -526,7 +557,7 @@ class TestPlotter:
         }
         # With nothing pooled, one call draws all the lines.
         single = ds.sel(scenario=0)
-        plotter, output = _plot(single, location_string="", realization=SEPARATE)
+        plotter, output = _plot(single, location_string="", realization_mode=SEPARATE)
         assert [layer[-1].kwargs for layer in output.record.recipe.layers] == [
             {"by": ["realization"], "color": "#1759a6", "legend": False}
         ]
@@ -727,15 +758,19 @@ class TestPlotter:
             (
                 "time series",
                 {"scenario": 2, "model": 2, "realization": 3},
-                {"model": SEPARATE, "scenario": 1},
+                {"model_mode": SEPARATE, "scenario": [1]},
             ),
             ("time series", {"model": 2}, {"temporal_scope": "monthly"}),
             ("variance decomposition", {"scenario": 2, "realization": 3}, {}),
-            ("map", {"scenario": ["a", "b"], "realization": 3}, {"scenario": SEPARATE}),
+            (
+                "map",
+                {"scenario": ["a", "b"], "realization": 3},
+                {"scenario_mode": SEPARATE},
+            ),
             (
                 "map",
                 {"model": ["m1", "m2"], "realization": [0, 1, 2]},
-                {"realization": SEPARATE},
+                {"realization_mode": SEPARATE},
             ),
         ],
     )
@@ -769,11 +804,12 @@ class TestPlotController:
             ("location_selection", None),
             ("temporal_scope", "yearly" if ds_provided else None),
             ("year_range", (2000, 2001) if ds_provided else None),
-            ("scenario", None),
-            ("model", None),
-            ("realization", None),
+            ("scenario", []),
+            ("model", []),
+            ("realization", []),
             ("ensemble_stat", "mean"),
             ("uncertainty_level", 90),
+            ("fit_trend", True),
             ("color_range", app_plotting._AUTOMATIC),
             ("plot_generated", False),
             ("plot_status", "Plot not yet generated"),
@@ -842,12 +878,17 @@ class TestPlotController:
             "daily" if temporal == "daily" else "yearly"
         )
         for dim in ("scenario", "model", "realization"):
-            expected = None
-            if dim in dims:
-                pooled = spatial != "grid" or dim == "realization"
-                expected = POOLED if pooled else SEPARATE
-            assert getattr(plot_controller, dim) == expected
+            values = ds_in[dim].values.tolist() if dim in dims else []
+            assert getattr(plot_controller, dim) == values
             assert plot_controller.param[dim].precedence == (1 if dim in dims else -1)
+            pooled = spatial != "grid" or dim == "realization"
+            assert getattr(plot_controller, f"{dim}_mode") == (
+                POOLED if pooled else SEPARATE
+            )
+            # How to show several values is asked if the plot type has a choice.
+            assert plot_controller.param[f"{dim}_mode"].precedence == (
+                1 if dim in dims and dim == "realization" else -1
+            )
         if temporal == "yearly":
             assert plot_controller.year_range == (2000, 2002)
             assert plot_controller.param.year_range.step == 2
@@ -885,40 +926,32 @@ class TestPlotController:
         assert controller.param.temporal_scope.objects == ["yearly", "monthly"]
 
     def test_update_ensemble_choices(self):
-        """Test the ensemble choices offered for each plot type."""
+        """Test the ways of showing several values offered for each plot type."""
         ds = generate_dataset(extra_dims={"scenario": ["a", "b"], "realization": 2})
         plot_controller = app_plotting._PlotController(ds)
-        assert list(plot_controller.param.scenario.names) == [
-            app_plotting._SEPARATE_LABEL,
-            "a",
-            "b",
-        ]
-        assert list(plot_controller.param.realization.names) == [
-            "All – ensemble statistic",
-            app_plotting._SEPARATE_LABEL,
-            "0",
-            "1",
+        assert plot_controller.scenario == ["a", "b"]
+        assert plot_controller.param.scenario.objects == {"a": "a", "b": "b"}
+        assert list(plot_controller.param.scenario_mode.names) == ["Separate maps"]
+        assert list(plot_controller.param.realization_mode.names) == [
+            "Ensemble statistic",
+            "Separate maps",
         ]
         plot_controller.plot_type = "time series"
-        assert plot_controller.scenario == SEPARATE  # still available
-        assert list(plot_controller.param.scenario.names)[:2] == [
-            "All – in uncertainty interval",
-            app_plotting._SEPARATE_LABEL,
+        assert plot_controller.scenario_mode == SEPARATE  # still available
+        assert list(plot_controller.param.scenario_mode.names) == [
+            "Uncertainty interval",
+            "Separate lines",
         ]
+        assert plot_controller.param.scenario_mode.precedence == 1
+        plot_controller.scenario = ["b"]  # nothing to choose for one scenario
+        assert plot_controller.param.scenario_mode.precedence == -1
+        plot_controller.realization_mode = SEPARATE
         plot_controller.plot_type = "variance decomposition"
-        assert plot_controller.scenario == POOLED  # reset
-        assert list(plot_controller.param.scenario.names) == [
-            "All – in decomposition",
-            "a",
-            "b",
-        ]
-        plot_controller.scenario = "b"
-        plot_controller.plot_type = "map"
-        assert plot_controller.scenario == "b"
-        assert plot_controller.param.model.objects == []
+        assert plot_controller.realization_mode == POOLED  # reset
+        assert plot_controller.param.realization_mode.precedence == -1
         plot_controller.initialize()
         plot_controller._update_ensemble_choices()  # nothing to do without data
-        assert plot_controller.scenario == "b"
+        assert plot_controller.scenario_mode == POOLED
 
     def test_update_view(self):
         """
@@ -974,9 +1007,14 @@ class TestPlotController:
         steps = list(plotter.steps)
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["cmap"] == "Blues"
+        pane = plot_controller.view.select(pn.pane.HoloViews)[0]
+        widget_css = [list(widget.stylesheets) for widget in pane.widget_box]
         plot_controller.color_range = app_plotting._FULL
         assert plot_controller._plotter is plotter
         assert plotter.steps == steps
+        # The chart is replaced in the pane shown, keeping its widgets' styles.
+        assert plot_controller.view.select(pn.pane.HoloViews)[0] is pane
+        assert [list(widget.stylesheets) for widget in pane.widget_box] == widget_css
         assert "clim" not in plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert plot_controller.plot_generated
 
@@ -1037,7 +1075,7 @@ class TestPlotController:
         plot_controller = app_plotting._PlotController(generate_dataset(), task=task)
         plot_controller.param.trigger("plot_initiator")
         server_document.tick()
-        first = plot_controller.view[0]
+        first = plot_controller.view.select(pn.pane.HoloViews)[0].object
         # Change the colormap while another operation runs.
         task.run(lambda: None, lambda _: None, lambda _: None)
         plot_controller.colormap = "Blues"
@@ -1045,7 +1083,7 @@ class TestPlotController:
         server_document.tick()  # the operation finishes, and the redraw starts
         assert not plot_controller._redraw_pending
         server_document.tick()
-        assert plot_controller.view[0] is not first
+        assert plot_controller.view.select(pn.pane.HoloViews)[0].object is not first
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["cmap"] == "Blues"
 
@@ -1124,10 +1162,12 @@ class TestPlotController:
         plot_controller.plot_type = "map"
         assert plot_controller.param.location_string.precedence == -1
         assert plot_controller.param.ensemble_stat.precedence == 1
-        plot_controller.realization = 1  # a statistic is estimated for one realization
-        assert plot_controller.param.ensemble_stat.precedence == 1
-        plot_controller.realization = SEPARATE
+        plot_controller.realization_mode = SEPARATE
         assert plot_controller.param.ensemble_stat.precedence == -1
+        plot_controller.realization = [
+            1
+        ]  # a statistic is estimated for one realization
+        assert plot_controller.param.ensemble_stat.precedence == 1
 
     def test_revert_plot_status(self):
         """

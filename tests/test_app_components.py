@@ -155,3 +155,43 @@ def test_place_finder_disabled():
     assert finder._input.disabled and finder._button.disabled
     finder.disabled = False
     assert not finder._input.disabled and not finder._button.disabled
+
+
+def test_checklist():
+    """Test checking values in the browser, and checking or clearing them all."""
+    checklist = app_components.Checklist(
+        label="Realizations", options=[0, 1, 2], value=[2, 0], inline=True
+    )
+    boxes = checklist._boxes
+    assert boxes.labels == ["0", "1", "2"]
+    assert boxes.selected == [0, 2]
+    assert boxes.inline
+    assert checklist._heading.object == "Realizations"
+    assert checklist._toggle.name == "Select all realizations"
+    # Boxes checked in the browser (e.g. by dragging) set the values, in order.
+    boxes.selected = [2, 1]
+    assert checklist.value == [1, 2]
+    boxes.param.trigger("selected")  # unchanged values are not set again
+    checklist._toggle.clicks += 1
+    assert checklist.value == [0, 1, 2]
+    assert checklist._toggle.name == "Clear all realizations"
+    checklist._toggle.clicks += 1
+    assert checklist.value == []
+    checklist.disabled = True
+    assert boxes.disabled and checklist._toggle.disabled
+
+
+def test_checklist_options():
+    """Test labeled options, and values kept when the options change."""
+    checklist = app_components.Checklist(
+        label="Scenarios", noun="pathways", options={"SSP1": "ssp1", "SSP2": "ssp2"}
+    )
+    assert checklist._boxes.labels == ["SSP1", "SSP2"]
+    assert checklist._toggle.name == "Select all pathways"
+    checklist.value = ["ssp2"]
+    checklist.options = {"SSP2": "ssp2", "SSP3": "ssp3"}
+    assert checklist.value == ["ssp2"]
+    assert checklist._boxes.selected == [0]
+    checklist.options = {"SSP3": "ssp3"}
+    assert checklist.value == []
+    assert not checklist._toggle.visible  # nothing to choose between

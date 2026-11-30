@@ -11,6 +11,7 @@ from typing import Any, Callable, Literal, overload
 
 import bokeh
 import panel as pn
+import param
 from dask.distributed import Client
 
 from climepi.app._controller import Controller
@@ -92,6 +93,7 @@ def run_app(
         enable_local_files = enable_local_files or bool(enable_custom_clim_dataset)
     logger = get_logger(name="setup")
     logger.info("Setting up the app")
+    _quiet_known_messages()
 
     _setup_dask(dask_distributed=dask_distributed)
 
@@ -129,6 +131,40 @@ def run_app(
         server.start()
         server.io_loop.start()
     return server
+
+
+# Library messages that need no action in the app: Bokeh draws dates in the standard
+# calendar, and Panel lays out each plot in two steps.
+_KNOWN_LOG_MESSAGES = (
+    "Converting cftime.datetime from a non-standard calendar",
+    "by a child's sizing",
+)
+
+
+class _KnownMessageFilter(logging.Filter):
+    """Leave out log messages that need no action in the app."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Return whether to show a record."""
+        message = record.getMessage()
+        return not any(text in message for text in _KNOWN_LOG_MESSAGES)
+
+
+def _quiet_known_messages() -> None:
+    # Leave library warnings that need no action out of the app's output. Param's
+    # own handler shows its messages, so they are not also passed to the handler
+    # that the server adds to the root logger.
+    param_logger = param.get_logger()
+    param_logger.propagate = False
+    for handler in param_logger.handlers:
+        if not any(isinstance(item, _KnownMessageFilter) for item in handler.filters):
+            handler.addFilter(_KnownMessageFilter())
+    # Cartopy projects map boundaries through geometries that shapely warns about.
+    warnings.filterwarnings(
+        "ignore",
+        message="invalid value encountered in create_collection",
+        category=RuntimeWarning,
+    )
 
 
 @pn.cache()

@@ -626,3 +626,39 @@ def test_extend_signal_handler(_, mock_kill):
     new_handler3("a signum", "a frame")
     extension.assert_called_once_with()
     mock_kill.assert_not_called()
+
+
+def test_quiet_known_messages():
+    """Test that library messages needing no action are left out of the output."""
+    param_logger = app_server.param.get_logger()
+    handler = param_logger.handlers[0]
+    filters = list(handler.filters)
+    known = app_server._KnownMessageFilter
+    handler.filters[:] = [item for item in filters if not isinstance(item, known)]
+    records = []
+    try:
+        with warnings.catch_warnings():
+            app_server._quiet_known_messages()
+            app_server._quiet_known_messages()  # filters are added once
+            assert not param_logger.propagate
+            assert sum(isinstance(item, known) for item in handler.filters) == 1
+            with patch.object(handler, "emit", side_effect=records.append):
+                logger = param_logger.getChild("CurvePlot01")
+                logger.warning(
+                    "Converting cftime.datetime from a non-standard calendar (noleap)"
+                )
+                logger.warning(
+                    "sizing_mode=None on Row is overridden by a child's sizing"
+                )
+                logger.warning("Something else")
+            assert [record.getMessage() for record in records] == ["Something else"]
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.warn(
+                    "invalid value encountered in create_collection",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            assert not caught
+    finally:
+        param_logger.propagate = True
+        handler.filters[:] = filters
