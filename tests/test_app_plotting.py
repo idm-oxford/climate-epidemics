@@ -1012,6 +1012,8 @@ class TestPlotController:
         plot_controller.plot_type = "map"
         assert plot_controller.param.location_string.precedence == -1
         assert plot_controller.param.ensemble_stat.precedence == 1
+        plot_controller.realization = 1  # a statistic is estimated for one realization
+        assert plot_controller.param.ensemble_stat.precedence == 1
         plot_controller.realization = SEPARATE
         assert plot_controller.param.ensemble_stat.precedence == -1
 

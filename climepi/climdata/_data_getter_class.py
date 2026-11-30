@@ -600,18 +600,22 @@ class ClimateDataGetter:
             save_paths.append(save_path_curr)
         message = "Saving formatted data..."
         self._report_progress(message)
+        # Write to temporary names and rename the files once all are complete, so that
+        # a stopped save never leaves a partial file that later retrievals would open
+        # as complete data (removing it can fail on Windows while it is still open).
+        partial_paths = [path.with_name(f".{path.name}.part") for path in save_paths]
         try:
-            delayed_obj = xr.save_mfdataset(datasets, save_paths, compute=False)
+            delayed_obj = xr.save_mfdataset(datasets, partial_paths, compute=False)
             _compute_with_progress(
                 delayed_obj, functools.partial(self._report_progress, message)
             )
         except BaseException:
-            # Remove partly written files, which would otherwise be opened as complete
-            # data by later retrievals.
-            for save_path in save_paths:
+            for partial_path in partial_paths:
                 with contextlib.suppress(OSError):
-                    save_path.unlink(missing_ok=True)
+                    partial_path.unlink(missing_ok=True)
             raise
+        for partial_path, save_path in zip(partial_paths, save_paths, strict=True):
+            partial_path.replace(save_path)
 
     def _delete_temporary(self) -> None:
         # Close and remove temporary files even when retrieval fails partway through.

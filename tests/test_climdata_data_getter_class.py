@@ -8,7 +8,7 @@ import itertools
 import pathlib
 import tempfile
 from contextlib import nullcontext
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import dask
 import dask.array as da
@@ -733,11 +733,18 @@ def test_process_data(location_mode, lon_res_set):
         assert "bounds" not in ds_out["lon"].attrs
 
 
+@patch.object(pathlib.Path, "replace", autospec=True)
 @patch.object(pathlib.Path, "mkdir", autospec=True)
 @patch.object(xr, "save_mfdataset", autospec=True)
 @pytest.mark.parametrize("named_locations", [True, False])
-def test_save_processed_data(mock_save_mfdataset, mock_mkdir, named_locations):
-    """Test the _save_processed_data method of the ClimateDataGetter class."""
+def test_save_processed_data(
+    mock_save_mfdataset, mock_mkdir, mock_replace, named_locations
+):
+    """
+    Test the _save_processed_data method of the ClimateDataGetter class.
+
+    Files are written to temporary names, and renamed once they are complete.
+    """
     scenarios = ["overcast", "sunny"]
     models = ["inswinger", "length"]
     realizations = np.arange(1, 3)
@@ -789,8 +796,8 @@ def test_save_processed_data(mock_save_mfdataset, mock_mkdir, named_locations):
             ],
             [
                 pathlib.Path(
-                    "outside/edge/broad_monthly_2015_2016_2018_2100_"
-                    f"{ll}_{s}_{m}_{r}.nc"
+                    "outside/edge/.broad_monthly_2015_2016_2018_2100_"
+                    f"{ll}_{s}_{m}_{r}.nc.part"
                 )
                 for s, m, r, ll in itertools.product(
                     scenarios, models, realizations, locations
@@ -806,12 +813,18 @@ def test_save_processed_data(mock_save_mfdataset, mock_mkdir, named_locations):
             ],
             [
                 pathlib.Path(
-                    f"outside/edge/broad_monthly_2015_2016_2018_2100_all_{s}_{m}_{r}.nc"
+                    "outside/edge/.broad_monthly_2015_2016_2018_2100_all_"
+                    f"{s}_{m}_{r}.nc.part"
                 )
                 for s, m, r in itertools.product(scenarios, models, realizations)
             ],
             compute=False,
         )
+    partial_paths = mock_save_mfdataset.call_args.args[1]
+    assert mock_replace.call_args_list == [
+        call(path, path.with_name(path.name[1:].removesuffix(".part")))
+        for path in partial_paths
+    ]
 
 
 @pytest.mark.parametrize("unlink_fails", [False, True])
@@ -819,8 +832,9 @@ def test_save_processed_data_cancelled(unlink_fails, tmp_path):
     """
     Test cancelling the _save_processed_data method of the ClimateDataGetter class.
 
-    The exception raised by the progress callback should be passed on, and partly
-    written files removed where possible so that later retrievals do not open them.
+    The exception raised by the progress callback should be passed on. Partly written
+    files have temporary names, so later retrievals do not open them even if they
+    cannot be removed, and are removed where possible.
     """
     ds = generate_dataset(
         data_var="temperature",
@@ -856,6 +870,7 @@ def test_save_processed_data_cancelled(unlink_fails, tmp_path):
     ):
         data_getter._save_processed_data()
     assert any(tmp_path.iterdir()) == unlink_fails
+    assert not list(tmp_path.glob("*.nc"))
 
 
 def test_delete_temporary():

@@ -872,7 +872,9 @@ class _PlotController(param.Parameterized):
         self.param.location_selection.precedence = (
             1 if scope["spatial"] == "list" else -1
         )
-        statistic = self.plot_type == "map" and self.realization in (None, _POOLED)
+        # A statistic is mapped unless realizations are mapped separately (for one
+        # realization, it is estimated from a fitted trend).
+        statistic = self.plot_type == "map" and self.realization != _SEPARATE
         self.param.ensemble_stat.precedence = 1 if statistic else -1
         self._revert_plot_status()
 
