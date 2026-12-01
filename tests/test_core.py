@@ -250,6 +250,54 @@ class TestTemporalGroupAverage:
         xrt.assert_identical(result_bool, result_int)
         xrt.assert_identical(result_bool, result_float)
 
+    @pytest.mark.parametrize("calendar", ["noleap", "360_day", "standard"])
+    @pytest.mark.parametrize("has_bounds", [True, False])
+    def test_temporal_group_average_drop_incomplete(
+        self, frequency, calendar, has_bounds
+    ):
+        """
+        Test leaving out incomplete periods.
+
+        The daily data run from the start of 2000 to partway through February 2001, so
+        2001 and February 2001 should be left out. Calendars with and without leap days
+        are used, with times as numpy datetimes for the standard calendar. Bounds should
+        be added to data without time bounds.
+        """
+        use_cftime = calendar != "standard"
+        time_lb, time_rb = (
+            xr.date_range(
+                start, end, freq="D", calendar=calendar, use_cftime=use_cftime
+            )
+            for start, end in [
+                ("2000-01-01", "2001-02-14"),
+                ("2000-01-02", "2001-02-15"),
+            ]
+        )
+        time_bnds = xr.DataArray(np.array([time_lb, time_rb]).T, dims=("time", "bnds"))
+        time = time_bnds.mean(dim="bnds")
+        ds = xr.Dataset(
+            {
+                "temperature": ("time", np.random.rand(time.size)),
+                "time_bnds": time_bnds,
+            },
+            coords={"time": time},
+        )
+        ds.time.attrs.update(axis="T", bounds="time_bnds")
+        ds["time"].encoding.update(calendar=calendar)
+        if not has_bounds:
+            ds = ds.drop_vars("time_bnds")
+            del ds.time.attrs["bounds"]
+        result = ds.climepi.temporal_group_average(
+            frequency=frequency, drop_incomplete=True
+        )
+        last_complete = {"yearly": "2000", "monthly": "2001-01", "daily": None}
+        expected = ds.sel(
+            time=slice(None, last_complete[frequency])
+        ).climepi.temporal_group_average(frequency=frequency)
+        xrt.assert_identical(result, expected)
+        result_all = ds.climepi.temporal_group_average(frequency=frequency)
+        assert result_all.time.size == result.time.size + (frequency != "daily")
+
     def test_temporal_group_average_without_calendar_encoding(self, frequency):
         """Test with times whose calendar is not encoded (e.g. lazily opened data)."""
         ds = generate_dataset(data_var="temperature", frequency="daily")
@@ -286,6 +334,36 @@ def test_monthly_average():
     result = ds.climepi.monthly_average()
     expected = ds.climepi.temporal_group_average(frequency="monthly")
     xrt.assert_identical(result, expected)
+
+
+def test_yearly_average_drop_incomplete():
+    """
+    Test the yearly_average method with drop_incomplete=True.
+
+    The monthly test data (in a noleap calendar) run from January 2000 to March 2001,
+    so 2001 should be left out. Several data variables, one boolean, are averaged.
+    """
+    ds = generate_dataset(
+        data_var=["temperature", "precipitation"], frequency="monthly"
+    )
+    ds["precipitation"] = ds["precipitation"] > 0.5
+    result = ds.climepi.yearly_average(drop_incomplete=True)
+    expected = ds.isel(time=slice(12)).climepi.yearly_average()
+    xrt.assert_identical(result, expected)
+    xrt.assert_identical(result, ds.climepi.yearly_average().isel(time=[0]))
+    # Complete data are unchanged
+    xrt.assert_identical(
+        ds.isel(time=slice(12)).climepi.yearly_average(drop_incomplete=True), expected
+    )
+
+
+@pytest.mark.parametrize("method", ["yearly_average", "monthly_average"])
+def test_temporal_group_average_drop_incomplete_error(method):
+    """Test that an error is raised if leaving out incomplete periods leaves none."""
+    ds = generate_dataset(frequency="daily")  # 28 January to 8 February 2000
+    period = {"yearly_average": "year", "monthly_average": "month"}[method]
+    with pytest.raises(ValueError, match=f"The data do not fully cover any {period}"):
+        getattr(ds.climepi, method)(drop_incomplete=True)
 
 
 class TestYearlyPortionSuitable:
@@ -390,6 +468,25 @@ class TestYearlyPortionSuitable:
         else:
             raise ValueError(f"Invalid frequency: {frequency}")
         assert "time_bnds" in result
+
+    @pytest.mark.parametrize("dtype", ["float64", "bool"])
+    def test_yearly_portion_suitable_drop_incomplete(self, dtype):
+        """
+        Test leaving out incomplete years.
+
+        The monthly test data run from January 2000 to March 2001, so 2001 should be
+        left out.
+        """
+        ds = generate_dataset(data_var="suitability", frequency="monthly", dtype=dtype)
+        result = ds.climepi.yearly_portion_suitable(
+            suitability_threshold=0.5, drop_incomplete=True
+        )
+        expected = ds.isel(time=slice(12)).climepi.yearly_portion_suitable(
+            suitability_threshold=0.5
+        )
+        xrt.assert_identical(result, expected)
+        result_all = ds.climepi.yearly_portion_suitable(suitability_threshold=0.5)
+        xrt.assert_identical(result, result_all.isel(time=[0]))
 
     def test_yearly_portion_suitable_var_names(self):
         """Test with different data variable names present in the dataset."""

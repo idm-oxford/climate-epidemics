@@ -13,6 +13,7 @@ __lazy_modules__ = ["scipy.stats", "holoviews", "xarray.plot.utils"]
 
 import holoviews as hv
 import numpy as np
+import pandas as pd
 import param
 import scipy.stats
 import xarray as xr
@@ -73,9 +74,11 @@ class ClimEpiDatasetAccessor:
             Keyword arguments to pass to the model's run method. For suitability models,
             passing ``return_yearly_portion_suitable=True`` will return the number of
             days/months suitable each year (depending on the resolution of the data),
-            rather than the full suitability dataset, and additionally passing a value
-            for ``suitability_threshold`` will set the minimum suitability threshold
-            for a day/month to be considered suitable (default is 0).
+            rather than the full suitability dataset. Additionally passing a value for
+            ``suitability_threshold`` will then set the minimum suitability threshold
+            for a day/month to be considered suitable (default is 0), and passing
+            ``drop_incomplete=True`` will leave out years that the data do not fully
+            cover (default is ``False``).
 
         Returns
         -------
@@ -195,6 +198,8 @@ class ClimEpiDatasetAccessor:
         self,
         data_var: Hashable | list[Hashable] | None = None,
         frequency: Literal["daily", "monthly", "yearly"] = "yearly",
+        *,
+        drop_incomplete: bool = False,
         **kwargs: Any,
     ) -> xr.Dataset:
         """
@@ -210,6 +215,14 @@ class ClimEpiDatasetAccessor:
         frequency : str, optional
             Frequency to compute the group average for (options are 'yearly', 'monthly'
             or 'daily'). Default is 'yearly'.
+        drop_incomplete : bool, optional
+            Whether to leave out each period (year, month or day) that the time bounds
+            of the data do not fully cover, such as a year for which there are only
+            data for some months. A period is complete if the summed lengths of the
+            time steps in it (from the time bounds, which are added if not present)
+            match its length. A ``ValueError`` is raised if no period is complete.
+            Default is ``False``, which averages over the time steps in each period,
+            however few.
         **kwargs : dict, optional
             Additional keyword arguments to pass to
             :meth:`xcdat.temporal.group_average`.
@@ -226,7 +239,12 @@ class ClimEpiDatasetAccessor:
             data_var_list = self._process_data_var_argument(data_var, as_list=True)
             return xr.merge(
                 [
-                    self.temporal_group_average(data_var_curr, frequency, **kwargs)
+                    self.temporal_group_average(
+                        data_var_curr,
+                        frequency,
+                        drop_incomplete=drop_incomplete,
+                        **kwargs,
+                    )
                     for data_var_curr in data_var_list
                 ],
                 compat="no_conflicts",  # will become xarray default
@@ -238,8 +256,14 @@ class ClimEpiDatasetAccessor:
             # boolean data types
             ds_copy = self._obj.copy()
             ds_copy[data_var] = ds_copy[data_var].astype("float64")
-            return ds_copy.climepi.temporal_group_average(data_var, frequency, **kwargs)
-        xcdat_freq_map = {"yearly": "year", "monthly": "month", "daily": "day"}
+            return ds_copy.climepi.temporal_group_average(
+                data_var, frequency, drop_incomplete=drop_incomplete, **kwargs
+            )
+        xcdat_freq_map: dict[str, Literal["year", "month", "day"]] = {
+            "yearly": "year",
+            "monthly": "month",
+            "daily": "day",
+        }
         xcdat_freq = xcdat_freq_map[frequency]
         # Add time bounds if necessary and ensure these are loaded into memory (can
         # play weirdly with Dask otherwise)
@@ -268,10 +292,16 @@ class ClimEpiDatasetAccessor:
         centered_times = center_times(ds_m[["time", "time_bnds"]])
         ds_m["time"] = centered_times.time
         ds_m["time_bnds"] = centered_times.time_bnds
+        if drop_incomplete:
+            ds_m = _drop_incomplete_periods(ds_m, ds_in, period=xcdat_freq)
         return ds_m
 
     def yearly_average(
-        self, data_var: Hashable | list[Hashable] | None = None, **kwargs: Any
+        self,
+        data_var: Hashable | list[Hashable] | None = None,
+        *,
+        drop_incomplete: bool = False,
+        **kwargs: Any,
     ) -> xr.Dataset:
         """
         Compute the yearly mean of a data variable.
@@ -283,6 +313,10 @@ class ClimEpiDatasetAccessor:
         data_var : Hashable or list of Hashable, optional
             Name(s) of the data variable(s) to compute the yearly mean for. If not
             provided, all non-bounds data variables will be used.
+        drop_incomplete : bool, optional
+            Whether to leave out years that the time bounds of the data do not fully
+            cover (see :meth:`~xarray.Dataset.climepi.temporal_group_average`). Default
+            is ``False``.
         **kwargs : dict, optional
             Additional keyword arguments to pass to
             :meth:`xcdat.temporal.group_average`.
@@ -293,11 +327,18 @@ class ClimEpiDatasetAccessor:
             A new dataset containing the yearly mean of the selected data variable(s).
         """
         return self.temporal_group_average(
-            data_var=data_var, frequency="yearly", **kwargs
+            data_var=data_var,
+            frequency="yearly",
+            drop_incomplete=drop_incomplete,
+            **kwargs,
         )
 
     def monthly_average(
-        self, data_var: Hashable | list[Hashable] | None = None, **kwargs: Any
+        self,
+        data_var: Hashable | list[Hashable] | None = None,
+        *,
+        drop_incomplete: bool = False,
+        **kwargs: Any,
     ) -> xr.Dataset:
         """
         Compute the monthly mean of a data variable.
@@ -309,6 +350,10 @@ class ClimEpiDatasetAccessor:
         data_var : Hashable or list of Hashable, optional
             Name(s) of the data variable(s) to compute the monthly mean for. If not
             provided, all non-bounds data variables will be used.
+        drop_incomplete : bool, optional
+            Whether to leave out months that the time bounds of the data do not fully
+            cover (see :meth:`~xarray.Dataset.climepi.temporal_group_average`). Default
+            is ``False``.
         **kwargs : dict, optional
             Additional keyword arguments to pass to
             :meth:`xcdat.temporal.group_average`.
@@ -320,13 +365,18 @@ class ClimEpiDatasetAccessor:
             variable(s).
         """
         return self.temporal_group_average(
-            data_var=data_var, frequency="monthly", **kwargs
+            data_var=data_var,
+            frequency="monthly",
+            drop_incomplete=drop_incomplete,
+            **kwargs,
         )
 
     def yearly_portion_suitable(
         self,
         suitability_var_name: Hashable | None = None,
         suitability_threshold: float = 0,
+        *,
+        drop_incomplete: bool = False,
     ) -> xr.Dataset:
         """
         Calculate the portion of each year that is suitable given suitability data.
@@ -343,6 +393,11 @@ class ClimEpiDatasetAccessor:
         suitability_threshold : float, optional
             Minimum suitability threshold for a month to be considered suitable. Default
             is 0.
+        drop_incomplete : bool, optional
+            Whether to leave out years that the time bounds of the data do not fully
+            cover (see :meth:`~xarray.Dataset.climepi.temporal_group_average`), rather
+            than counting the suitable months or days in the part of the year covered.
+            Default is ``False``.
 
         Returns
         -------
@@ -380,11 +435,15 @@ class ClimEpiDatasetAccessor:
             .sum("time")
             .rename(suitable="portion_suitable", year="time")
         )
-        # Convert years to datetime objects and add bounds - note this approach is
-        # involves calculating a yearly average and is likely inefficient, particularly
-        # if not using Dask.
-        ds_yearly_avg = self._obj.climepi.yearly_average(suitability_var_name)
-        ds_portion_suitable = ds_portion_suitable.assign_coords(time=ds_yearly_avg.time)
+        # Convert years to datetime objects and add bounds (leaving out incomplete years
+        # if required) - note this approach involves calculating a yearly average and is
+        # likely inefficient, particularly if not using Dask.
+        ds_yearly_avg = self._obj.climepi.yearly_average(
+            suitability_var_name, drop_incomplete=drop_incomplete
+        )
+        ds_portion_suitable = ds_portion_suitable.sel(
+            time=ds_yearly_avg.time.dt.year.values
+        ).assign_coords(time=ds_yearly_avg.time)
         ds_portion_suitable = add_bnds_from_other(ds_portion_suitable, ds_yearly_avg)
         # Add long_name attribute
         ds_portion_suitable["portion_suitable"].attrs = {
@@ -1161,6 +1220,43 @@ class ClimEpiDatasetAccessor:
             """Multiple data variables present. The data variable to use must be
             specified."""
         )
+
+
+def _drop_incomplete_periods(
+    ds_m: xr.Dataset, ds_in: xr.Dataset, period: Literal["year", "month", "day"]
+) -> xr.Dataset:
+    # Leave out each period of a temporal group average ds_m that the time bounds of the
+    # averaged data ds_in do not fully cover, i.e. where the summed lengths of the time
+    # steps in the period fall short of its length (with a relative tolerance allowing
+    # for rounding in decoded times). Time steps are matched to periods by their year,
+    # month and/or day, as in xcdat (whose output times may be cftime objects even if
+    # the input times are not).
+    lengths_in, lengths_m = (  # in seconds
+        np.diff(ds["time_bnds"].transpose("time", ...).values, axis=1)[:, 0].astype(
+            "timedelta64[ns]"
+        )
+        / np.timedelta64(1, "s")
+        for ds in (ds_in, ds_m)
+    )
+    components = {
+        "year": ["year"],
+        "month": ["year", "month"],
+        "day": ["year", "month", "day"],
+    }[period]
+    periods_in, periods_m = (
+        pd.MultiIndex.from_arrays([getattr(ds.time.dt, c).values for c in components])
+        for ds in (ds_in, ds_m)
+    )
+    period_inds = periods_m.get_indexer(periods_in)
+    covered = np.bincount(period_inds, weights=lengths_in, minlength=len(lengths_m))
+    complete = covered >= (1 - 1e-6) * lengths_m
+    if not complete.any():
+        raise ValueError(
+            f"The data do not fully cover any {period}, so no {period}s are left after "
+            f"leaving out incomplete {period}s. Pass drop_incomplete=False to average "
+            f"over the time steps in each {period}."
+        )
+    return ds_m.isel(time=complete)
 
 
 def _find_time_gaps(obj: xr.Dataset | xr.DataArray) -> np.ndarray:

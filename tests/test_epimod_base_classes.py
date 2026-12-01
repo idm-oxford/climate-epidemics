@@ -127,6 +127,32 @@ class TestSuitabilityModel:
             ds_suitability.climepi.yearly_portion_suitable(),
         )
 
+    def test_run_drop_incomplete(self):
+        """
+        Test the run method with drop_incomplete=True.
+
+        The climate data cover January 2000 to March 2001, so only 2000 should be left.
+        """
+        model = epimod.SuitabilityModel(temperature_range=(0, 0.5))
+        ds_clim = generate_dataset(data_var="temperature", frequency="monthly")
+        result = model.run(
+            ds_clim,
+            return_yearly_portion_suitable=True,
+            suitability_threshold=0.5,
+            drop_incomplete=True,
+        )
+        expected = model.run(
+            ds_clim.isel(time=slice(12)),
+            return_yearly_portion_suitable=True,
+            suitability_threshold=0.5,
+        )
+        xrt.assert_identical(result, expected)
+        assert result.time.dt.year.values.tolist() == [2000]
+        # drop_incomplete is ignored when returning the full suitability dataset
+        xrt.assert_identical(
+            model.run(ds_clim, drop_incomplete=True), model.run(ds_clim)
+        )
+
     def test_run_temp_table(self):
         """Test the run method with a temperature-dependent suitability table."""
         suitability_table = xr.Dataset(
