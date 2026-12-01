@@ -80,10 +80,15 @@ the internal variability for each scenario. For a single realization, internal
 variability is estimated from a trend fitted to yearly data with more than four years
 (monthly and daily data vary with the seasons). **Advanced options** sets the
 uncertainty level of intervals and ensemble statistics, and can turn off estimating
-internal variability from a trend. **Display options**, under a plot, change
-its colors (for maps, by default a range that leaves out Antarctica on the climate data
-tab, and the full range on the suitability tab), ocean and lake masks or axis range
-without generating it again.
+internal variability from a trend. Yearly and monthly averages, and the suitable
+portion of each year, leave out years or months that the data do not fully cover (a
+note under the plot says which), and lines break at gaps in time. **Display options**,
+under a plot, change its colors without generating it again: coloring each separately
+plotted group in its own color rather than by source of uncertainty, the color range of
+maps (by default a range that leaves out Antarctica on the climate data tab, and the
+full range on the suitability tab), ocean and lake masks, or the axis range. **Download
+plot data** saves the data passed to the plotting function, as a CSV table or (for
+maps) a NetCDF file.
 
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can
