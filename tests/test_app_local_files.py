@@ -1,5 +1,6 @@
 """Unit tests for opening climate data files saved on the app's machine."""
 
+import re
 import asyncio
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -210,7 +211,9 @@ def test_folder_field_folder(tmp_path, monkeypatch):
     field.value = ' "data" '
     assert field.folder() == tmp_path / "data"
     field.value = "missing"
-    with pytest.raises(ValueError, match=f"There is no folder at {tmp_path}"):
+    with pytest.raises(
+        ValueError, match=re.escape(f"There is no folder at {tmp_path}")
+    ):
         field.folder()
     field.value = "data"
     with (

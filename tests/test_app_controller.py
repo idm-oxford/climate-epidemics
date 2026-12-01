@@ -1,5 +1,6 @@
 """Unit tests for the _controller module of the app subpackage."""
 
+import json
 import pathlib
 import tempfile
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from geopy.location import Location
 
 import climepi  # noqa
 import climepi.app._controller as app_controller
+from climepi.app._code import literal_code
 import climepi.app._downloads as app_downloads
 from climepi import epimod
 from climepi.app._downloads import RetrievedData
@@ -1250,7 +1252,9 @@ def test_export_retrieved(_, tmp_path):
         assert plots.display_status == "" and plots.plot_record is not record
         # The notebook opens the files where they were moved.
         assert notebook.download.visible and not notebook.button.visible
-        assert str(tmp_path) in controller._notebook_file().read().decode()
+        notebook_cells = json.loads(controller._notebook_file().read())["cells"]
+        code = "".join("".join(cell["source"]) for cell in notebook_cells)
+        assert f"save_dir={literal_code(str(tmp_path))}" in code
 
         # Data not in use are opened again from their folder, leaving the data in use.
         folder = tmp_path / "other"
