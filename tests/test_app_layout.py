@@ -28,9 +28,10 @@ def test_build_page(_):
     )
     assert controller.climate_download is not None
     assert controller.local_files is not None
-    assert template.main[-3:-1] == [
+    assert template.main[-4:-1] == [
         controller.climate_download.modal,
         controller.local_files.modal,
+        controller.notebook_download.modal,
     ]
     # Fields in the dialogs keep the focus given by a click.
     assert isinstance(template.main[-1], DialogFocusFix)

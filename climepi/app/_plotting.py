@@ -1044,6 +1044,18 @@ class _PlotController(param.Parameterized):
             )
         )
 
+    @param.depends()
+    def replace_dataset(self, ds_in: xr.Dataset) -> None:
+        """
+        Plot the same data opened from other files, keeping the settings and plot.
+
+        Parameters
+        ----------
+        ds_in : xarray.Dataset
+            The data, the same as those plotted so far.
+        """
+        self._ds_base = ds_in
+
     def _initialize_params(self) -> None:
         # Set the choices and defaults of the settings for a new dataset.
         ds_base = self._ds_base

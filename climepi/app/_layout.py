@@ -102,7 +102,15 @@ def build_page(
             stylesheets=[TAB_CSS],
         )
     )
-    dialogs = [d for d in (controller.climate_download, controller.local_files) if d]
+    dialogs = [
+        dialog
+        for dialog in (
+            controller.climate_download,
+            controller.local_files,
+            controller.notebook_download,
+        )
+        if dialog is not None
+    ]
     for dialog in dialogs:
         template.main.append(dialog.modal)
     if dialogs:

@@ -17,7 +17,6 @@ from dask.distributed import Client
 from climepi.app._controller import Controller
 from climepi.app._dask_port_address import DASK_SCHEDULER_ADDRESS
 from climepi.app._layout import build_page
-from climepi.app._downloads import DOWNLOAD_ROUTE, DownloadHandler
 
 
 def run_app(
@@ -61,9 +60,10 @@ def run_app(
     enable_climate_download: bool
         Enable retrieving climate data from the sources supported by
         :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
-        temporary file or (if ``enable_local_files`` is also ``True``) a folder on the
-        machine running the app. Intended for local use. The command-line launcher
-        enables this option automatically.
+        temporary folder or (if ``enable_local_files`` is also ``True``) a folder on the
+        machine running the app, to which data in the temporary folder can also be
+        exported. Intended for local use. The command-line launcher enables this option
+        automatically.
     enable_local_files: bool
         Enable opening NetCDF files, or CSV time series, saved on the machine running
         the app as climate data, and saving retrieved data to its folders. App users can
@@ -113,12 +113,6 @@ def run_app(
     threaded = kwargs.get("threaded", False)
 
     kwargs_serve = kwargs.copy()
-    if enable_climate_download:
-        # Serve retrieved data over HTTP, which streams large files.
-        kwargs_serve["extra_patterns"] = [
-            *kwargs_serve.get("extra_patterns", []),
-            (rf"/{DOWNLOAD_ROUTE}/([\w-]+)", DownloadHandler),
-        ]
     if threaded:
         kwargs_serve.pop("start", None)  # remove start from kwargs
     else:

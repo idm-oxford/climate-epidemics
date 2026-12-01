@@ -38,15 +38,18 @@ data are retrieved, the app shows each step with the time taken and, where it ca
 measured, how much of the step is done; select **Cancel** to stop at the next step.
 
 The data are saved as :func:`~climepi.climdata.get_climate_data` saves them, in one
-NetCDF file per scenario, model and realization, so that the notebook downloaded from
-the app (see below) opens them rather than retrieving them again. Under **Save to**,
-choose whether to keep the data in a temporary folder, removed when the session ends,
-or to save them in a folder on your computer, where they are kept and used in place.
-Select **Download data (ZIP)** to save a copy of data kept in a temporary folder; the
-archive holds a ``climate_data`` folder, which the notebook opens once the archive is
-extracted next to it. Retrieving a selection whose files are already saved in the chosen
-folder opens them without retrieving them again, and the app asks before saving files
-in a folder that holds other files. Selections larger than 2 GB from LENS2, ARISE-SAI
+NetCDF file per scenario, model and realization. Under **Save to**, choose whether to
+keep the data in a temporary folder, removed when the session ends, or to save them in a
+folder on your computer, where they are kept and used in place, and where the notebook
+downloaded from the app (see below) opens them rather than retrieving them again.
+Retrieving a selection whose files are already saved in the chosen folder opens them
+without retrieving them again, and the app asks before saving files in a folder that
+holds other files. To keep data retrieved to the temporary folder, select **Export
+data**, enter or choose a folder, and select **Move data to folder**. The files are
+moved there, and the app and the notebook then use them there. The app does not replace
+files of the same names: choose another folder, or move those files first. If the app
+runs without ``enable_local_files``, it keeps retrieved data for the session only, and
+the notebook retrieves them again. Selections larger than 2 GB from LENS2, ARISE-SAI
 and ERA5 wait for you to select **Continue** before they are downloaded, and selections
 larger than the free disk space are refused. Select **Use dataset in app** to plot the
 data and run a model. Some requests can take several minutes and GLENS may need to
@@ -92,7 +95,11 @@ maps) a NetCDF file.
 
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can
-reproduce and extend them in Python.
+reproduce and extend them in Python. The notebook opens retrieved data from the folder
+they were saved or exported to. If the climate data in use are in the temporary folder,
+the app first explains that the notebook would download them again when it runs, and
+offers **Export data…** to move them to a folder before you download the notebook, or
+**Download notebook anyway**.
 
 The application uses `Dask <https://docs.dask.org/en/latest/>`_ to lazily operate on
 climate data and parallelize computations. By default, the application will use the

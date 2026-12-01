@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 import shutil
 import time
 from dataclasses import dataclass
@@ -30,8 +29,8 @@ from climepi.app._components import (
     StatusMessage,
     find_place,
 )
-from climepi.app._downloads import ARCHIVE_NAME, RetrievedData
-from climepi.app._local_files import choose_paths
+from climepi.app._downloads import DataExport, ExportData, RetrievedData
+from climepi.app._local_files import FolderField
 from climepi.app._notebook import ClimateSource, RetrievedSource
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
@@ -56,27 +55,6 @@ _GEOMETRIES = {
     "Point by place name": "place",
     "Bounding box": "box",
 }
-_DOWNLOAD_LINK_CSS = """
-a {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    padding: 0.375rem 0.75rem;
-    border: 1px solid var(--design-primary-color, #1759a6);
-    border-radius: 0.375rem;
-    color: var(--design-primary-color, #1759a6);
-    font-size: 0.875rem;
-    text-decoration: none;
-}
-a:hover { background: var(--design-primary-color, #1759a6); color: #fff; }
-a:focus-visible { outline: 2px solid var(--design-primary-color, #1759a6); }
-"""
-_DOWNLOAD_ICON = (
-    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
-    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
-    '<path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2"/><path d="M7 11l5 5l5 -5"/>'
-    '<path d="M12 4l0 12"/></svg>'
-)
 # Fields share a row on wide dialogs and stack on narrow ones.
 _FIELD = {"flex": "1 1 14rem", "min-width": "0"}
 _FOOTER = {
@@ -414,13 +392,27 @@ def _check_size(
 
 
 class ClimateDownload:
-    """Build the local app's climate data retrieval dialog."""
+    """
+    Build the local app's climate data retrieval dialog.
+
+    Parameters
+    ----------
+    on_loaded : callable
+        Uses retrieved data in the app, given the dataset opened, its name, where it
+        came from and its files.
+    allow_folders : bool, optional
+        Whether data may be saved to folders on the computer running the app.
+    on_export : callable, optional
+        Starts moving retrieved files from the temporary folder to a folder (see
+        ``DataExport``). Data in the temporary folder can be exported if given.
+    """
 
     def __init__(
         self,
-        on_loaded: Callable[[xr.Dataset, str, ClimateSource], None],
+        on_loaded: Callable[[xr.Dataset, str, ClimateSource, RetrievedData], None],
         *,
         allow_folders: bool = False,
+        on_export: ExportData | None = None,
     ) -> None:
         self._on_loaded = on_loaded
         self._sources = _base._data_getter_classes()
@@ -462,27 +454,9 @@ class ClimateDownload:
             visible=allow_folders,
             sizing_mode="stretch_width",
         )
-        self._folder = pn.widgets.TextInput(
-            label="Folder",
-            placeholder="Path of a folder on this computer",
-            margin=(5, 8, 5, 10),
-            sizing_mode="stretch_width",
-        )
-        self._choose_folder = pn.widgets.Button(
-            label="Choose folder",
-            icon="folder",
-            color="primary",
-            variant="outline",
-            align="end",
-            on_click=self._choose_save_folder,
-        )
+        self._folder = FolderField(label="Folder", sizing_mode="stretch_width")
         self._folder_fields = pn.Column(
-            pn.Row(
-                self._folder,
-                self._choose_folder,
-                margin=0,
-                sizing_mode="stretch_width",
-            ),
+            self._folder,
             pn.pane.Markdown(
                 "Files already saved in the folder for the same selection are opened "
                 "rather than retrieved again.",
@@ -573,10 +547,17 @@ class ClimateDownload:
             margin=(6, 5, 0, 5),
             sizing_mode="stretch_width",
         )
-        # A link to DownloadHandler streams the files, where Panel's FileDownload
-        # would send them through the session's websocket and keep them in memory.
-        self._download = pn.pane.HTML(
-            "", margin=(5, 5), visible=False, stylesheets=[_DOWNLOAD_LINK_CSS]
+        # Data in the temporary folder can be moved to a folder to keep them.
+        self._export = (
+            None if on_export is None else DataExport(on_export, self._set_status)
+        )
+        self._export_button = pn.widgets.Button(
+            label="Export data",
+            icon="folder-share",
+            color="primary",
+            variant="outline",
+            visible=False,
+            on_click=self._show_export,
         )
         self._use = pn.widgets.Button(
             label="Use dataset in app",
@@ -586,17 +567,34 @@ class ClimateDownload:
         )
         self._actions = pn.Column(
             self._filename,
-            pn.FlexBox(self._download, self._use, gap="0.75rem"),
+            pn.FlexBox(self._export_button, self._use, gap="0.75rem"),
+            *([] if self._export is None else [self._export.panel]),
             visible=False,
             sizing_mode="stretch_width",
         )
+        if self._export is not None:
+            self._export.param.watch(self._lock_result, "exporting")
+        if not allow_folders:
+            kept = (
+                "They are kept for this session only, so the notebook downloaded from "
+                "the app retrieves them again when it runs."
+            )
+        else:
+            kept = (
+                "The notebook downloaded from the app opens data saved to a folder "
+                "without retrieving them again."
+            )
+            if self._export is not None:
+                kept += (
+                    " Data kept in the temporary folder can be exported to a folder "
+                    "once retrieved."
+                )
         content = pn.Column(
             pn.pane.Markdown("## Retrieve online data"),
             pn.pane.Markdown(
                 "Select a period and an area to retrieve. The data are saved as one "
                 "NetCDF file per scenario, model and realization, as "
-                "`climepi.climdata.get_climate_data` saves them, so that the notebook "
-                "downloaded from the app can open them without retrieving them again."
+                f"`climepi.climdata.get_climate_data` saves them. {kept}"
             ),
             _row(self._source, self._frequency),
             self._source_info,
@@ -697,23 +695,6 @@ class ClimateDownload:
         # Show the folder fields when saving to a folder.
         self._folder_fields.visible = self._save_to.value == "folder"
 
-    async def _choose_save_folder(self, _event=None) -> None:
-        # Fill in a folder chosen in the system's dialog, showing one dialog at a time.
-        self._choose_folder.disabled = True
-        try:
-            folders = await asyncio.to_thread(choose_paths, True)
-        except OSError:
-            self._set_status(
-                "The app could not show a folder dialog on this computer. Enter a "
-                "path instead.",
-                "warning",
-            )
-            return
-        finally:
-            self._choose_folder.disabled = self._working
-        if folders:
-            self._folder.value = str(folders[0])
-
     def _update_geometry(self, *_events) -> None:
         # Show the fields for the kind of area selected.
         self._point_fields.visible = self._geometry.value == "point"
@@ -782,16 +763,7 @@ class ClimateDownload:
                 place = (self._place.value or "").strip()
                 if not place:
                     raise ValueError("Enter a place name.")
-        folder = None
-        if self._save_to.value == "folder":
-            text = (self._folder.value or "").strip().strip("\"'")
-            if not text:
-                raise ValueError("Enter or choose a folder to save the data in.")
-            folder = Path(text).expanduser().absolute()
-            if not folder.is_dir():
-                raise ValueError(f"There is no folder at {folder}.")
-            if not os.access(folder, os.W_OK):
-                raise ValueError(f"The app cannot save files in {folder}.")
+        folder = self._folder.folder() if self._save_to.value == "folder" else None
         return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
     def _set_status(self, message: str, kind: str) -> None:
@@ -801,7 +773,7 @@ class ClimateDownload:
     def _set_working(self, working: bool) -> None:
         # Lock the controls while retrieving, and show the progress and Cancel.
         self._working = working
-        for widget in (*self._inputs, self._prepare, self._use, self._choose_folder):
+        for widget in (*self._inputs, self._prepare, self._use):
             widget.disabled = working
         self._continue.visible = False
         self._cancel.param.update(visible=working, disabled=False)
@@ -813,15 +785,16 @@ class ClimateDownload:
         if self._result is not None:
             self._result.retire()
             self._result = None
-            self._download.object = ""
             self._actions.visible = False
-            self._download.visible = False
+            self._export_button.visible = False
+            if self._export is not None:
+                self._export.hide()
         if not self._working:
             self._status.param.update(value="", tone="neutral")
 
     async def _retrieve(self, _event=None) -> None:
         # Retrieve the data requested in a worker thread, showing its progress.
-        if self._working or self._closed:
+        if self._working or self._closed or self._exporting:
             return
         try:
             request = self._request()
@@ -844,13 +817,8 @@ class ClimateDownload:
                 return
             self._result = result
             if result.directory is not None:
-                # Offer a copy of data kept only for the session.
-                # Link from the server root, wherever the page is.
-                self._download.object = (
-                    f'<a href="{pn.state.base_url}{result.url}" '
-                    f'download="{ARCHIVE_NAME}">{_DOWNLOAD_ICON}Download data (ZIP)</a>'
-                )
-                self._download.visible = True
+                # Offer to keep data that are kept only for the session.
+                self._export_button.visible = self._export is not None
                 notes = ["Climate data ready."]
             elif result.already_saved:
                 notes = [
@@ -929,12 +897,13 @@ class ClimateDownload:
 
     def _use_result(self, _event=None) -> None:
         # Use the retrieved data in the app, explaining if they cannot be used.
-        if self._result is None or self._working or self._closed:
+        result = self._result
+        if result is None or self._working or self._closed or self._exporting:
             return
         dataset = None
         try:
-            dataset = self._result.open_dataset()
-            self._on_loaded(dataset, self._result.name, self._result.source)
+            dataset = result.open_dataset()
+            self._on_loaded(dataset, result.name, result.source, result)
         except ValueError as exc:
             # A busy session, or data the app cannot plot; the message says which.
             if dataset is not None:
@@ -948,8 +917,24 @@ class ClimateDownload:
         else:
             self.modal.hide()
 
+    @property
+    def _exporting(self) -> bool:
+        # Whether retrieved data are being moved to a folder.
+        return self._export is not None and self._export.exporting
+
+    def _show_export(self, _event=None) -> None:
+        # Show the form exporting the retrieved data.
+        if self._result is not None and self._export is not None:
+            self._export_button.visible = False
+            self._export.show(self._result)
+
+    def _lock_result(self, event) -> None:
+        # Keep the selection, and the files, while the files are moved.
+        for widget in (*self._inputs, self._prepare, self._use):
+            widget.disabled = event.new
+
     def close(self) -> None:
-        """Stop any retrieval, and release the session's download once unused."""
+        """Stop any retrieval, and release the session's files once unused."""
         self._closed = True
         if self._progress is not None:
             self._progress.cancel()

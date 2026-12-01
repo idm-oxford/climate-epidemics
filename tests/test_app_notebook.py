@@ -51,8 +51,8 @@ def test_retrieved_source(data_source, years, years_code, save_dir):
     """
     Test the code retrieving data, which saves them to open later.
 
-    Data the app saved to a folder are opened from there, and other data from a folder
-    next to the notebook, where the ZIP archive downloaded from the app is extracted.
+    Data the app saved or exported to a folder are opened from there. Data it kept for
+    the session only are retrieved again, to a folder next to the notebook.
     """
     subset = {
         "years": years,
@@ -76,11 +76,16 @@ def test_retrieved_source(data_source, years, years_code, save_dir):
         **kwargs,
     )
     if save_dir is None:
-        assert "`climate_data` folder" in source.note
-        assert "extract it next to this notebook" in source.note
+        assert source.note == (
+            "The app kept these data for its session only, so they are downloaded "
+            "again, to the `climate_data` folder, the first time this cell runs, and "
+            "opened from there after that. To open the files the app retrieved "
+            "instead, export them to a folder in the app before downloading the "
+            "notebook."
+        )
     else:
         assert f"saved in `{save_dir}`" in source.note
-        assert "ZIP" not in source.note
+        assert "export" not in source.note
 
 
 def test_model_spec():

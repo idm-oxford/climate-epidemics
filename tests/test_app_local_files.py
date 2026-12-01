@@ -164,6 +164,62 @@ def test_choose_paths():
     )
 
 
+def test_folder_field_choose(tmp_path):
+    """Test choosing a folder in the system's dialog, or explaining if none shows."""
+    field = local_files.FolderField(label="Folder")
+    during = []
+
+    def choose(folders):
+        # Only one folder dialog is shown at a time.
+        during.append((folders, field._button.disabled))
+        return [tmp_path]
+
+    with patch.object(local_files, "choose_paths", side_effect=choose):
+        _run_async(field._choose())
+    assert during == [(True, True)]
+    assert not field._button.disabled
+    assert field.value == field._input.value == str(tmp_path)
+    with patch.object(local_files, "choose_paths", return_value=[]):
+        _run_async(field._choose())
+    assert field.value == str(tmp_path)
+    field.disabled = True
+    assert field._input.disabled
+    with patch.object(local_files, "choose_paths", side_effect=FileNotFoundError):
+        _run_async(field._choose())
+    # A locked field stays locked.
+    assert field._button.disabled
+    assert field._message.visible
+    assert field._message.object.startswith("The app could not show a folder dialog")
+    field.disabled = False
+    assert not field._input.disabled and not field._button.disabled
+    field._input.value = "elsewhere"
+    assert field.value == "elsewhere"
+    assert not field._message.visible
+
+
+def test_folder_field_folder(tmp_path, monkeypatch):
+    """Test the folder method of the FolderField class."""
+    monkeypatch.chdir(tmp_path)
+    field = local_files.FolderField(label="Folder")
+    for value in ("", "  "):
+        field.value = value
+        with pytest.raises(ValueError, match="Enter or choose a folder."):
+            field.folder()
+    (tmp_path / "data").mkdir()
+    # A path copied from a file manager may be quoted.
+    field.value = ' "data" '
+    assert field.folder() == tmp_path / "data"
+    field.value = "missing"
+    with pytest.raises(ValueError, match=f"There is no folder at {tmp_path}"):
+        field.folder()
+    field.value = "data"
+    with (
+        patch.object(local_files.os, "access", return_value=False),
+        pytest.raises(ValueError, match="The app cannot save files in"),
+    ):
+        field.folder()
+
+
 def test_netcdf_files(tmp_path):
     """Test that chosen files and folders give NetCDF files, after checks."""
     for name in ["b.nc", "A.NC4", ".hidden.nc"]:

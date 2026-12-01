@@ -31,6 +31,7 @@ from climepi.app._components import (
     parameter_controls,
     source_divider,
 )
+from climepi.app._downloads import NotebookDownload, RetrievedData
 from climepi.app._local_files import LocalFiles
 from climepi.app._notebook import (
     ClimateSource,
@@ -53,10 +54,12 @@ _SUITABILITY = "Suitability values"
 
 
 class _OwnClimate(NamedTuple):
-    # A retrieved or local dataset, its name, and where it came from.
+    # A retrieved or local dataset, its name, where it came from and, if retrieved,
+    # its files.
     dataset: xr.Dataset
     name: str
     source: ClimateSource
+    files: RetrievedData | None = None
 
 
 def _load_clim_data_func(
@@ -216,15 +219,21 @@ class Controller(param.Parameterized):
         )
         self._ds_epi_path = pathlib.Path(self._temp_dir.name) / "ds_epi.nc"
         self.climate_download: ClimateDownload | None = None
+        # Retrieved data kept for the session only can be moved to a folder on the
+        # computer running the app.
+        export = self._export_retrieved if enable_local_files else None
         if enable_climate_download:
             self.climate_download = ClimateDownload(
-                self._use_retrieved_climate, allow_folders=enable_local_files
+                self._use_retrieved_climate,
+                allow_folders=enable_local_files,
+                on_export=export,
             )
         self.local_files: LocalFiles | None = None
         if enable_local_files:
             self.local_files = LocalFiles(
                 self._load_local_climate, busy=self._task.param.busy
             )
+        self.notebook_download = NotebookDownload(self._notebook_file, export=export)
         self.data_controls = self._build_controls()
         self._get_epi_model()
 
@@ -280,16 +289,6 @@ class Controller(param.Parameterized):
                 sizing_mode="stretch_width",
             )
         )
-        notebook_button = pn.widgets.FileDownload(
-            callback=self._notebook_file,
-            filename="climepi_session.ipynb",
-            label="Download notebook",
-            icon="notebook",
-            color="primary",
-            variant="outline",
-            margin=(6, 0),
-            sizing_mode="stretch_width",
-        )
         return pn.Column(
             climate_section,
             control_section(
@@ -309,7 +308,8 @@ class Controller(param.Parameterized):
                     margin=(6, 0, 0, 0),
                     styles=CONTROL_HELP,
                 ),
-                notebook_button,
+                self.notebook_download.download,
+                self.notebook_download.button,
             ),
             margin=0,
             sizing_mode="stretch_width",
@@ -423,17 +423,84 @@ class Controller(param.Parameterized):
         self.clim_data_status = f"Data loaded: {name}"
         self.clim_data_loaded = True
         self._revert_epi_model_run_status()
+        self._update_notebook_download()
 
     def _use_retrieved_climate(
-        self, dataset: xr.Dataset, name: str, source: ClimateSource
+        self,
+        dataset: xr.Dataset,
+        name: str,
+        source: ClimateSource,
+        files: RetrievedData | None = None,
     ) -> None:
         # Use data retrieved online, offering them as a climate data option.
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
         self._set_climate_dataset(dataset, name=name, source=source)
         self._keep_own_climate(
-            f"{_RETRIEVED_DATA}: {name}", _OwnClimate(dataset, name, source)
+            f"{_RETRIEVED_DATA}: {name}", _OwnClimate(dataset, name, source, files)
         )
+
+    def _export_retrieved(
+        self,
+        files: RetrievedData,
+        folder: pathlib.Path,
+        done: Callable[[Exception | None], None],
+    ) -> None:
+        # Move retrieved files to a folder in the background, then use the data there
+        # wherever they were used. Windows cannot move open files, so the datasets
+        # opened from them are closed, and the data opened again once moved (or from
+        # where they were, if they could not be moved).
+        if self._task.busy:
+            raise ValueError("Wait for the current operation to finish and try again.")
+        owners = {
+            option: own
+            for option, own in self._own_climate.items()
+            if own.files is files
+        }
+
+        def work() -> tuple[dict[str, xr.Dataset], Exception | None]:
+            error = None
+            try:
+                files.export(folder, [own.dataset for own in owners.values()])
+            except Exception as exc:
+                error = exc
+            return {option: files.open_dataset() for option in owners}, error
+
+        def apply(result: tuple[dict[str, xr.Dataset], Exception | None]) -> None:
+            reopened, error = result
+            for option, dataset in reopened.items():
+                old = owners[option].dataset
+                # The plots shown and their settings are kept, since the data are the
+                # same.
+                self._own_climate[option] = owners[option]._replace(
+                    dataset=dataset, source=files.source
+                )
+                if self._ds_clim is old:
+                    self._ds_clim = dataset
+                    self._clim_source = files.source
+                    self.clim_plot_controller.replace_dataset(dataset)
+                old.close()
+            self._update_notebook_download()
+            done(error)
+
+        def discard(result: tuple[dict[str, xr.Dataset], Exception | None]) -> None:
+            for dataset in result[0].values():
+                dataset.close()
+
+        self._task.run(work, apply, done, discard=discard)
+
+    def _update_notebook_download(self) -> None:
+        # Offer to export the climate data in use before downloading a notebook if
+        # they are kept for the session only.
+        files = next(
+            (
+                own.files
+                for own in self._own_climate.values()
+                if own.dataset is self._ds_clim
+            ),
+            None,
+        )
+        self.notebook_download.update(files)
 
     def _load_local_climate(
         self,
@@ -468,6 +535,7 @@ class Controller(param.Parameterized):
         self.clim_data_option = option
         self.clim_data_status = f"Data loaded: {own.name}"
         self.clim_data_loaded = True
+        self._update_notebook_download()
 
     def _close_if_unused(self, dataset: xr.Dataset | None) -> None:
         # Retrieved and local datasets stay open so they can be selected again.

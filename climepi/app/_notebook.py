@@ -95,10 +95,11 @@ class RetrievedSource:
                 "longer there."
             )
         return (
-            f"The data are downloaded to the `{SAVE_DIR}` folder the first time this "
-            "cell runs, and opened from there after that. If you downloaded the data "
-            "from the app as a ZIP archive, extract it next to this notebook so that "
-            "they are opened rather than retrieved again."
+            "The app kept these data for its session only, so they are downloaded "
+            f"again, to the `{SAVE_DIR}` folder, the first time this cell runs, and "
+            "opened from there after that. To open the files the app retrieved "
+            "instead, export them to a folder in the app before downloading the "
+            "notebook."
         )
 
     def code(self, target: str) -> str:

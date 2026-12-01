@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+import os
 import shutil
 import subprocess
 import sys
@@ -17,9 +18,15 @@ import pandas as pd
 import panel as pn
 import param
 import xarray as xr
+from panel.widgets.base import CompositeWidget
 
 from climepi.app._code import Call, Expression, assignment, literal_code
-from climepi.app._components import MODAL_CSS, StatusMessage
+from climepi.app._components import (
+    CONTROL_HELP,
+    LOCKED_FIELD_CSS,
+    MODAL_CSS,
+    StatusMessage,
+)
 from climepi.app._notebook import ClimateSource
 from climepi.climdata._utils import _drop_string_width_encodings
 
@@ -349,6 +356,93 @@ def choose_paths(folders: bool) -> list[Path]:
         check=False,
     )
     return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+class FolderField(CompositeWidget):
+    """Enter the path of a folder on this computer, or choose it in the system's dialog."""
+
+    value = param.String(default="", doc="The path entered.")
+
+    _composite_type = pn.Column
+
+    def __init__(self, **params: Any) -> None:
+        super().__init__(**params)
+        self._input = pn.widgets.TextInput(
+            label=self.label,
+            placeholder="Path of a folder on this computer",
+            margin=(5, 8, 5, 10),
+            sizing_mode="stretch_width",
+            stylesheets=[LOCKED_FIELD_CSS],
+        )
+        self._input.link(self, value="value", bidirectional=True)
+        self._button = pn.widgets.Button(
+            label="Choose folder",
+            icon="folder",
+            color="primary",
+            variant="outline",
+            align="end",
+            on_click=self._choose,
+        )
+        self._message = pn.pane.Markdown(
+            "", visible=False, margin=(0, 5), styles=CONTROL_HELP
+        )
+        self._composite[:] = [
+            pn.Row(self._input, self._button, margin=0, sizing_mode="stretch_width"),
+            self._message,
+        ]
+
+    @param.depends("disabled", watch=True)
+    def _update_disabled(self) -> None:
+        # Disable the path and the button together.
+        self._input.disabled = self._button.disabled = self.disabled
+
+    @param.depends("value", watch=True)
+    def _clear_message(self) -> None:
+        # A message about the dialog is out of date once a path is entered.
+        self._message.visible = False
+
+    async def _choose(self, _event: Any = None) -> None:
+        # Fill in a folder chosen in the system's dialog, showing one dialog at a time.
+        self._button.disabled = True
+        try:
+            folders = await asyncio.to_thread(choose_paths, True)
+        except OSError:
+            self._message.param.update(
+                object="The app could not show a folder dialog on this computer. "
+                "Enter a path instead.",
+                visible=True,
+            )
+            return
+        finally:
+            self._button.disabled = self.disabled
+        if folders:
+            self.value = str(folders[0])
+
+    def folder(self) -> Path:
+        """
+        Return the folder entered, after checking that the app can save files in it.
+
+        Returns
+        -------
+        pathlib.Path
+            The folder's absolute path.
+
+        Raises
+        ------
+        ValueError
+            If no folder is entered, there is no folder at the path, or the app cannot
+            save files in it.
+        """
+        # Paths copied from a file manager may be quoted.
+        text = (self.value or "").strip().strip("\"'")
+        if not text:
+            raise ValueError("Enter or choose a folder.")
+        folder = Path(text).expanduser().absolute()
+        if not folder.is_dir():
+            raise ValueError(f"There is no folder at {folder}.")
+        if not os.access(folder, os.W_OK):
+            raise ValueError(f"The app cannot save files in {folder}.")
+        return folder
 
 
 def _netcdf_files(paths: Iterable[Path]) -> list[Path]:

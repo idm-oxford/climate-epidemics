@@ -16,7 +16,9 @@ from geopy.location import Location
 
 import climepi  # noqa
 import climepi.app._controller as app_controller
+import climepi.app._downloads as app_downloads
 from climepi import epimod
+from climepi.app._downloads import RetrievedData
 from climepi.app._local_files import NetcdfSource
 from climepi.app._notebook import ExampleSource, RetrievedSource
 from climepi.testing.fixtures import generate_dataset
@@ -1190,5 +1192,134 @@ def test_local_load_outcomes(server_document):
         server_document.tick()
         assert str(outcomes.pop()) == "The climate data selection changed. Try again."
         assert controller._ds_clim is None
+    finally:
+        controller.close()
+
+
+def _retrieved_files(name):
+    # Climate data retrieved to a temporary directory, as the retrieval dialog saves
+    # them.
+    directory = tempfile.TemporaryDirectory()
+    path = pathlib.Path(directory.name) / "lens2_monthly_2020.nc"
+    dataset = generate_dataset(data_var="temperature", frequency="monthly")
+    dataset.isel(lat=[0], lon=[0]).to_netcdf(path)
+    return RetrievedData([path], name, RETRIEVED, directory=directory)
+
+
+@patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+def test_export_retrieved(_, tmp_path):
+    """
+    Test the _export_retrieved method of the Controller class.
+
+    The files are moved to the folder, and the data opened again from there wherever
+    they were used, keeping the plot shown and its settings.
+    """
+    controller = app_controller.Controller(
+        enable_climate_download=True, enable_local_files=True
+    )
+    assert controller.climate_download._export is not None
+    unused, other, files = (_retrieved_files(name) for name in ("unused", "2", "1"))
+    notebook = controller.notebook_download
+    plots = controller.clim_plot_controller
+    try:
+        controller._use_retrieved_climate(other.open_dataset(), "2", RETRIEVED, other)
+        controller._use_retrieved_climate(files.open_dataset(), "1", RETRIEVED, files)
+        assert notebook.button.visible and not notebook.download.visible
+        plots.temporal_scope = "monthly"
+        plots.param.trigger("plot_initiator")
+        assert plots.plot_generated
+        record, view = plots.plot_record, plots.view.objects
+        old = controller._ds_clim
+        expected = old.compute()
+        outcomes = []
+        controller._export_retrieved(files, tmp_path, outcomes.append)
+        assert outcomes == [None]
+        ds = controller._ds_clim
+        assert ds is not old and old._close is None
+        xrt.assert_identical(ds.compute(), expected)
+        assert files.paths == [tmp_path / "lens2_monthly_2020.nc"]
+        own = controller._own_climate["Retrieved: 1"]
+        assert own.dataset is ds and own.files is files and own.name == "1"
+        assert own.source.save_dir == str(tmp_path)
+        assert controller._clim_source is own.source
+        # The plot shown and its settings are kept, and display options still apply.
+        assert plots._ds_base is ds
+        assert plots.plot_generated and plots.temporal_scope == "monthly"
+        assert plots.plot_record is record and plots.view.objects == view
+        plots.y_max = 100
+        assert plots.display_status == "" and plots.plot_record is not record
+        # The notebook opens the files where they were moved.
+        assert notebook.download.visible and not notebook.button.visible
+        assert str(tmp_path) in controller._notebook_file().read().decode()
+
+        # Data not in use are opened again from their folder, leaving the data in use.
+        folder = tmp_path / "other"
+        folder.mkdir()
+        previous = controller._own_climate["Retrieved: 2"].dataset
+        controller._export_retrieved(other, folder, outcomes.append)
+        assert outcomes == [None, None]
+        assert previous._close is None
+        reopened = controller._own_climate["Retrieved: 2"].dataset
+        assert reopened is not previous and other.paths[0].parent == folder
+        assert controller._ds_clim is ds and plots._ds_base is ds
+        controller.clim_data_option = "Retrieved: 2"
+        controller.param.trigger("clim_data_load_initiator")
+        assert controller._ds_clim is reopened
+        assert controller._clim_source.save_dir == str(folder)
+        assert notebook.download.visible
+
+        # Data that no dataset uses are only moved, and files are not replaced.
+        controller._export_retrieved(unused, tmp_path, outcomes.append)
+        assert "already has files" in str(outcomes.pop())
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        controller._export_retrieved(unused, empty, outcomes.append)
+        assert outcomes.pop() is None and unused.paths[0].parent == empty
+        assert len(controller._own_climate) == 2
+    finally:
+        controller.close()
+    for retrieved in (unused, other, files):
+        retrieved.retire()
+        assert retrieved._users == 0 and retrieved.paths[0].exists()
+
+
+def test_export_retrieved_in_server(server_document, tmp_path):
+    """
+    Test exports that are refused, fail, or finish once the session has ended.
+
+    Data that cannot be moved are opened again where they are.
+    """
+    controller = app_controller.Controller(
+        enable_climate_download=True, enable_local_files=True
+    )
+    files = _retrieved_files("subset")
+    outcomes = []
+    try:
+        controller._use_retrieved_climate(
+            files.open_dataset(), "subset", RETRIEVED, files
+        )
+        old = controller._ds_clim
+        expected = old.compute()
+        with patch.object(
+            app_downloads.shutil, "move", side_effect=OSError("disk full")
+        ):
+            controller._export_retrieved(files, tmp_path, outcomes.append)
+            # Nothing else runs while the files are moved.
+            with pytest.raises(ValueError, match="Wait for the current operation"):
+                controller._export_retrieved(files, tmp_path, outcomes.append)
+            server_document.tick()
+        assert str(outcomes.pop()) == "disk full"
+        assert controller._ds_clim is not old and old._close is None
+        xrt.assert_identical(controller._ds_clim.compute(), expected)
+        assert files.directory is not None
+        assert controller._clim_source.save_dir is None
+        assert controller.notebook_download.button.visible
+        # Data opened again once the session has ended are closed.
+        controller._export_retrieved(files, tmp_path, outcomes.append)
+        server_document.next_callback()
+        controller.close()
+        assert outcomes == []
+        assert files._users == 0
+        assert (tmp_path / "lens2_monthly_2020.nc").exists()
     finally:
         controller.close()

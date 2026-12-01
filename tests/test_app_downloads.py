@@ -1,18 +1,11 @@
 """Unit tests for the _downloads module of the app subpackage."""
 
-import asyncio
-import io
-import zipfile
-from concurrent.futures import ThreadPoolExecutor
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pytest
-import tornado.httpclient
-import tornado.httpserver
-import tornado.testing
-import tornado.web
 import xarray as xr
 import xarray.testing as xrt
 
@@ -22,69 +15,18 @@ from climepi.app._notebook import RetrievedSource
 _SOURCE = RetrievedSource("lens2", "monthly", {"years": [2020]})
 
 
-def _run_async(coroutine):
-    # Run a coroutine outside any event loop that other tests left running.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, coroutine).result()
-
-
-async def _fetch(*urls):
-    # Fetch paths from a server running DownloadHandler, returning the responses.
-    route = rf"/{downloads.DOWNLOAD_ROUTE}/([\w-]+)"
-    app = tornado.web.Application([(route, downloads.DownloadHandler)])
-    sock, port = tornado.testing.bind_unused_port()
-    server = tornado.httpserver.HTTPServer(app)
-    server.add_sockets([sock])
-    client = tornado.httpclient.AsyncHTTPClient()
-    try:
-        return [
-            await client.fetch(f"http://127.0.0.1:{port}/{url}", raise_error=False)
-            for url in urls
-        ]
-    finally:
-        server.stop()
-
-
-def test_download_handler_streams_archive_until_retired():
-    """Retrieved files are streamed over HTTP as a ZIP archive until retired."""
+def _retrieved(names=("a.nc", "b.nc"), source=_SOURCE):
+    # Retrieved data in a temporary directory, one file per realization.
     directory = TemporaryDirectory()
-    paths = [Path(directory.name) / name for name in ("a.nc", "b.nc")]
-    paths[0].write_bytes(bytes(range(256)) * 5000)  # larger than one streamed piece
-    paths[1].write_bytes(b"second file")
-    result = downloads.RetrievedData(paths, "subset", _SOURCE, directory=directory)
-    (response,) = _run_async(_fetch(result.url))
-    assert response.code == 200
-    assert response.headers["Content-Type"] == "application/zip"
-    assert response.headers["Content-Disposition"] == (
-        'attachment; filename="climate_data.zip"'
-    )
-    with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
-        assert archive.testzip() is None
-        infos = archive.infolist()
-        assert [info.filename for info in infos] == [
-            "climate_data/a.nc",
-            "climate_data/b.nc",
-        ]
-        assert all(info.compress_type == zipfile.ZIP_STORED for info in infos)
-        for path in paths:
-            assert archive.read(f"climate_data/{path.name}") == path.read_bytes()
-    result.retire()
-    assert result.token not in downloads._DOWNLOADS
-    assert not Path(directory.name).exists()
-    (retired,) = _run_async(_fetch(result.url))
-    assert retired.code == 404
-
-
-def test_download_failure_releases_files():
-    """A download that fails does not keep the files in use."""
-    directory = TemporaryDirectory()
-    path = Path(directory.name) / "missing.nc"
-    result = downloads.RetrievedData([path], "subset", _SOURCE, directory=directory)
-    (response,) = _run_async(_fetch(result.url))
-    assert response.code == 500
-    result.retire()
-    assert not result.use()
-    assert not Path(directory.name).exists()
+    paths = []
+    for realization, name in enumerate(names):
+        path = Path(directory.name) / name
+        xr.Dataset(
+            {"temperature": ("realization", [float(realization)])},
+            coords={"realization": [realization]},
+        ).to_netcdf(path)
+        paths.append(path)
+    return downloads.RetrievedData(paths, "subset", source, directory=directory)
 
 
 def test_open_dataset_in_requested_order():
@@ -137,3 +79,261 @@ def test_open_dataset_failure_releases_files():
     other.retire()
     result.retire()
     assert not path.exists()
+
+
+def test_export_moves_files_and_keeps_them(tmp_path):
+    """
+    Test the export method of the RetrievedData class.
+
+    The files are moved to the folder under their names, and kept there once retired,
+    and the temporary directory is removed. The datasets opened from the files are
+    closed first.
+    """
+    result = _retrieved()
+    directory = Path(result.directory.name)
+    dataset = result.open_dataset()
+    expected = dataset.compute()
+    # The data stay retired, but in use, until they are moved.
+    result.retire()
+    with patch.object(downloads.shutil, "move", side_effect=shutil.move) as move:
+        result.export(tmp_path, [dataset])
+    assert [call.args[1] for call in move.call_args_list] == [
+        tmp_path / "a.nc",
+        tmp_path / "b.nc",
+    ]
+    assert dataset._close is None  # closed before the files were moved
+    assert result.paths == [tmp_path / "a.nc", tmp_path / "b.nc"]
+    assert result.directory is None
+    assert result.source == RetrievedSource(
+        "lens2", "monthly", {"years": [2020]}, save_dir=str(tmp_path)
+    )
+    assert not directory.exists()
+    with result.open_dataset() as reopened:
+        xrt.assert_identical(reopened.compute(), expected)
+    result.retire()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["a.nc", "b.nc"]
+
+
+def test_check_export(tmp_path):
+    """Test the check_export method of the RetrievedData class."""
+    result = _retrieved(names=("a.nc", "b.nc", "c.nc"))
+    result.check_export(tmp_path)
+    (tmp_path / "b.nc").write_text("other data")
+    with pytest.raises(ValueError, match=r"already has files .* \(b\.nc\)\. The app"):
+        result.check_export(tmp_path)
+    (tmp_path / "c.nc").write_text("other data")
+    with pytest.raises(ValueError, match=r"\(b\.nc and 1 more\)"):
+        result.check_export(tmp_path)
+    inside = Path(result.directory.name) / "inside"
+    inside.mkdir()
+    with pytest.raises(ValueError, match="outside the temporary folder"):
+        result.check_export(inside)
+    # Nothing is moved from a refused folder.
+    with pytest.raises(ValueError, match="already has files"):
+        result.export(tmp_path)
+    assert all(path.exists() for path in result.paths)
+    result.retire()
+    saved = downloads.RetrievedData(
+        [tmp_path / "a.nc"], "subset", RetrievedSource("lens2", "monthly", {}, "/data")
+    )
+    with pytest.raises(ValueError, match="already saved in /data"):
+        saved.check_export(tmp_path)
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_failed_export_moves_files_back(tmp_path, partial):
+    """
+    Test that the files moved are moved back if one cannot be moved.
+
+    A copy to another drive that stops part way is removed.
+    """
+    result = _retrieved(names=("a.nc", "b.nc", "c.nc"))
+    paths = list(result.paths)
+    contents = [path.read_bytes() for path in paths]
+    move = shutil.move
+
+    def fail_on_second(source, target):
+        if Path(source).name == "b.nc":
+            if partial:
+                Path(target).write_bytes(b"part")
+            raise OSError(28, "No space left on device")
+        return move(source, target)
+
+    with (
+        patch.object(downloads.shutil, "move", side_effect=fail_on_second),
+        pytest.raises(OSError, match="No space left"),
+    ):
+        result.export(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+    assert result.paths == paths
+    assert [path.read_bytes() for path in paths] == contents
+    assert result.source.save_dir is None
+    result.retire()
+    assert not paths[0].parent.exists()
+
+
+class _Form:
+    """A host of the export form, recording its messages and exports."""
+
+    def __init__(self, error=None, refuse=False):
+        self.messages = []
+        self.exports = []
+        self.done = None
+        self._error = error
+        self._refuse = refuse
+
+    def report(self, message, tone):
+        """Record a message."""
+        self.messages.append((message, tone))
+
+    def export(self, files, folder, done):
+        """Record an export, which the test finishes by calling done."""
+        if self._refuse:
+            raise ValueError("Wait for the current operation to finish and try again.")
+        self.exports.append((files, folder))
+        self.done = done
+
+
+def test_data_export(tmp_path):
+    """Test exporting retrieved data with the DataExport form."""
+    host = _Form()
+    exported = []
+    form = downloads.DataExport(
+        host.export, host.report, on_exported=lambda: exported.append(True)
+    )
+    result = _retrieved()
+    form._move()  # nothing to export yet
+    assert not form.panel.visible
+    form.show(result)
+    assert form.panel.visible
+    form._move()
+    assert host.messages[-1] == ("Enter or choose a folder.", "warning")
+    (tmp_path / "a.nc").write_text("other data")
+    form._folder.value = str(tmp_path)
+    form._move()
+    assert "already has files" in host.messages[-1][0]
+    (tmp_path / "a.nc").unlink()
+    form._move()
+    assert host.exports == [(result, tmp_path)]
+    assert host.messages[-1] == (f"Moving the data to {tmp_path}...", "info")
+    # The form is locked, and kept, while the data are moved.
+    assert form.exporting
+    assert form._button.disabled and form._folder.disabled
+    form._move()
+    form.hide()
+    other = _retrieved()
+    form.show(other)
+    assert form.panel.visible and form._files is result
+    assert len(host.exports) == 1
+    other.retire()
+    host.done(OSError("disk full"))
+    assert host.messages[-1] == ("The data could not be moved: disk full", "danger")
+    assert form.panel.visible and not form.exporting and not form._button.disabled
+    assert exported == []
+    form._move()
+    result.export(tmp_path)
+    host.done(None)
+    assert host.messages[-1] == (
+        f"Climate data moved to {tmp_path}. The app, and notebooks downloaded from "
+        "it, now open them there.",
+        "success",
+    )
+    assert not form.panel.visible
+    assert exported == [True]
+    # Data saved in a folder are not offered for export.
+    form.show(result)
+    assert host.messages[-1] == (f"These data are saved in {tmp_path}.", "neutral")
+    assert not form.panel.visible
+    result.retire()
+
+
+def test_data_export_refused_while_busy(tmp_path):
+    """Test that an export the app refuses is explained, and the form unlocked."""
+    host = _Form(refuse=True)
+    form = downloads.DataExport(host.export, host.report)
+    result = _retrieved()
+    form.show(result)
+    form._folder.value = str(tmp_path)
+    form._move()
+    assert host.messages[-1] == (
+        "Wait for the current operation to finish and try again.",
+        "warning",
+    )
+    assert not form.exporting
+    result.retire()
+
+
+def test_notebook_download(tmp_path):
+    """
+    Test the NotebookDownload class.
+
+    The notebook is downloaded directly unless the data in use are temporary, when a
+    dialog first offers to export them.
+    """
+    host = _Form()
+    notebooks = []
+
+    def notebook():
+        notebooks.append(True)
+        return b"notebook"
+
+    download = downloads.NotebookDownload(notebook, export=host.export)
+    assert download.download.visible and not download.button.visible
+    assert download.download.filename == "climepi_session.ipynb"
+    download._show()  # nothing to export
+    assert not download.modal.open
+    result = _retrieved()
+    download.update(result)
+    assert download.button.visible and not download.download.visible
+    download._show()
+    assert download.modal.open
+    assert download._message.object == (
+        "The climate data in use (subset) are in a temporary folder, removed when the "
+        "session ends. Unless you export them to a folder first, the notebook "
+        "downloads them again when it runs."
+    )
+    assert download._notebook.label == "Download notebook anyway"
+    assert not download._export.panel.visible
+    download._show_export()
+    assert download._export.panel.visible and not download._open_export.visible
+    download._export._folder.value = str(tmp_path)
+    download._export._move()
+    # The notebook depends on where the data end up.
+    assert download._notebook.disabled
+    download.modal.hide()
+    download._show()
+    assert download.modal.open and download._export.panel.visible
+    result.export(tmp_path)
+    host.done(None)
+    assert not download._notebook.disabled
+    assert download._notebook.label == "Download notebook"
+    assert download._notebook.variant == "solid"
+    assert download._message.object == (
+        "The notebook opens the climate data from their folder."
+    )
+    assert download._status.value.startswith(f"Climate data moved to {tmp_path}.")
+    download.update(result)
+    assert download.download.visible and not download.button.visible
+    # The dialog starts again for other temporary data.
+    other = _retrieved()
+    download.update(other)
+    download._show()
+    assert download._open_export.visible and download._status.value == ""
+    assert download._notebook.label == "Download notebook anyway"
+    assert download._notebook.variant == "outline"
+    download.update(None)
+    assert download.download.visible and not download.button.visible
+    assert download.download.callback is notebook
+    result.retire()
+    other.retire()
+
+
+def test_notebook_download_without_export():
+    """Test that the notebook is downloaded directly if data cannot be exported."""
+    download = downloads.NotebookDownload(lambda: b"notebook")
+    result = _retrieved()
+    download.update(result)
+    assert download.download.visible and not download.button.visible
+    assert download._export is None
+    download._show_export()
+    result.retire()

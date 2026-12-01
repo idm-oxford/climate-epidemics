@@ -16,7 +16,7 @@ from geopy.exc import GeocoderUnavailable
 
 from climepi import climdata
 from climepi.app import _components as app_components
-from climepi.app import _downloads as downloads
+from climepi.app import _local_files as local_files
 from climepi.app import _retrieval as retrieval
 from climepi.climdata import _data_getter_class as data_getter_class
 from climepi.climdata._data_getter_class import ClimateDataGetter
@@ -30,10 +30,18 @@ def _run_async(coroutine):
         return executor.submit(asyncio.run, coroutine).result()
 
 
+def _export_now(files, folder, done):
+    # Move retrieved files at once, as the app does when no dataset uses them.
+    files.export(folder)
+    done(None)
+
+
 @pytest.fixture
 def dialog():
     """Create and release a local climate download dialog."""
-    picker = retrieval.ClimateDownload(lambda *_: None, allow_folders=True)
+    picker = retrieval.ClimateDownload(
+        lambda *_: None, allow_folders=True, on_export=_export_now
+    )
     yield picker
     picker.close()
 
@@ -188,8 +196,8 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     dialog._place.value = location
     dialog._realizations.value = [3, 1]
     received = []
-    dialog._on_loaded = lambda dataset, label, source: received.append(
-        (dataset, label, source)
+    dialog._on_loaded = lambda dataset, label, source, files: received.append(
+        (dataset, label, source, files)
     )
 
     async def retrieve():
@@ -227,12 +235,12 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     directory = result.paths[0].parent
     assert directory.name.startswith("climepi-retrieval-")
     assert sorted(child.name for child in directory.iterdir()) == sorted(file_names)
-    assert f'href="/{result.url}"' in dialog._download.object
-    assert 'download="climate_data.zip"' in dialog._download.object
-    assert "Download data (ZIP)" in dialog._download.object
+    # Data kept for the session only can be exported to a folder.
+    assert dialog._export_button.visible
 
     dialog._use_result()
-    dataset, label, source = received[0]
+    dataset, label, source, files = received[0]
+    assert files is result
     # The source records the retrieval, to repeat it in a notebook.
     assert source == retrieval.RetrievedSource("lens2", "monthly", requested)
     assert source.save_dir is None
@@ -276,7 +284,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
     assert dialog._result is not None
     directory = dialog._result.paths[0].parent
 
-    def reject(dataset, label, source):
+    def reject(dataset, label, source, files):
         raise RuntimeError("other job active")
 
     dialog._on_loaded = reject
@@ -334,7 +342,7 @@ def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
     _run_async(dialog._retrieve())
     assert "Climate retrieval failed" in dialog._status.value
     assert dialog._result is None
-    assert dialog._download.object == ""
+    assert not dialog._export_button.visible
     assert not dialog._actions.visible
 
 
@@ -408,8 +416,8 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
     assert dialog._status.value == f"Climate data saved to {tmp_path}."
     result = dialog._result
     assert result.directory is None
-    assert result.token not in downloads._DOWNLOADS
-    assert not dialog._download.visible
+    # Data saved to a folder need no export.
+    assert not dialog._export_button.visible
     source = result.source
     assert source.save_dir == str(tmp_path)
     file_names = climdata.get_climate_data_file_names(
@@ -417,7 +425,7 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
     )
     assert result.paths == [tmp_path / file_name for file_name in file_names]
     received = []
-    dialog._on_loaded = lambda dataset, name, source: received.append(dataset)
+    dialog._on_loaded = lambda dataset, name, source, files: received.append(dataset)
     dialog._use_result()
     with patch.object(
         retrieval._base.LENS2DataGetter, "_find_remote_data", autospec=True
@@ -537,10 +545,25 @@ def test_save_folder_validation(dialog, monkeypatch, tmp_path, folder, message):
 
 
 def test_save_to_folder_needs_local_files():
-    """Test that saving to a folder is only offered with local files enabled."""
+    """
+    Test that saving to a folder is only offered with local files enabled.
+
+    Data are then kept for the session only, and cannot be exported, so the notebook
+    retrieves them again.
+    """
     dialog = retrieval.ClimateDownload(lambda *_: None)
     assert not dialog._save_to.visible
     assert dialog._save_to.value == "temporary"
+    assert dialog._export is None
+    intro = dialog.modal[0][1].object
+    assert intro.endswith(
+        "They are kept for this session only, so the notebook downloaded from the app "
+        "retrieves them again when it runs."
+    )
+    dialog.close()
+    # Without an export, data saved to folders are still opened by the notebook.
+    dialog = retrieval.ClimateDownload(lambda *_: None, allow_folders=True)
+    assert dialog.modal[0][1].object.endswith("without retrieving them again.")
     dialog.close()
 
 
@@ -550,7 +573,7 @@ def test_unwritable_save_folder(dialog, tmp_path):
     dialog._save_to.value = "folder"
     dialog._folder.value = str(tmp_path)
     with (
-        patch.object(retrieval.os, "access", return_value=False),
+        patch.object(local_files.os, "access", return_value=False),
         pytest.raises(ValueError, match="cannot save files in"),
     ):
         dialog._request()
@@ -584,25 +607,12 @@ def test_place_search_unavailable(dialog, monkeypatch):
     assert dialog._status.value.startswith("The place search is unavailable")
 
 
-def test_choose_save_folder(dialog, tmp_path):
-    """Test choosing a folder in the system's dialog, or explaining if none shows."""
-
-    def choose(folders):
-        # Only one folder dialog is shown at a time.
-        assert dialog._choose_folder.disabled
-        return [tmp_path]
-
-    with patch.object(retrieval, "choose_paths", side_effect=choose) as mock_choose:
-        _run_async(dialog._choose_save_folder())
-    mock_choose.assert_called_once_with(True)
-    assert not dialog._choose_folder.disabled
-    assert dialog._folder.value == str(tmp_path)
-    with patch.object(retrieval, "choose_paths", return_value=[]):
-        _run_async(dialog._choose_save_folder())
-    assert dialog._folder.value == str(tmp_path)
-    with patch.object(retrieval, "choose_paths", side_effect=FileNotFoundError):
-        _run_async(dialog._choose_save_folder())
-    assert dialog._status.value.startswith("The app could not show a folder dialog")
+def test_save_folder_locked_while_retrieving(dialog):
+    """Test that the folder cannot be changed or chosen while retrieving."""
+    dialog._set_working(True)
+    assert dialog._folder._input.disabled and dialog._folder._button.disabled
+    dialog._set_working(False)
+    assert not dialog._folder._input.disabled and not dialog._folder._button.disabled
 
 
 @pytest.mark.parametrize(
@@ -648,7 +658,7 @@ def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     assert dialog._result is not None
     directory = dialog._result.paths[0].parent
 
-    def busy(dataset, label, source):
+    def busy(dataset, label, source, files):
         raise ValueError("Wait for the current operation to finish and try again.")
 
     dialog._on_loaded = busy
@@ -844,3 +854,76 @@ def test_request_area(subset, area):
     )
     assert request.area == area
     assert request.name == f"LENS2 · {area} · 2020 · monthly"
+
+
+def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
+    """
+    Test exporting data retrieved to the temporary folder.
+
+    The files are moved to the folder, where the app opens them, and the dialog is
+    locked while they are moved.
+    """
+    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    _run_async(dialog._retrieve())
+    result = dialog._result
+    directory = result.paths[0].parent
+    names = [path.name for path in result.paths]
+    assert dialog._export_button.visible and not dialog._export.panel.visible
+    dialog._export_button.clicks += 1
+    assert dialog._export.panel.visible and not dialog._export_button.visible
+    locked = []
+
+    def export(files, folder, done):
+        locked.append(
+            [
+                widget.disabled
+                for widget in (dialog._prepare, dialog._use, dialog._longitude)
+            ]
+        )
+        # Nothing else starts while the files are moved.
+        _run_async(dialog._retrieve())
+        dialog._use_result()
+        _export_now(files, folder, done)
+
+    dialog._export._export = export
+    received = []
+    dialog._on_loaded = lambda *args: received.append(args)
+    dialog._export._folder.value = str(tmp_path)
+    dialog._export._button.clicks += 1
+    assert locked == [[True, True, True]]
+    assert received == []
+    assert not any(
+        widget.disabled for widget in (dialog._prepare, dialog._use, dialog._longitude)
+    )
+    assert dialog._status.value.startswith(f"Climate data moved to {tmp_path}.")
+    assert dialog._status.tone == "success"
+    assert not dialog._export.panel.visible and not dialog._export_button.visible
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(names)
+    assert not directory.exists()
+    assert result.source.save_dir == str(tmp_path)
+    dialog._use_result()
+    dataset, _name, source, files = received[0]
+    assert files is result and source.save_dir == str(tmp_path)
+    dataset.close()
+    # A new selection does not offer the exported data.
+    dialog._longitude.value = 2
+    assert dialog._result is None
+    dialog.close()
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(names)
+
+
+def test_export_form_hidden_for_new_selection(dialog, monkeypatch, tmp_path):
+    """Test that the export form closes when the selection changes."""
+    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    _run_async(dialog._retrieve())
+    dialog._show_export()
+    assert dialog._export.panel.visible
+    dialog._export._folder.value = str(tmp_path)
+    dialog._longitude.value = 2
+    assert not dialog._export.panel.visible
+    assert not dialog._export_button.visible
+    dialog._show_export()  # nothing to export
+    assert not dialog._export.panel.visible
+    assert list(tmp_path.iterdir()) == []

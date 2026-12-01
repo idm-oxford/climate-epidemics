@@ -18,7 +18,6 @@ from playwright.sync_api import expect
 
 import climepi.app._controller as app_controller
 import climepi.app._plotting as app_plotting
-import climepi.app._downloads as downloads
 import climepi.app._server as app_server
 from climepi import epimod
 from climepi.testing.fixtures import generate_dataset
@@ -334,19 +333,6 @@ def test_run_app_opts(
     else:
         mock_client.assert_not_called()
         assert "Closing Dask client" not in captured.out
-
-
-@patch("climepi.app._server.pn.serve", autospec=True)
-def test_run_app_download_route(mock_serve):
-    """Test that run_app serves retrieved subsets when downloads are enabled."""
-    server = app_server.run_app(
-        start=False, enable_climate_download=True, extra_patterns=[("/other", None)]
-    )
-    assert mock_serve.call_args[1]["extra_patterns"] == [
-        ("/other", None),
-        (r"/climepi_download/([\w-]+)", downloads.DownloadHandler),
-    ]
-    server.stop()
 
 
 @patch("climepi.app._server._session", autospec=True)
