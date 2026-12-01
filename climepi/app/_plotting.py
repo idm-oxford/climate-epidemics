@@ -1,6 +1,7 @@
 """Plot settings, plot generation and the plot view of the climepi app."""
 
 import html
+import io
 import itertools
 from datetime import timedelta
 from functools import partial
@@ -256,6 +257,24 @@ class _Plotter:
                 "This selection has no data to plot. Try a different location or year range."
             )
         self._prepared = True
+
+    @property
+    def data_file_name(self) -> str:
+        """Return a file name for the plotted data: CSV, or NetCDF for maps."""
+        return "climepi_plot_data." + ("nc" if self.plot_type == "map" else "csv")
+
+    def data_file(self) -> bytes:
+        """
+        Return the data passed to the plotting function, as saved in a file.
+
+        Maps are saved as NetCDF. The data of other plots, which are for one place or
+        a list of places, are saved as a CSV table, leaving out bounds.
+        """
+        data = self._ds
+        if self.plot_type == "map":
+            return bytes(data.to_netcdf(engine="h5netcdf"))
+        bounds = [name for name in data.data_vars if "bnds" in data[name].dims]
+        return data.drop_vars(bounds).to_dataframe().to_csv().encode()
 
     def render(self, display: dict[str, Any]) -> _PlotOutput:
         """Draw the prepared data with the given display options."""
@@ -809,6 +828,17 @@ class _PlotController(param.Parameterized):
             margin=(6, 0),
             sizing_mode="stretch_width",
         )
+        # The data of the plot shown, as in the notebook, for use elsewhere.
+        self.data_download = pn.widgets.FileDownload(
+            callback=lambda: io.BytesIO(cast(_Plotter, self._plotter).data_file()),
+            label="Download plot data",
+            icon="download",
+            button_type="primary",
+            button_style="outline",
+            embed=False,
+            visible=False,
+            margin=(12, 0, 0, 0),
+        )
         self.display_controls = pn.Card(
             pn.Column(
                 parameter_controls(
@@ -1165,6 +1195,9 @@ class _PlotController(param.Parameterized):
         )
         self.param.group_colors.precedence = 1 if groups else -1
         self.display_controls.visible = shown in ("map", "time series")
+        self.data_download.visible = shown is not None
+        if self._plotter is not None:
+            self.data_download.filename = self._plotter.data_file_name
 
     @param.depends("plot_type", watch=True)
     def _update_variable_param_choices(self) -> None:

@@ -164,6 +164,7 @@ def plot_workspace(plot_controller: Any, prerequisites: str) -> pn.FlexBox:
     plot = pn.Column(
         prompt,
         plot_view,
+        plot_controller.data_download,
         plot_controller.display_controls,
         margin=0,
         sizing_mode="stretch_width",

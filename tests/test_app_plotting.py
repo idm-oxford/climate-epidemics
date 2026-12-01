@@ -9,6 +9,7 @@ import holoviews.testing as hvt
 import netCDF4  # noqa (avoids warning https://github.com/pydata/xarray/issues/7259)
 import numpy as np
 import numpy.testing as npt
+import pandas as pd
 import panel as pn
 import pytest
 import xarray as xr
@@ -1088,6 +1089,32 @@ class TestPlotController:
         assert plot_controller.display_status == ""
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["clim"] == (-1, 2)
+
+    def test_data_download(self):
+        """Test downloading the data of the plot shown, as CSV or NetCDF for maps."""
+        ds = _yearly({"realization": 2}).climepi.sel_geo("SCG")
+        plot_controller = app_plotting._PlotController(ds)
+        assert not plot_controller.data_download.visible
+        plot_controller.param.trigger("plot_initiator")
+        download = plot_controller.data_download
+        assert download.visible
+        assert download.filename == "climepi_plot_data.csv"
+        table = pd.read_csv(download.callback(), index_col=["realization", "time"])
+        data = plot_controller._plotter._ds
+        assert "time_bnds" not in table
+        npt.assert_allclose(
+            table["temperature"].to_numpy(),
+            data.temperature.transpose("realization", "time").values.ravel(),
+        )
+        # Maps are saved as NetCDF.
+        plot_controller.initialize(generate_dataset())
+        assert not download.visible
+        plot_controller.param.trigger("plot_initiator")
+        assert download.filename == "climepi_plot_data.nc"
+        with xr.open_dataset(download.callback(), engine="h5netcdf") as saved:
+            xrt.assert_allclose(
+                saved.temperature, plot_controller._plotter._ds.temperature
+            )
 
     def test_custom_range_without_limits(self):
         """Test that a custom range is asked for when the map has no range to start."""
