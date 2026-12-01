@@ -646,7 +646,7 @@ class ClimateDownload:
         self._realizations.param.watch(self._update_years, "value")
         self._geometry.param.watch(self._update_geometry, "value")
         for widget in self._inputs:
-            widget.param.watch(self._clear_result, "value")
+            widget.param.watch(self._retire_result, "value")
 
     @staticmethod
     def _coordinate(label: str, bound: float) -> pn.widgets.FloatInput:
@@ -779,29 +779,37 @@ class ClimateDownload:
         self._cancel.param.update(visible=working, disabled=False)
         self._progress_bar.param.update(visible=working, value=-1)
 
-    def _clear_result(self, _event=None) -> None:
-        # Stop offering retrieved data once the selection changes, and clear a
-        # message about the previous selection.
+    def _retire_result(self, _event=None) -> None:
+        # Stop offering retrieved data once the selection changes. A field changes
+        # when it loses focus, as the next click starts, so the footer keeps its
+        # widgets and its height, which would otherwise move the button clicked.
+        # _retrieve clears it after the click.
         if self._result is not None:
             self._result.retire()
             self._result = None
-            self._actions.visible = False
-            self._export_button.visible = False
+            self._use.disabled = self._export_button.disabled = True
             if self._export is not None:
-                self._export.hide()
-        if not self._working:
-            self._status.param.update(value="", tone="neutral")
+                self._export.withdraw()
+
+    def _clear_result(self) -> None:
+        # Stop offering retrieved data, and clear a message about the previous
+        # selection.
+        self._retire_result()
+        self._actions.visible = self._export_button.visible = False
+        if self._export is not None:
+            self._export.hide()
+        self._status.param.update(value="", tone="neutral")
 
     async def _retrieve(self, _event=None) -> None:
         # Retrieve the data requested in a worker thread, showing its progress.
         if self._working or self._closed or self._exporting:
             return
+        self._clear_result()
         try:
             request = self._request()
         except ValueError as exc:
             self._set_status(str(exc), "warning")
             return
-        self._clear_result()
         self._set_working(True)
         progress = self._progress = _RetrievalProgress()
         work = asyncio.ensure_future(
@@ -818,7 +826,9 @@ class ClimateDownload:
             self._result = result
             if result.directory is not None:
                 # Offer to keep data that are kept only for the session.
-                self._export_button.visible = self._export is not None
+                self._export_button.param.update(
+                    visible=self._export is not None, disabled=False
+                )
                 notes = ["Climate data ready."]
             elif result.already_saved:
                 notes = [

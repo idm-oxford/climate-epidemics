@@ -332,7 +332,7 @@ def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
     assert dialog._actions.visible
 
     dialog._longitude.value = 2
-    assert not dialog._actions.visible
+    assert dialog._use.disabled
     assert not previous_directory.exists()
 
     def fail(self, **_kwargs):
@@ -827,12 +827,19 @@ def test_out_of_range_entries_explained(dialog):
         dialog._request()
 
 
-def test_stale_message_cleared(dialog):
-    """A message about the previous selection is cleared when it changes."""
+def test_stale_message_replaced(dialog):
+    """
+    Test that a message about the previous selection stays until the next click.
+
+    A field changes when it loses focus, as the next click starts, so clearing the
+    message then would move the button clicked.
+    """
     _run_async(dialog._retrieve())
     assert dialog._status.value.startswith("Enter latitude")
     dialog._geometry.value = "place"
-    assert dialog._status.value == ""
+    assert dialog._status.value.startswith("Enter latitude")
+    _run_async(dialog._retrieve())
+    assert dialog._status.value == "Enter a place name."
 
 
 @pytest.mark.parametrize(
@@ -913,17 +920,49 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
     assert sorted(path.name for path in tmp_path.iterdir()) == sorted(names)
 
 
-def test_export_form_hidden_for_new_selection(dialog, monkeypatch, tmp_path):
-    """Test that the export form closes when the selection changes."""
+@pytest.mark.parametrize("form_shown", [False, True])
+def test_editing_field_keeps_footer_in_place(dialog, monkeypatch, tmp_path, form_shown):
+    """
+    Test that editing a field after a result keeps the footer's widgets in place.
+
+    A field changes when it loses focus, as the next click starts, so the footer
+    keeps its height, which would otherwise move the button clicked. The actions for
+    the previous result are disabled, and cleared once Retrieve data is selected.
+    """
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     dialog._longitude.value, dialog._latitude.value = 1, 52
     _run_async(dialog._retrieve())
-    dialog._show_export()
-    assert dialog._export.panel.visible
-    dialog._export._folder.value = str(tmp_path)
+    directory = dialog._result.paths[0].parent
+    if form_shown:
+        dialog._show_export()
+        dialog._export._folder.value = str(tmp_path)
+
+    def shown():
+        # The footer's widgets shown, with their messages.
+        widgets = (
+            dialog._status,
+            dialog._actions,
+            dialog._filename,
+            dialog._export_button,
+            dialog._use,
+            dialog._export.panel,
+        )
+        return [widget.visible for widget in widgets], dialog._status.value
+
+    before = shown()
     dialog._longitude.value = 2
-    assert not dialog._export.panel.visible
-    assert not dialog._export_button.visible
+    assert shown() == before
+    assert not dialog._prepare.disabled
+    assert dialog._result is None and not directory.exists()
+    assert dialog._use.disabled and dialog._export_button.disabled
+    assert dialog._export._button.disabled and dialog._export._folder.disabled
+    dialog._use_result()
     dialog._show_export()  # nothing to export
-    assert not dialog._export.panel.visible
+    assert dialog._export._button.disabled
     assert list(tmp_path.iterdir()) == []
+
+    _run_async(dialog._retrieve())
+    assert dialog._status.value == "Climate data ready."
+    assert not dialog._export.panel.visible
+    assert dialog._export_button.visible and not dialog._export_button.disabled
+    assert not dialog._use.disabled

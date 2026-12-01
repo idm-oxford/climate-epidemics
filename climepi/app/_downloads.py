@@ -245,13 +245,20 @@ class DataExport(param.Parameterized):
             self._report(f"These data are saved in {files.source.save_dir}.", "neutral")
             return
         self._files = files
+        self._folder.disabled = self._button.disabled = False
         self.panel.visible = True
+
+    def withdraw(self) -> None:
+        """Stop offering an export, unless one is underway, leaving the form locked."""
+        if not self.exporting:
+            self._files = None
+            self._folder.disabled = self._button.disabled = True
 
     def hide(self) -> None:
         """Stop offering an export, unless one is underway."""
         if not self.exporting:
+            self.withdraw()
             self.panel.visible = False
-            self._files = None
 
     @param.depends("exporting", watch=True)
     def _update_disabled(self) -> None:
