@@ -8,6 +8,7 @@ import pytest
 
 import climepi.app._controller as app_controller
 import climepi.app._layout as layout
+from climepi.app._components import DialogFocusFix
 
 
 @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
@@ -27,10 +28,12 @@ def test_build_page(_):
     )
     assert controller.climate_download is not None
     assert controller.local_files is not None
-    assert template.main[-2:] == [
+    assert template.main[-3:-1] == [
         controller.climate_download.modal,
         controller.local_files.modal,
     ]
+    # Fields in the dialogs keep the focus given by a click.
+    assert isinstance(template.main[-1], DialogFocusFix)
     controller.close()
 
 

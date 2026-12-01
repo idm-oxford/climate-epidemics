@@ -403,6 +403,7 @@ class PlaceFinder(CompositeWidget):
             stylesheets=[LOCKED_FIELD_CSS],
         )
         self._input.link(self, value="value", bidirectional=True)
+        self._input.param.watch(self._hide_stale_result, "value_input")
         self._input.param.watch(self._find, "enter_pressed")
         self._button = pn.widgets.Button(
             label="Find",
@@ -430,6 +431,12 @@ class PlaceFinder(CompositeWidget):
     def _update_disabled(self) -> None:
         # Disable the name and the button together.
         self._input.disabled = self._button.disabled = self.disabled
+
+    def _hide_stale_result(self, _event: param.parameterized.Event) -> None:
+        # Hide a result once its name is edited, while typing rather than when the
+        # edit is committed: that happens on the mousedown of the next click, and
+        # moving the layout then would make the click miss.
+        self._show("")
 
     @param.depends("value", watch=True)
     def _clear_result(self) -> None:
@@ -836,3 +843,31 @@ class Checklist(CompositeWidget):
         # Check every box, or clear them all if all are checked.
         _, values = self._choices()
         self.value = [] if len(self.value) == len(values) else values
+
+
+class DialogFocusFix(JSComponent):
+    """
+    Let fields in Panel dialogs keep the focus given by a click.
+
+    Panel's dialogs (`pn.Modal`) keep the focus inside them by checking where focus
+    events come from, but they cannot see into the widgets' shadow DOM. After the
+    focus has left the page (e.g. when a busy button is disabled), the first click on
+    a field in a dialog then moves the focus to the dialog instead, so the field needs
+    a second click. This stops the dialog's check for focus events inside a dialog.
+    """
+
+    _esm = """
+    export function render() {
+      // The listener runs before the dialog's own, which is added later.
+      if (!window.climepiDialogFocusFix) {
+        window.climepiDialogFocusFix = true;
+        document.body.addEventListener("focus", (event) => {
+          const path = event.composedPath();
+          if (path.some((el) => el.classList?.contains("dialog-container"))) {
+            event.stopImmediatePropagation();
+          }
+        }, true);
+      }
+      return document.createElement("span");
+    }
+    """

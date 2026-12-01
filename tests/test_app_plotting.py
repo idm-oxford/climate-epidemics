@@ -1214,23 +1214,29 @@ class TestPlotController:
         assert plot_controller.color_range == app_plotting._AUTOMATIC
         assert (plot_controller.color_min, plot_controller.color_max) == (None, None)
 
-    def test_redraw_waits_for_other_operations(self, server_document):
-        """Test that display options changed during an operation apply afterwards."""
+    def test_redraw_runs_apart(self, server_document):
+        """Test that redraws leave the session's buttons enabled, and queue up."""
         task = SessionTask()
         plot_controller = app_plotting._PlotController(generate_dataset(), task=task)
         plot_controller.param.trigger("plot_initiator")
         server_document.tick()
         first = plot_controller.view[0]
-        # Change the colormap while another operation runs.
-        task.run(lambda: None, lambda _: None, lambda _: None)
         plot_controller.colormap = "Blues"
+        assert plot_controller._display_task.busy
+        assert not task.busy and not plot_controller._generate_button.disabled
+        # A change while redrawing applies once the redraw finishes.
+        plot_controller.colormap = "plasma"
         assert plot_controller._redraw_pending
-        server_document.tick()  # the operation finishes, and the redraw starts
+        server_document.tick()  # the first redraw finishes, and the next starts
         assert not plot_controller._redraw_pending
         server_document.tick()
         assert plot_controller.view[0] is not first
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
-        assert kwargs["cmap"] == "Blues"
+        assert kwargs["cmap"] == "plasma"
+        # Nothing is redrawn once the controller is closed.
+        plot_controller.close()
+        plot_controller.colormap = "Blues"
+        assert not plot_controller._display_task.busy
 
     def test_redraw_result_ignored_for_other_plot(self, server_document):
         """Test that a redraw is not shown once the plot drawn has been replaced."""

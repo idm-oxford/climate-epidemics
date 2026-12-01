@@ -9,6 +9,7 @@ from climepi.app._components import (
     CARD_STYLES,
     CONTROL_HELP,
     HEADING_CSS,
+    DialogFocusFix,
     control_section,
 )
 from climepi.app._controller import Controller
@@ -101,9 +102,11 @@ def build_page(
             stylesheets=[TAB_CSS],
         )
     )
-    for dialog in (controller.climate_download, controller.local_files):
-        if dialog is not None:
-            template.main.append(dialog.modal)
+    dialogs = [d for d in (controller.climate_download, controller.local_files) if d]
+    for dialog in dialogs:
+        template.main.append(dialog.modal)
+    if dialogs:
+        template.main.append(DialogFocusFix(visible=False))
 
     return template
 

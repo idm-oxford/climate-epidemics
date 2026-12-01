@@ -912,7 +912,10 @@ class _PlotController(param.Parameterized):
             margin=(12, 0, 0, 0),
             sizing_mode="stretch_width",
         )
-        self._task.param.watch(self._redraw_when_idle, "busy")
+        # Redraws use only the plotted data, already in memory, so they run apart from
+        # the session's other operations and leave its buttons enabled.
+        self._display_task = SessionTask()
+        self._display_task.param.watch(self._redraw_when_idle, "busy")
         self._ds_base: xr.Dataset | None = None
         self._scope_dict_base: dict[str, Any] | None = None
         self.initialize(ds_in)
@@ -1192,7 +1195,7 @@ class _PlotController(param.Parameterized):
                     "Enter a minimum and a maximum for the color range."
                 )
             return
-        if self._task.busy:
+        if self._display_task.busy:
             self._redraw_pending = True
             return
 
@@ -1204,10 +1207,16 @@ class _PlotController(param.Parameterized):
             if plotter is self._plotter:
                 self.display_status = f"Could not update the plot: {exc}"
 
-        self._task.run(partial(_get_view_func, plotter, self._display()), apply, fail)
+        self._display_task.run(
+            partial(_get_view_func, plotter, self._display()), apply, fail
+        )
+
+    def close(self) -> None:
+        """Stop redrawing the plot, once any redraw running has finished."""
+        self._display_task.close(lambda: None)
 
     def _redraw_when_idle(self, event: param.parameterized.Event) -> None:
-        # Apply display options changed while another operation was running.
+        # Apply display options changed while the plot was being redrawn.
         if not event.new and self._redraw_pending:
             self._redraw_pending = False
             self._redraw()

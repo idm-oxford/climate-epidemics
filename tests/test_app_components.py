@@ -157,6 +157,15 @@ def test_place_finder_empty_and_stale():
     assert not finder._result.visible
 
 
+def test_place_finder_hides_result_while_typing():
+    """Test that a result is hidden as soon as its name is edited, before commit."""
+    finder = app_components.PlaceFinder(label="Place name")
+    finder._show("Found: Null Island")
+    finder._input.value_input = "Null Isl"
+    assert not finder._result.visible
+    assert finder.value == ""  # not committed yet
+
+
 def test_place_finder_disabled():
     """Test that disabling the finder disables the name and the button."""
     finder = app_components.PlaceFinder(label="Place name")

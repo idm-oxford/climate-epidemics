@@ -712,6 +712,8 @@ class Controller(param.Parameterized):
         """
         if self.climate_download is not None:
             self.climate_download.close()
+        self.clim_plot_controller.close()
+        self.epi_plot_controller.close()
         self._task.close(self._cleanup_datasets)
 
     def _cleanup_datasets(self) -> None:
