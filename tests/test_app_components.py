@@ -210,3 +210,43 @@ def test_checklist_options():
     checklist.options = {"SSP3": "ssp3"}
     assert checklist.value == []
     assert not checklist._toggle.visible  # nothing to choose between
+
+
+@pytest.mark.parametrize(
+    "after,expected",
+    [
+        (["2000", "2001", "2002"], ""),
+        (["2000", "2001"], "Left out 2002, which the data do not fully cover."),
+        ([], "Left out 2000, 2001 and 2002, which the data do not fully cover."),
+    ],
+)
+def test_incomplete_periods_note(after, expected):
+    """Test naming the periods left out of averages."""
+    assert app_components.incomplete_periods_note(["2000", "2001", "2002"], after) == (
+        expected
+    )
+
+
+def test_incomplete_periods_note_many():
+    """Test that only the first few periods left out are named."""
+    years = [str(year) for year in range(2000, 2008)]
+    assert app_components.incomplete_periods_note(years, []) == (
+        "Left out 2000, 2001, 2002, 2003, 2004 and 3 more, which the data do not "
+        "fully cover."
+    )
+
+
+def test_explain_incomplete():
+    """Test that errors leaving out every period suggest what to do in the app."""
+    error = ValueError(
+        "The data do not fully cover any year, so no years are left after leaving "
+        "out incomplete years. Pass drop_incomplete=False to average over the time "
+        "steps in each year."
+    )
+    explained = app_components.explain_incomplete(error)
+    assert str(explained) == (
+        "The data do not fully cover any year. Choose a finer temporal resolution, "
+        "or data covering whole years."
+    )
+    other = ValueError("Something else")
+    assert app_components.explain_incomplete(other) is other

@@ -112,6 +112,30 @@ def _yearly(extra_dims=None):
     return xr.concat([first, later], dim="time", data_vars="minimal")
 
 
+def _monthly(extra_dims=None):
+    # Monthly data for two whole years (2000 and 2001), with time bounds rebuilt from
+    # the times.
+    first = generate_dataset(frequency="monthly", extra_dims=extra_dims)
+    first = first.sel(time="2000").drop_vars("time_bnds")
+    later = first.assign_coords(time=first.time + timedelta(days=365))
+    both = xr.concat([first, later], dim="time", data_vars="minimal")
+    return both.bounds.add_missing_bounds(axes="T")
+
+
+def _daily(days):
+    # Daily data of ones from 1 January 2000, e.g. for a whole month or year.
+    ds = generate_dataset(frequency="daily", random=False).isel(time=[0] * days)
+    time = ds.time.values[0].replace(month=1, day=1) + np.array(
+        [timedelta(days=day) for day in range(days)]
+    )
+    ds = ds.assign_coords(time=("time", time, ds.time.attrs))
+    ds["time_bnds"] = (
+        ("time", "bnds"),
+        np.stack([time - timedelta(hours=12), time + timedelta(hours=12)], axis=1),
+    )
+    return ds
+
+
 def _plot(ds, display=None, **settings):
     # Prepare and draw a plot as the app does.
     plotter = app_plotting._Plotter(ds, _settings(**settings))
@@ -234,7 +258,7 @@ class TestPlotter:
             '.climepi.sel_geo("SCG", lon=151.2247, lat=-33.8915)',
             '.sel(time=slice("2000", "2000"))',
             ".sel(realization=1)",
-            ".climepi.yearly_average()",
+            ".climepi.yearly_average(drop_incomplete=True)",
             ".compute()",
         ]
         expected = (
@@ -253,7 +277,7 @@ class TestPlotter:
 
     def test_prepare_monthly_average(self):
         """Test averaging daily data to monthly values."""
-        ds = generate_dataset(frequency="daily").isel(lat=[0], lon=[0])
+        ds = _daily(31).isel(lat=[0], lon=[0])
         plotter, output = _plot(
             ds, temporal_scope="monthly", year_range=(2000, 2000), location_string=""
         )
@@ -290,7 +314,12 @@ class TestPlotter:
     @pytest.mark.parametrize("frequency", ["yearly", "monthly"])
     def test_difference_between_years(self, frequency):
         """Test mapping the difference between two years, averaging if needed."""
-        ds = generate_dataset(frequency=frequency, extra_dims={"realization": 3})
+        dims = {"realization": 3}
+        ds = (
+            generate_dataset(extra_dims=dims)
+            if frequency == "yearly"
+            else _monthly(dims)
+        )
         plotter, output = _plot(
             ds,
             plot_type="map",
@@ -318,6 +347,40 @@ class TestPlotter:
                     temporal_scope="difference between years",
                     year_range=years,
                 )
+        if frequency == "monthly":
+            # The monthly fixture ends in March 2001, so 2001 cannot be compared.
+            with pytest.raises(ValueError, match="Left out 2001.*cover fully"):
+                _plot(
+                    generate_dataset(frequency="monthly"),
+                    plot_type="map",
+                    temporal_scope="difference between years",
+                    year_range=(2000, 2001),
+                )
+
+    def test_incomplete_periods_left_out(self):
+        """Test that years and months the data do not cover are left out, noted."""
+        ds = generate_dataset(frequency="monthly").climepi.sel_geo("SCG")
+        plotter, output = _plot(ds, location_string="", year_range=(2000, 2001))
+        assert plotter._ds.time.dt.year.values.tolist() == [2000]
+        assert output.view[1].object == (
+            "Left out 2001, which the data do not fully cover."
+        )
+        _check_code(ds, plotter, output)
+        # With a place found, both are noted.
+        _, output = _plot(
+            generate_dataset(frequency="monthly"), year_range=(2000, 2001)
+        )
+        assert output.view[1].object == (
+            "Location found: SCG<br>Left out 2001, which the data do not fully cover."
+        )
+        # Data covering no whole month or year are explained.
+        days = generate_dataset(frequency="daily").isel(lat=[0], lon=[0])
+        for scope, period in (("yearly", "year"), ("monthly", "month")):
+            with pytest.raises(
+                ValueError,
+                match=f"do not fully cover any {period}. Choose a finer temporal",
+            ):
+                _plot(days, temporal_scope=scope, year_range=(2000, 2000))
 
     def test_difference_without_time_bounds(self):
         """Test the difference between years for data without time bounds."""
@@ -446,7 +509,9 @@ class TestPlotter:
     @pytest.mark.parametrize("frequency", ["daily", "yearly"])
     def test_time_series_with_one_timestamp(self, frequency):
         """Plot a single annual point from either daily data or an annual result."""
-        ds = generate_dataset(frequency=frequency, random=False).isel(lat=[0], lon=[0])
+        ds = (
+            _daily(365) if frequency == "daily" else generate_dataset(random=False)
+        ).isel(lat=[0], lon=[0])
         plotter, output = _plot(ds, display={"y_min": 0}, year_range=(2000, 2000))
         plot = _shown(output)
         assert isinstance(plot, hv.Scatter)
@@ -831,7 +896,7 @@ class TestPlotter:
     )
     def test_recorded_code_reproduces_plots(self, plot_type, dims, settings):
         """Test that the recorded code reproduces the app's data and plot."""
-        ds = generate_dataset(frequency="monthly", extra_dims=dims)
+        ds = _monthly(dims)
         if plot_type != "map":
             ds = ds.climepi.sel_geo("Lords")
         plotter, output = _plot(

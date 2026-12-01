@@ -25,6 +25,8 @@ from climepi._ensemble_stats import (
 from climepi.app._components import (
     CONTROL_HELP,
     Checklist,
+    explain_incomplete,
+    incomplete_periods_note,
     PlaceFinder,
     StatusMessage,
     find_place,
@@ -230,6 +232,8 @@ class _Plotter:
         self._prepared = False
         # Full address found when a typed location is geocoded.
         self._address = ""
+        # Note on years or months left out of averages for being incomplete.
+        self._incomplete = ""
         # Dimensions with several values that are pooled or plotted separately, and
         # how internal variability is characterized.
         self._pooled: list[str] = []
@@ -295,10 +299,13 @@ class _Plotter:
         )
         _style_plot_widgets(pane.widget_box)
         view = cast(pn.viewable.Viewable, pane.layout)
+        notes = [self._incomplete] if self._incomplete else []
         if self._address:
             # Show the match so a user can check it is the intended place.
+            notes.insert(0, f"Location found: {self._address}")
+        if notes:
             caption = pn.pane.HTML(
-                f"Location found: {html.escape(self._address)}",
+                "<br>".join(html.escape(note) for note in notes),
                 margin=(8, 0, 0, 0),
                 styles=CONTROL_HELP,
                 sizing_mode="stretch_width",
@@ -362,19 +369,42 @@ class _Plotter:
         # Average to the temporal resolution plotted, or difference two years.
         temporal_scope = self._settings["temporal_scope"]
         base = self._scope["temporal"]
-        averages = {
-            "yearly": "climepi.yearly_average",
-            "monthly": "climepi.monthly_average",
-        }
         if temporal_scope == _DIFFERENCE:
             if base != "yearly":
-                self._call("climepi.yearly_average")
+                self._average_to("yearly")
+                if self._ds.sizes["time"] < 2:
+                    raise ValueError(
+                        f"{self._incomplete} Choose two years the data cover fully."
+                    )
             if "time_bnds" in self._ds:
                 self._call("drop_vars", "time_bnds")
             self._call("diff", "time")
             self._call("squeeze", "time", drop=True)
         elif temporal_scope != base:
-            self._call(averages[temporal_scope])
+            self._average_to(temporal_scope)
+
+    def _average_to(self, temporal_scope: str) -> None:
+        # Average to yearly or monthly values, leaving out years or months that the
+        # data do not fully cover, and note which.
+        method = {"yearly": "yearly_average", "monthly": "monthly_average"}
+        before = self._periods(temporal_scope)
+        try:
+            self._call(f"climepi.{method[temporal_scope]}", drop_incomplete=True)
+        except ValueError as exc:
+            raise explain_incomplete(exc) from exc
+        self._incomplete = incomplete_periods_note(
+            before, self._periods(temporal_scope)
+        )
+
+    def _periods(self, temporal_scope: str) -> set[str]:
+        # The years (e.g. "2001") or months (e.g. "2001-02") of the data.
+        time = self._ds.time.dt
+        if temporal_scope == "yearly":
+            return {str(year) for year in time.year.values}
+        return {
+            f"{year}-{month:02d}"
+            for year, month in zip(time.year.values, time.month.values, strict=True)
+        }
 
     def _group_ensemble(self) -> None:
         # Find which dimensions are pooled or plotted separately (maps show scenarios

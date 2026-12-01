@@ -111,11 +111,12 @@ def test_model_spec_label():
     "yearly,threshold,arguments",
     [
         (False, 0, ""),
-        (True, 0, ", return_yearly_portion_suitable=True"),
+        (True, 0, ", return_yearly_portion_suitable=True, drop_incomplete=True"),
         (
             True,
             0.5,
-            ", return_yearly_portion_suitable=True, suitability_threshold=0.5",
+            ", return_yearly_portion_suitable=True, suitability_threshold=0.5, "
+            "drop_incomplete=True",
         ),
     ],
 )
@@ -123,7 +124,7 @@ def test_epi_run(yearly, threshold, arguments):
     """Test the code running a model, with only the options that apply."""
     run = notebook.EpiRun(notebook.ModelSpec(example_name="m"), yearly, threshold)
     code = run.code().replace("\n", "").replace("    ", " ").replace(",)", ")")
-    code = code.replace("( ", "(")
+    code = code.replace("( ", "(").replace(", )", ")")
     assert code == (
         f"ds_suitability = ds_clim.climepi.run_epi_model(suitability_model{arguments})"
     )

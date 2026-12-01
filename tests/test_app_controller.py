@@ -5,7 +5,6 @@ import tempfile
 from unittest.mock import patch
 
 import dask
-import holoviews as hv
 import netCDF4  # noqa (avoids warning https://github.com/pydata/xarray/issues/7259)
 import numpy as np
 import panel as pn
@@ -140,12 +139,24 @@ def test_run_epi_model_func(mock_path_unlink, mock_compute_to_file_reopen):
         save_path=pathlib.Path("some/dir/ds_out.nc"),
     )
     xrt.assert_identical(
-        result, epi_model.run(ds_clim, return_yearly_portion_suitable=True)
+        result,
+        epi_model.run(
+            ds_clim, return_yearly_portion_suitable=True, drop_incomplete=True
+        ),
     )
     assert mock_compute_to_file_reopen.call_count == 2
     mock_path_unlink.assert_called_once_with(
         pathlib.Path("some/dir/ds_suitability.nc"), missing_ok=True
     )
+    # Data covering no whole year are explained for app users.
+    ds_days = generate_dataset(data_var="temperature", frequency="daily")
+    with pytest.raises(ValueError, match="Choose a finer temporal resolution"):
+        app_controller._run_epi_model_func(
+            ds_days,
+            epi_model,
+            return_yearly_portion_suitable=True,
+            save_path=pathlib.Path("some/dir/ds_out.nc"),
+        )
 
 
 def test_remove(tmp_path):
@@ -649,11 +660,18 @@ class TestController:
         assert controller.epi_model_status == "Model has not been run"
         controller.param.trigger("epi_model_run_initiator")
         assert controller.epi_model_ran
-        assert controller.epi_model_status == "Model run complete"
+        # The monthly data end in March 2001, so 2001 is left out.
+        assert (
+            controller.epi_model_status
+            == "Model run complete. Left out 2001, which the data do not fully cover."
+        )
         xrt.assert_allclose(
             controller._ds_epi,
             epi_model2.run(
-                ds, return_yearly_portion_suitable=True, suitability_threshold=0.5
+                ds,
+                return_yearly_portion_suitable=True,
+                suitability_threshold=0.5,
+                drop_incomplete=True,
             ),
         )
         assert (
@@ -681,11 +699,17 @@ class TestController:
         controller.epi_output_choice = "Suitable portion of each year"
         controller.param.trigger("epi_model_run_initiator")
         assert controller.epi_model_ran
-        assert controller.epi_model_status == "Model run complete"
+        assert (
+            controller.epi_model_status
+            == "Model run complete. Left out 2001, which the data do not fully cover."
+        )
         xrt.assert_allclose(
             controller._ds_epi,
             epi_model1.run(
-                ds, return_yearly_portion_suitable=True, suitability_threshold=0
+                ds,
+                return_yearly_portion_suitable=True,
+                suitability_threshold=0,
+                drop_incomplete=True,
             ),
         )
 
@@ -1056,7 +1080,7 @@ class TestController:
         # Generate plots using dataset from temp file to ensure this doesn't interfere
         # with cleanup
         controller.epi_plot_controller.param.trigger("plot_initiator")
-        assert isinstance(controller.epi_plot_controller.view[0][1].object, hv.Overlay)
+        assert controller.epi_plot_controller.plot_generated
 
         assert controller._ds_epi is not None
         assert controller._ds_epi_path.exists()

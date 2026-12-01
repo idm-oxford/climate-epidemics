@@ -1,5 +1,6 @@
 """Unit tests for the _server module of the app subpackage."""
 
+import re
 import signal
 import socket
 import sys
@@ -247,7 +248,7 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
             expect(page.get_by_text("Running model...", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Load data")).to_be_disabled()
             controls["model"].set()
-            expect(page.get_by_text("Model run complete", exact=True)).to_be_visible()
+            expect(page.get_by_text(re.compile("^Model run complete"))).to_be_visible()
 
             page.get_by_text("Suitability projections", exact=True).click()
             expect(

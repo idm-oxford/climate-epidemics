@@ -186,6 +186,8 @@ class EpiRun:
             kwargs["return_yearly_portion_suitable"] = True
             if self.suitability_threshold:
                 kwargs["suitability_threshold"] = self.suitability_threshold
+            # As in the app, years the data do not fully cover are left out.
+            kwargs["drop_incomplete"] = True
         call = Call("climepi.run_epi_model", (Expression("suitability_model"),), kwargs)
         return assignment("ds_suitability", "ds_clim", call)
 

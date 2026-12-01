@@ -25,6 +25,8 @@ from climepi.app._components import (
     StatusMessage,
     control_section,
     example_label,
+    explain_incomplete,
+    incomplete_periods_note,
     linkify,
     parameter_controls,
     source_divider,
@@ -100,9 +102,12 @@ def _run_epi_model_func(
     save_path_suitability = save_path.with_name("ds_suitability.nc")
     try:
         with _compute_to_file_reopen(ds_suitability, save_path_suitability) as ds:
-            ds_portion_suitable = ds.climepi.yearly_portion_suitable(
-                suitability_threshold=suitability_threshold
-            )
+            try:
+                ds_portion_suitable = ds.climepi.yearly_portion_suitable(
+                    suitability_threshold=suitability_threshold, drop_incomplete=True
+                )
+            except ValueError as exc:
+                raise explain_incomplete(exc) from exc
             return _compute_to_file_reopen(ds_portion_suitable, save_path)
     finally:
         _remove(save_path_suitability)
@@ -556,7 +561,17 @@ class Controller(param.Parameterized):
             self._ds_epi = ds_epi
             self._ds_epi_path = save_path
             self._epi_run = run
-            self.epi_model_status = "Model run complete"
+            years = [str(year) for year in np.unique(ds_clim.time.dt.year.values)]
+            note = (
+                incomplete_periods_note(
+                    years, [str(year) for year in ds_epi.time.dt.year.values]
+                )
+                if run.return_yearly_portion_suitable
+                else ""
+            )
+            self.epi_model_status = (
+                f"Model run complete. {note}" if note else "Model run complete"
+            )
             self.epi_model_ran = True
 
         def fail(exc: Exception) -> None:

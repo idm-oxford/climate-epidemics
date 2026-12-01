@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urlparse
 
@@ -16,6 +16,8 @@ from panel.widgets.base import CompositeWidget
 from climepi._geocoding import geocode
 
 _LOGGER = logging.getLogger(__name__)
+# Notes on incomplete periods left out name this many of them.
+_MAX_LISTED_PERIODS = 5
 
 HEADING_CSS = """
     h2 {
@@ -277,6 +279,56 @@ def control_section(title: str, *controls: Any, **layout: Any) -> pn.Column:
         pn.pane.HTML(f"<h2>{title}</h2>", margin=0, stylesheets=[HEADING_CSS]),
         *controls,
         **(defaults | layout),
+    )
+
+
+def incomplete_periods_note(before: Iterable[str], after: Iterable[str]) -> str:
+    """
+    Say which periods were left out of averages because the data do not cover them.
+
+    Parameters
+    ----------
+    before : iterable of str
+        The periods in the data (e.g. years), as they should be named.
+    after : iterable of str
+        The periods left after leaving out incomplete ones.
+
+    Returns
+    -------
+    str
+        A note naming the periods left out, or an empty string if there are none.
+    """
+    left_out = sorted(set(before) - set(after))
+    if not left_out:
+        return ""
+    if len(left_out) > _MAX_LISTED_PERIODS:
+        more = len(left_out) - _MAX_LISTED_PERIODS
+        left_out = [*left_out[:_MAX_LISTED_PERIODS], f"{more} more"]
+    listed = ", ".join(left_out[:-1]) + " and " if len(left_out) > 1 else ""
+    return f"Left out {listed}{left_out[-1]}, which the data do not fully cover."
+
+
+def explain_incomplete(exc: ValueError) -> ValueError:
+    """
+    Explain, for app users, that no complete period was left to average over.
+
+    Parameters
+    ----------
+    exc : ValueError
+        The error raised by an average leaving out incomplete periods.
+
+    Returns
+    -------
+    ValueError
+        An error suggesting a finer resolution, or the given error if it has another
+        cause.
+    """
+    message = str(exc)
+    if "drop_incomplete" not in message:
+        return exc
+    return ValueError(
+        message.split(", so", 1)[0] + ". Choose a finer temporal resolution, or "
+        "data covering whole years."
     )
 
 
