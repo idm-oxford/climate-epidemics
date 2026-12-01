@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from climepi.app._code import Call, PlotRecipe, PlotRecord
+from climepi.app._code import Call, Format, Loop, PlotRecipe, PlotRecord, Variable
 
 
 @pytest.mark.parametrize(
@@ -209,3 +209,74 @@ def test_plot_record_code():
     assert PlotRecord((), PlotRecipe([[Call("f")]])).code("ds", "x") == (
         "plot = ds.f()\nplot"
     )
+
+
+def test_plot_recipe_loop():
+    """Test drawing layers for each group in a loop, and writing the loop as code."""
+    ds = xr.Dataset(
+        {"temperature": (("scenario", "time"), np.arange(6.0).reshape(2, 3))},
+        coords={"scenario": ["low", "a much longer scenario name"], "time": [1, 2, 3]},
+    )
+    loop = Loop(
+        ["scenario", "line_dash"],
+        [("low", "solid"), ("a much longer scenario name", "dashed")],
+        [
+            Call("sel", kwargs={"scenario": Variable("scenario")}),
+            Call("isel", kwargs={"time": Call("time.isin", ([1, 2],))}),
+        ],
+        [
+            [
+                Call(
+                    "hvplot.line",
+                    kwargs={
+                        "x": "time",
+                        "label": Format("Mean ({scenario})"),
+                        "line_dash": Variable("line_dash"),
+                        "hover_cols": [Variable("scenario")],
+                    },
+                )
+            ]
+        ],
+    )
+    recipe = PlotRecipe([], loop=loop)
+    assert recipe.packages == ("import holoviews as hv",)
+    code = recipe.code("ds", "plot")
+    # A long list of groups is written one group per line.
+    assert code[:5] == [
+        "plot = hv.Overlay()",
+        "for scenario, line_dash in [\n"
+        '    ("low", "solid"),\n'
+        '    ("a much longer scenario name", "dashed"),\n'
+        "]:",
+        "    ds_group = ds.sel(scenario=scenario).isel(time=ds.time.isin([1, 2]))",
+        "    plot *= ds_group.hvplot.line(\n"
+        '        x="time",\n'
+        '        label=f"Mean ({scenario})",\n'
+        "        line_dash=line_dash,\n"
+        "        hover_cols=[scenario],\n"
+        "    )",
+        "plot",
+    ]
+    import hvplot.xarray  # noqa
+
+    plot = recipe.apply(ds)
+    namespace = {"ds": ds}
+    exec("import holoviews as hv\n" + "\n".join(code), namespace)
+    assert [curve.label for curve in plot] == [
+        "Mean (low)",
+        "Mean (a much longer scenario name)",
+    ]
+    assert [curve.label for curve in namespace["plot"]] == [
+        curve.label for curve in plot
+    ]
+    # Layers drawn before the loop start the plot instead of an empty overlay.
+    first = [
+        Call("isel", kwargs={"scenario": 0}),
+        Call("hvplot.line", kwargs={"x": "time", "label": "All"}),
+    ]
+    recipe = PlotRecipe([first], loop=loop)
+    assert recipe.packages == ()
+    assert recipe.code("ds", "plot")[0].startswith(
+        "plot = ds.isel(scenario=0).hvplot.line("
+    )
+    assert [curve.label for curve in recipe.apply(ds)][0] == "All"

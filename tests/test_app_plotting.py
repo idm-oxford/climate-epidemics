@@ -18,6 +18,7 @@ from geopy.location import Location
 import climepi  # noqa
 import climepi.app._plotting as app_plotting
 from climepi.app._background import SessionTask
+from climepi.app._code import Format, Variable
 from climepi.app._components import format_point
 from climepi.testing.fixtures import generate_dataset
 
@@ -89,6 +90,7 @@ def _settings(**overrides):
 def _display(**overrides):
     # Display options, with the defaults of the climate data tab.
     return {
+        "group_colors": app_plotting._BY_SOURCE,
         "color_range": app_plotting._AUTOMATIC,
         "color_min": None,
         "color_max": None,
@@ -136,7 +138,8 @@ def _map_values(plot):
 def _check_code(ds, plotter, output):
     # Run the recorded code, checking it gives the app's data and plot.
     namespace = {"ds": ds}
-    exec(output.record.code("ds", "ds_plot"), namespace)
+    imports = "\n".join(output.record.packages)
+    exec(imports + "\n" + output.record.code("ds", "ds_plot"), namespace)
     xrt.assert_identical(namespace["ds_plot"], plotter._ds)
     plot, shown = namespace["plot"], _shown(output)
     if plotter.plot_type == "map":
@@ -514,7 +517,7 @@ class TestPlotter:
         assert stats[0].kwargs["uncertainty_level"] == 50
 
     def test_time_series_line_styles(self):
-        """Test that a few separate groups have their own line styles and labels."""
+        """Test that a few separate groups are drawn in a loop, by line style."""
         ds = _yearly({"scenario": ["ssp1", "ssp2"], "realization": 3})
         ds = ds.climepi.sel_geo("SCG")
         plotter, output = _plot(
@@ -523,46 +526,97 @@ class TestPlotter:
             location_string="",
             scenario_mode=SEPARATE,
         )
-        layers = output.record.recipe.layers
-        assert len(layers) == 4
-        band, trajectory = layers[2][-1], layers[3][-1]
-        assert band.kwargs["kwargs_baseline"] == {
-            "label": "Mean (ssp2)",
-            "line_dash": "dashed",
-        }
-        assert trajectory.kwargs == {
-            "label": "Example trajectory (ssp2)",
-            "line_dash": "dashed",
-            "color": "#1759a6",
-        }
-        assert layers[3][-2].args == ({"realization": "example realization"},)
-        assert [call.kwargs for call in output.record.recipe.post] == [
-            {"legend_position": "top_left", "title": "SCG", "ylim": (0, 2)}
-        ]
+        recipe = output.record.recipe
+        assert recipe.layers == []
+        assert output.record.packages == ("import holoviews as hv",)
+        assert "\n".join(recipe.code("ds_plot")) == (
+            "plot = hv.Overlay()\n"
+            'for scenario, line_dash in [("ssp1", "solid"), ("ssp2", "dashed")]:\n'
+            "    ds_group = ds_plot.sel(scenario=scenario)\n"
+            "    plot *= ds_group.climepi.plot_uncertainty_interval_decomposition(\n"
+            '        internal_variability_method="direct",\n'
+            '        kwargs_baseline={"label": f"Mean ({scenario})", '
+            '"line_dash": line_dash},\n'
+            "    )\n"
+            '    plot *= ds_group.rename({"realization": "example realization"})'
+            ".climepi.plot_time_series(\n"
+            '        label=f"Example trajectory ({scenario})",\n'
+            '        color="#1759a6",\n'
+            "        line_dash=line_dash,\n"
+            "    )\n"
+            'plot = plot.opts(legend_position="top_left", title="SCG", ylim=(0, 2))\n'
+            "plot"
+        )
+        assert _labels(_shown(output)) >= {"Mean (ssp1)", "Example trajectory (ssp2)"}
         _check_code(ds, plotter, output)
+
+    def test_time_series_group_colors(self):
+        """Test coloring each separate group, with its band, in its own color."""
+        ds = _yearly({"scenario": ["ssp1", "ssp2"], "realization": 3})
+        ds = ds.climepi.sel_geo("SCG")
+        plotter, output = _plot(
+            ds,
+            display={"group_colors": app_plotting._BY_GROUP},
+            location_string="",
+            scenario_mode=SEPARATE,
+        )
+        loop = output.record.recipe.loop
+        assert loop.names == ["scenario", "color"]
+        assert loop.values == [("ssp1", "#1f77b4"), ("ssp2", "#ff7f0e")]
+        band, trajectory = loop.layers[0][-1], loop.layers[1][-1]
+        assert band.kwargs["color"] == Variable("color")
+        assert band.kwargs["label"] == Format("Uncertainty interval ({scenario})")
+        assert trajectory.kwargs["line_dash"] == "dashed"
+        assert "Uncertainty interval (ssp2)" in _labels(_shown(output))
+        _check_code(ds, plotter, output)
+        # Lines of a few groups, with nothing pooled, are colored too.
+        single = ds.isel(realization=[0, 1])
+        plotter, output = _plot(
+            single,
+            display={"group_colors": app_plotting._BY_GROUP},
+            location_string="",
+            scenario_mode=SEPARATE,
+            realization_mode=SEPARATE,
+        )
+        loop = output.record.recipe.loop
+        assert loop.names == ["scenario", "realization", "color"]
+        assert loop.layers[0][-1].kwargs == {
+            "label": Format("{scenario}, {realization}"),
+            "color": Variable("color"),
+        }
+        _check_code(single, plotter, output)
 
     def test_time_series_many_groups(self):
         """Test that many separate groups are drawn alike, without their own labels."""
         ds = _yearly({"scenario": 2, "realization": 5}).climepi.sel_geo("SCG")
         plotter, output = _plot(ds, location_string="", realization_mode=SEPARATE)
-        layers = output.record.recipe.layers
-        assert len(layers) == 10
-        assert all(
-            layer[-1].kwargs["kwargs_baseline"]
-            == {"label": "Mean", "line_dash": "solid"}
-            for layer in layers[::2]
-        )
-        assert {layer[-1].kwargs["label"] for layer in layers[1::2]} == {
-            "Example trajectory"
-        }
+        loop = output.record.recipe.loop
+        assert loop.names == ["realization"]  # scenarios are pooled
+        assert len(loop.values) == 5
+        band, trajectory = loop.layers[0][-1], loop.layers[1][-1]
+        assert band.kwargs["kwargs_baseline"] == {"label": "Mean", "line_dash": "solid"}
+        assert trajectory.kwargs["label"] == "Example trajectory"
+        _check_code(ds, plotter, output)
         # With nothing pooled, one call draws all the lines.
         single = ds.sel(scenario=0)
         plotter, output = _plot(single, location_string="", realization_mode=SEPARATE)
         assert [layer[-1].kwargs for layer in output.record.recipe.layers] == [
-            {"by": ["realization"], "color": "#1759a6", "legend": False}
+            {"by": ["realization"], "legend": False, "color": "#1759a6"}
         ]
         assert isinstance(_shown(output), hv.NdOverlay)
         _check_code(single, plotter, output)
+        # Colored by group, they take repeating colors.
+        many = _yearly({"realization": 12}).climepi.sel_geo("SCG")
+        plotter, output = _plot(
+            many,
+            display={"group_colors": app_plotting._BY_GROUP},
+            location_string="",
+            realization_mode=SEPARATE,
+        )
+        assert [layer[-1].kwargs for layer in output.record.recipe.layers] == [
+            {"by": ["realization"], "legend": False}
+        ]
+        _check_code(many, plotter, output)
 
     def test_variance_decomposition(self):
         """Test variance decomposition plots, and the selections they need."""

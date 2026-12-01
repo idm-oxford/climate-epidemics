@@ -16,7 +16,7 @@ from panel.layout.base import ListLike
 from climepi._core import ClimEpiDatasetAccessor  # noqa
 from climepi._xcdat import _infer_freq
 from climepi.app._background import SessionTask
-from climepi.app._code import Call, PlotRecipe, PlotRecord
+from climepi.app._code import Call, Format, Loop, PlotRecipe, PlotRecord, Variable
 from climepi._ensemble_stats import (
     _DEFAULT_POLYFIT_DEG,
     _resolve_internal_variability_method,
@@ -51,6 +51,22 @@ _DIFFERENCE = "difference between years"
 # Groups plotted separately are told apart by line style if there are this few.
 _LINE_STYLES = ("solid", "dashed", "dotted", "dashdot")
 _TRAJECTORY_COLOR = "#1759a6"
+# Separately plotted groups are colored by the uncertainty source of each band (with
+# line styles telling a few groups apart), or each in its own color.
+_BY_SOURCE = "source"
+_BY_GROUP = "group"
+_GROUP_COLORS = (
+    "#1f77b4",
+    "#ff7f0e",
+    "#2ca02c",
+    "#d62728",
+    "#9467bd",
+    "#8c564b",
+    "#e377c2",
+    "#7f7f7f",
+    "#bcbd22",
+    "#17becf",
+)
 _TIME_AXIS = {"responsive": True, "height": 340}
 # Maps keep their aspect ratio, so they are sized by the height of the map itself.
 _MAP_SIZE = {"frame_height": 340}
@@ -90,6 +106,7 @@ _SETTINGS = (
     "fit_trend",
 )
 _DISPLAY_OPTIONS = (
+    "group_colors",
     "color_range",
     "color_min",
     "color_max",
@@ -439,95 +456,148 @@ class _Plotter:
                 display_kwargs={**_TIME_AXIS, **marker, "xlim": xlim},
             )
             return PlotRecipe([[plot]], post=post)
+        by_group = display["group_colors"] == _BY_GROUP
+        looks = _GROUP_COLORS if by_group else _LINE_STYLES
         groups = self._groups()
-        few = len(groups) <= len(_LINE_STYLES)
+        # A few separate groups are told apart by line style or color, and many are
+        # drawn alike (or in repeating colors), without a legend entry each.
+        few = len(groups) <= len(looks)
         if not self._pooled and self._method == "direct":
-            if self._separate and not few:
-                # Draw many lines identically, without a legend entry each.
-                lines = {
-                    "by": self._separate,
-                    "color": _TRAJECTORY_COLOR,
-                    "legend": False,
-                }
+            if not self._separate:
+                plot = Call("climepi.plot_time_series", display_kwargs=_TIME_AXIS)
+                return PlotRecipe([[plot]], post=post)
+            if not few:
+                lines = {"by": self._separate, "legend": False}
+                if not by_group:
+                    lines["color"] = _TRAJECTORY_COLOR
                 plot = Call(
                     "climepi.plot_time_series", kwargs=lines, display_kwargs=_TIME_AXIS
                 )
                 return PlotRecipe([[plot]], post=post)
-            if not self._separate:
-                plot = Call("climepi.plot_time_series", display_kwargs=_TIME_AXIS)
-                return PlotRecipe([[plot]], post=post)
+            line = {
+                "label": self._group_label(""),
+                "color": _TRAJECTORY_COLOR,
+                **self._group_look(by_group),
+            }
+            loop = self._group_loop(
+                groups,
+                by_group,
+                few,
+                [
+                    [
+                        Call(
+                            "climepi.plot_time_series",
+                            kwargs=line,
+                            display_kwargs=_TIME_AXIS,
+                        )
+                    ]
+                ],
+            )
+            return PlotRecipe(
+                [], post=self._time_series_options(display, True), loop=loop
+            )
+        band: dict[str, Any] = {
+            "internal_variability_method": self._method,
+            **self._uncertainty_level(),
+        }
+        trajectory: dict[str, Any] = {
+            "label": "Example trajectory",
+            "color": _TRAJECTORY_COLOR,
+        }
+        examples = {dim: f"example {dim}" for dim in self._pooled}
+        rename = [Call("rename", (examples,))] if examples else []
+        band_display = {**_TIME_AXIS, "kwargs_baseline": _TIME_AXIS}
+        if not self._separate:
             layers = [
                 [
-                    *self._select_group(group),
-                    Call(
-                        "climepi.plot_time_series",
-                        kwargs={
-                            **self._group_style(group, style),
-                            "color": _TRAJECTORY_COLOR,
-                        },
-                        display_kwargs=_TIME_AXIS,
-                    ),
-                ]
-                for group, style in zip(groups, _LINE_STYLES, strict=False)
-            ]
-            return PlotRecipe(layers, post=self._time_series_options(display, True))
-        layers = []
-        examples = {dim: f"example {dim}" for dim in self._pooled}
-        for index, group in enumerate(groups):
-            style = _LINE_STYLES[index] if few else "solid"
-            selection = self._select_group(group)
-            baseline = self._group_style(group, style, "Mean", few) if group else {}
-            band = {
-                "internal_variability_method": self._method,
-                **self._uncertainty_level(),
-            }
-            if baseline:
-                band["kwargs_baseline"] = baseline
-            layers.append(
-                [
-                    *selection,
                     Call(
                         "climepi.plot_uncertainty_interval_decomposition",
                         kwargs=band,
-                        display_kwargs={**_TIME_AXIS, "kwargs_baseline": _TIME_AXIS},
-                    ),
-                ]
-            )
-            trajectory = {"label": "Example trajectory", "color": _TRAJECTORY_COLOR}
-            if group:
-                trajectory = {
-                    **self._group_style(group, style, "Example trajectory", few),
-                    "color": _TRAJECTORY_COLOR,
-                }
-            rename = [Call("rename", (examples,))] if examples else []
-            layers.append(
+                        display_kwargs=band_display,
+                    )
+                ],
                 [
-                    *selection,
                     *rename,
                     Call(
                         "climepi.plot_time_series",
                         kwargs=trajectory,
                         display_kwargs=_TIME_AXIS,
                     ),
-                ]
+                ],
+            ]
+            return PlotRecipe(layers, post=self._time_series_options(display, True))
+        look = self._group_look(by_group, few)
+        band["kwargs_baseline"] = {"label": self._group_label("Mean", few), **look}
+        trajectory = {
+            "label": self._group_label("Example trajectory", few),
+            "color": _TRAJECTORY_COLOR,
+            **look,
+        }
+        if by_group:
+            # Each group's interval in its own color, with its lines.
+            band.update(
+                label=self._group_label("Uncertainty interval", few),
+                color=look["color"],
+                alpha=0.25,
             )
-        return PlotRecipe(layers, post=self._time_series_options(display, True))
+            trajectory.update(line_dash="dashed")
+        layers = [
+            [
+                Call(
+                    "climepi.plot_uncertainty_interval_decomposition",
+                    kwargs=band,
+                    display_kwargs=band_display,
+                )
+            ],
+            [
+                *rename,
+                Call(
+                    "climepi.plot_time_series",
+                    kwargs=trajectory,
+                    display_kwargs=_TIME_AXIS,
+                ),
+            ],
+        ]
+        loop = self._group_loop(groups, by_group, few, layers)
+        return PlotRecipe([], post=self._time_series_options(display, True), loop=loop)
+
+    def _group_label(self, name: str, labeled: bool = True) -> Any:
+        # The legend label of a separately plotted group's line or band, naming the
+        # group's values. Many groups share one label, which the legend shows once.
+        if not labeled:
+            return name
+        values = ", ".join(f"{{{dim}}}" for dim in self._separate)
+        return Format(f"{name} ({values})" if name else values)
 
     @staticmethod
-    def _select_group(group: dict[str, Any]) -> list[Call]:
-        # Select one group of the dimensions plotted separately.
-        return [Call("sel", kwargs=group)] if group else []
+    def _group_look(by_group: bool, few: bool = True) -> dict[str, Any]:
+        # How a separately plotted group's lines are told apart: by color, or by line
+        # style if there are few groups.
+        if by_group:
+            return {"color": Variable("color")}
+        return {"line_dash": Variable("line_dash") if few else "solid"}
 
-    @staticmethod
-    def _group_style(
-        group: dict[str, Any], style: str, name: str = "", labeled: bool = True
-    ) -> dict[str, Any]:
-        # Line style and legend label of a separately plotted group's line. Many
-        # groups share one label, which the legend shows once.
-        label = ", ".join(str(value) for value in group.values())
-        if name:
-            label = f"{name} ({label})" if labeled else name
-        return {"label": label, "line_dash": style}
+    def _group_loop(
+        self,
+        groups: list[dict[str, Any]],
+        by_group: bool,
+        few: bool,
+        layers: list[list[Call]],
+    ) -> Loop:
+        # Draw layers for each group plotted separately, with the group's line style
+        # or color.
+        names = list(self._separate)
+        values = [list(group.values()) for group in groups]
+        if by_group:
+            names.append("color")
+            for index, group_values in enumerate(values):
+                group_values.append(_GROUP_COLORS[index % len(_GROUP_COLORS)])
+        elif few:
+            names.append("line_dash")
+            for group_values, style in zip(values, _LINE_STYLES, strict=False):
+                group_values.append(style)
+        select = Call("sel", kwargs={dim: Variable(dim) for dim in self._separate})
+        return Loop(names, [tuple(group) for group in values], [select], layers)
 
     def _map_recipe(self, display: dict[str, Any]) -> PlotRecipe:
         # Draw a map with the color range, colormap and masks chosen.
@@ -680,6 +750,14 @@ class _PlotController(param.Parameterized):
     plot_generating = param.Boolean(default=False, precedence=-1)
     plot_status = param.String(default="Plot not yet generated", precedence=1)
     # Display options, applied to the plot shown without generating it again.
+    group_colors = param.ObjectSelector(
+        default=_BY_SOURCE,
+        objects={
+            "Uncertainty source": _BY_SOURCE,
+            "Group plotted separately": _BY_GROUP,
+        },
+        precedence=1,
+    )
     color_range = param.ObjectSelector(
         default=_AUTOMATIC, objects=[_AUTOMATIC, _FULL, _CUSTOM], precedence=1
     )
@@ -736,6 +814,12 @@ class _PlotController(param.Parameterized):
                 parameter_controls(
                     self,
                     {
+                        "group_colors": {
+                            "label": "Color by",
+                            "description": "Color each band by its source of "
+                            "uncertainty, telling a few groups apart by line style, or "
+                            "color each group plotted separately (e.g. each scenario).",
+                        },
                         "color_range": {
                             "label": "Color range",
                             "description": "Automatic covers most values (the 2nd to 98th "
@@ -1076,6 +1160,10 @@ class _PlotController(param.Parameterized):
             self.param[name].precedence = 1 if custom else -1
         for name in ("y_min", "y_max"):
             self.param[name].precedence = 1 if shown == "time series" else -1
+        groups = shown == "time series" and bool(
+            self._plotter and self._plotter._separate
+        )
+        self.param.group_colors.precedence = 1 if groups else -1
         self.display_controls.visible = shown in ("map", "time series")
 
     @param.depends("plot_type", watch=True)

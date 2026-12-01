@@ -10,7 +10,7 @@ import climepi  # noqa
 import climepi.app._controller as app_controller
 from climepi import epimod
 from climepi.app import _notebook as notebook
-from climepi.app._code import Call, PlotRecipe, PlotRecord
+from climepi.app._code import Call, Loop, PlotRecipe, PlotRecord
 from climepi.app._local_files import CsvSource
 from climepi.testing.fixtures import generate_dataset
 
@@ -178,7 +178,9 @@ def test_session_notebook_steps():
 def test_imports_for_local_files():
     """Test that notebooks import the packages their data sources use."""
     source = CsvSource("series.csv", {"date": "time", "temperature": "temperature"})
-    assert notebook._imports(source).splitlines() == [
+    plot = PlotRecord((), PlotRecipe([], loop=Loop(["x"], [(1,)], [], [])))
+    assert notebook._imports(source, [plot]).splitlines() == [
+        "import holoviews as hv",
         "import pandas as pd",
         "import xarray as xr",
         "",

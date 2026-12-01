@@ -26,10 +26,38 @@ class Expression:
     code: str
 
 
+@dataclass(frozen=True)
+class Variable:
+    """
+    A loop variable, written by its name and replaced by its value in each loop.
+
+    Parameters
+    ----------
+    name : str
+        The variable's name.
+    """
+
+    name: str
+
+
+@dataclass(frozen=True)
+class Format:
+    """
+    Text with loop variables in braces, written as an f-string.
+
+    Parameters
+    ----------
+    template : str
+        The text, e.g. "Mean ({scenario})".
+    """
+
+    template: str
+
+
 def _literal(value: Any) -> Any:
     # Convert a value to one that can be written as Python code, so that the code
     # rebuilds the value exactly.
-    if isinstance(value, (Call, Expression)):
+    if isinstance(value, (Call, Expression, Variable, Format)):
         return value
     if isinstance(value, np.generic):
         value = value.item()
@@ -56,6 +84,10 @@ def _value_code(value: Any, receiver: str) -> str:
         return receiver + value.code(receiver)
     if isinstance(value, Expression):
         return value.code
+    if isinstance(value, Variable):
+        return value.name
+    if isinstance(value, Format):
+        return "f" + _value_code(value.template, receiver)
     if isinstance(value, str):
         text = repr(value)
         if text.startswith("'") and '"' not in value:
@@ -93,6 +125,21 @@ def literal_code(value: Any) -> str:
         The code, e.g. ``["ssp245", "sai15"]``.
     """
     return _value_code(_literal(value), "")
+
+
+def _bind(value: Any, values: Mapping[str, Any]) -> Any:
+    # Replace the loop variables in a value by their values.
+    if isinstance(value, Variable):
+        return values[value.name]
+    if isinstance(value, Format):
+        return value.template.format(**values)
+    if isinstance(value, Call):
+        return value.bind(values)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_bind(item, values) for item in value)
+    if isinstance(value, dict):
+        return {key: _bind(item, values) for key, item in value.items()}
+    return value
 
 
 def _resolve(value: Any, obj: Any) -> Any:
@@ -159,6 +206,16 @@ class Call:
                 kwargs.setdefault(key, value)
         return method(*_resolve(self.args, obj), **kwargs)
 
+    def bind(self, values: Mapping[str, Any]) -> "Call":
+        """Return the call with its loop variables replaced by the given values."""
+        return Call(
+            self.method,
+            _bind(self.args, values),
+            _bind(dict(self.kwargs), values),
+            self.display_kwargs,
+            self.call,
+        )
+
     def code(self, receiver: str = "") -> str:
         """
         Write the call as code, following the code for the object it is called on.
@@ -187,10 +244,12 @@ class Call:
         ]
 
 
-def _statement(target: str, operator: str, receiver: str, calls: Sequence[Call]) -> str:
+def _statement(
+    target: str, operator: str, receiver: str, calls: Sequence[Call], indent: str = ""
+) -> str:
     # Write an assignment of calls chained on an object, with the last call's
     # arguments one per line if the line is long.
-    line = f"{target} {operator} {receiver}" + "".join(
+    line = f"{indent}{target} {operator} {receiver}" + "".join(
         call.code(receiver) for call in calls
     )
     # Indexing and calls without arguments are not wrapped.
@@ -198,8 +257,8 @@ def _statement(target: str, operator: str, receiver: str, calls: Sequence[Call])
     if len(line) <= _LINE_LENGTH or not arguments or calls[-1].method == "__getitem__":
         return line
     head = receiver + "".join(call.code(receiver) for call in calls[:-1])
-    body = "".join(f"{_INDENT}{argument},\n" for argument in arguments)
-    return f"{target} {operator} {head}.{calls[-1].method}(\n{body})"
+    body = "".join(f"{indent}{_INDENT}{argument},\n" for argument in arguments)
+    return f"{indent}{target} {operator} {head}.{calls[-1].method}(\n{body}{indent})"
 
 
 def assignment(target: str, receiver: str, call: Call) -> str:
@@ -224,6 +283,70 @@ def assignment(target: str, receiver: str, call: Call) -> str:
 
 
 @dataclass(frozen=True)
+class Loop:
+    """
+    Layers of a plot drawn once for each group of the data, in a loop.
+
+    Parameters
+    ----------
+    names : sequence of str
+        Names of the loop variables (e.g. the dimensions selected, and a line style).
+    values : sequence of tuples
+        The variables' values in each pass of the loop.
+    select : sequence of Call
+        Calls selecting a group's data from the dataset, using the loop variables.
+    layers : sequence of sequences of Call
+        Chains of calls on the group's data, each drawing part of the plot.
+    """
+
+    names: Sequence[str]
+    values: Sequence[tuple[Any, ...]]
+    select: Sequence[Call]
+    layers: Sequence[Sequence[Call]]
+
+    def __post_init__(self) -> None:
+        # Store values as code-compatible values, and fail early for others.
+        object.__setattr__(
+            self,
+            "values",
+            [tuple(_literal(value) for value in group) for group in self.values],
+        )
+
+    def parts(self, ds: Any) -> list[Any]:
+        """Draw each layer for each group of a dataset."""
+        parts = []
+        for group in self.values:
+            values = dict(zip(self.names, group, strict=True))
+            selected = ds
+            for call in self.select:
+                selected = call.bind(values).apply(selected)
+            for layer in self.layers:
+                part = selected
+                for call in layer:
+                    part = call.bind(values).apply(part)
+                parts.append(part)
+        return parts
+
+    def code(self, source: str, target: str) -> list[str]:
+        """Write the loop, overlaying each group's layers on the plot variable."""
+        names = ", ".join(self.names)
+        groups = [
+            literal_code(group[0] if len(group) == 1 else group)
+            for group in self.values
+        ]
+        header = f"for {names} in [{', '.join(groups)}]:"
+        if len(header) > _LINE_LENGTH:
+            items = "".join(f"{_INDENT}{group},\n" for group in groups)
+            header = f"for {names} in [\n{items}]:"
+        lines = [header, _statement("ds_group", "=", source, self.select, _INDENT)]
+        lines += [
+            _statement(target, "*=", "ds_group", layer, _INDENT)
+            for layer in self.layers
+        ]
+        return lines
+
+
+@dataclass(frozen=True)
 class PlotRecipe:
     """
     The calls that draw a plot from a dataset.
@@ -236,19 +359,35 @@ class PlotRecipe:
         Whether layers are overlaid ("*") or placed side by side ("+").
     post : sequence of Call, optional
         Calls on the combined plot (e.g. to set options).
+    loop : Loop, optional
+        Layers drawn for each group of the data, overlaid on any other layers (or on
+        an empty overlay).
     """
 
     layers: Sequence[Sequence[Call]]
     combine: Literal["*", "+"] = "*"
     post: Sequence[Call] = ()
+    loop: Loop | None = None
+
+    @property
+    def packages(self) -> tuple[str, ...]:
+        """Return import statements for packages the code uses other than climepi."""
+        return ("import holoviews as hv",) if self.loop and not self.layers else ()
 
     def apply(self, ds: Any) -> Any:
         """Draw the plot from a dataset."""
-        plot = None
+        import holoviews as hv
+
+        plot = hv.Overlay() if self.loop and not self.layers else None
+        parts = []
         for layer in self.layers:
             part = ds
             for call in layer:
                 part = call.apply(part)
+            parts.append(part)
+        if self.loop:
+            parts += self.loop.parts(ds)
+        for part in parts:
             if plot is None:
                 plot = part
             else:
@@ -278,6 +417,10 @@ class PlotRecipe:
         for index, layer in enumerate(self.layers):
             operator = "=" if index == 0 else f"{self.combine}="
             statements.append(_statement(target, operator, source, layer))
+        if self.loop:
+            if not self.layers:
+                statements.append(f"{target} = hv.Overlay()")
+            statements += self.loop.code(source, target)
         if self.post:
             statements.append(_statement(target, "=", target, self.post))
         return [*statements, target]
@@ -298,6 +441,11 @@ class PlotRecord:
 
     steps: Sequence[Call]
     recipe: PlotRecipe
+
+    @property
+    def packages(self) -> tuple[str, ...]:
+        """Return import statements for packages the code uses other than climepi."""
+        return self.recipe.packages
 
     def code(self, source: str, target: str, plot: str = "plot") -> str:
         """

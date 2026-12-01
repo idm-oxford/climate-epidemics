@@ -188,9 +188,14 @@ class EpiRun:
         return assignment("ds_suitability", "ds_clim", call)
 
 
-def _imports(climate: ClimateSource | None) -> str:
+def _imports(climate: ClimateSource | None, plots: list[PlotRecord]) -> str:
     # Import statements for the packages and climepi subpackages the code uses.
-    packages = sorted(climate.packages) if climate is not None else []
+    packages = sorted(
+        {
+            *(climate.packages if climate is not None else ()),
+            *(package for plot in plots for package in plot.packages),
+        }
+    )
     modules = sorted({"epimod", *(climate.modules if climate is not None else ())})
     lines = [
         *packages,
@@ -238,7 +243,12 @@ def session_notebook(
             f"(climepi {climepi.__version__}). See the climepi documentation "
             "(https://climate-epidemics.readthedocs.io/en/latest/) for more options."
         ),
-        v4.new_code_cell(_imports(climate)),
+        v4.new_code_cell(
+            _imports(
+                climate,
+                [plot for plot in (climate_plot, suitability_plot) if plot is not None],
+            )
+        ),
     ]
     if climate is not None:
         cells += [
