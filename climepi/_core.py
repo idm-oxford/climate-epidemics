@@ -6,7 +6,7 @@ Contains the ClimEpiDatasetAccessor class for xarray datasets.
 
 from __future__ import annotations
 
-from typing import Any, Hashable, Literal, overload
+from typing import Any, Hashable, Literal, TypeVar, overload
 
 # Lazy imports (PEP 810) on Python 3.15+; no-op on earlier versions.
 __lazy_modules__ = ["scipy.stats", "holoviews", "xarray.plot.utils"]
@@ -37,6 +37,11 @@ from climepi.utils import (
     add_var_attrs_from_other,
     list_non_bnd_data_vars,
 )
+
+_T_Xarray = TypeVar("_T_Xarray", xr.Dataset, xr.DataArray)
+
+# Time steps more than this many times the median time step are gaps in plots.
+_TIME_GAP_FACTOR = 1.5
 
 
 @xr.register_dataset_accessor("climepi")
@@ -765,6 +770,11 @@ class ClimEpiDatasetAccessor:
         Wraps :meth:`hvplot.hvPlot.line`, or :meth:`hvplot.hvPlot.scatter` when
         there is a single timestamp.
 
+        Lines break at gaps in time, so that, for example, data for only 2020 and 2100
+        are not joined across the years between. A gap is a time step more than 1.5
+        times the median time step, and a time point with missing values is inserted
+        at its midpoint.
+
         Parameters
         ----------
         data_var : Hashable, optional
@@ -785,7 +795,7 @@ class ClimEpiDatasetAccessor:
         singleton_dims = [
             dim for dim, size in da_plot.sizes.items() if dim != "time" and size == 1
         ]
-        da_plot = da_plot.squeeze(dim=singleton_dims)
+        da_plot = _insert_time_gaps(da_plot.squeeze(dim=singleton_dims))
         kwargs_hvplot = {"x": "time", **kwargs}
         if da_plot.sizes.get("time") == 1:
             return da_plot.hvplot.scatter(**kwargs_hvplot)
@@ -871,6 +881,11 @@ class ClimEpiDatasetAccessor:
 
         Wraps :meth:`hvplot.hvPlot.area`.
 
+        Areas break at gaps in time, so that, for example, data for only 2020 and 2100
+        are not joined across the years between. A gap is a time step more than 1.5
+        times the median time step. If there are gaps, the areas for each part of the
+        data between gaps are drawn separately and overlaid.
+
         Parameters
         ----------
         data_var : Hashable, optional
@@ -904,8 +919,6 @@ class ClimEpiDatasetAccessor:
         :mod:`holoviews` object
             The resulting plot object.
         """
-        import hvplot.xarray  # noqa  (registers Dataset.hvplot accessor)
-
         data_var = self._process_data_var_argument(data_var)
         da_var_decomp = self.variance_decomposition(
             data_var,
@@ -936,9 +949,12 @@ class ClimEpiDatasetAccessor:
             "xlabel": xlabel,
             "ylabel": ylabel,
             "group_label": "Uncertainty type",
+            # Cycle through three colors, so that the areas drawn on each side of a gap
+            # in time match.
+            "color": hv.Cycle().values[:3],
             **kwargs,
         }
-        plot_obj = ds_plot.hvplot.area(**kwargs_hvplot)
+        plot_obj = _plot_areas(ds_plot, **kwargs_hvplot)
         return plot_obj
 
     def plot_uncertainty_interval_decomposition(
@@ -960,6 +976,12 @@ class ClimEpiDatasetAccessor:
         for a data variable over time.
 
         Wraps :meth:`hvplot.hvPlot.area`.
+
+        Areas and the baseline line break at gaps in time, so that, for example, data
+        for only 2020 and 2100 are not joined across the years between. A gap is a time
+        step more than 1.5 times the median time step. If there are gaps, each area is
+        drawn separately for each part of the data between gaps, and a time point with
+        missing values is inserted in the baseline at the midpoint of each gap.
 
         Parameters
         ----------
@@ -1049,52 +1071,50 @@ class ClimEpiDatasetAccessor:
             **kwargs_area,
         }
 
+        def plot_band(lower: str, upper: str, **kwargs: Any) -> param.Parameterized:
+            # Plot the area between two levels of the decomposition.
+            ds_band = xr.Dataset(
+                {
+                    "lower": da_decomp.sel(level=lower, drop=True),
+                    "upper": da_decomp.sel(level=upper, drop=True),
+                }
+            )
+            return _plot_areas(ds_band, y="lower", y2="upper", **kwargs)
+
         # Plot uncertainty intervals
         plot_obj_list = []
         if "scenario" in self._obj.dims and self._obj.scenario.size > 1:
-            plot_obj_scenario_lower = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="scenario_lower", drop=True),
-                    "upper": da_decomp.sel(level="model_lower", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **kwargs_scenario)
-            plot_obj_scenario_upper = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="model_upper", drop=True),
-                    "upper": da_decomp.sel(level="scenario_upper", drop=True),
-                }
-            ).hvplot.area(
-                y="lower", y2="upper", **{**kwargs_scenario, **{"label": None}}
+            plot_obj_list.extend(
+                [
+                    plot_band("scenario_lower", "model_lower", **kwargs_scenario),
+                    plot_band(
+                        "model_upper",
+                        "scenario_upper",
+                        **{**kwargs_scenario, **{"label": None}},
+                    ),
+                ]
             )
-            plot_obj_list.extend([plot_obj_scenario_lower, plot_obj_scenario_upper])
         if "model" in self._obj.dims and self._obj.model.size > 1:
-            plot_obj_model_lower = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="model_lower", drop=True),
-                    "upper": da_decomp.sel(level="internal_lower", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **kwargs_model)
-            plot_obj_model_upper = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="internal_upper", drop=True),
-                    "upper": da_decomp.sel(level="model_upper", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **{**kwargs_model, **{"label": None}})
-            plot_obj_list.extend([plot_obj_model_lower, plot_obj_model_upper])
+            plot_obj_list.extend(
+                [
+                    plot_band("model_lower", "internal_lower", **kwargs_model),
+                    plot_band(
+                        "internal_upper",
+                        "model_upper",
+                        **{**kwargs_model, **{"label": None}},
+                    ),
+                ]
+            )
         if ("realization" in self._obj.dims and self._obj.realization.size > 1) or (
             internal_variability_method != "direct"
         ):
-            plot_obj_internal = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="internal_lower", drop=True),
-                    "upper": da_decomp.sel(level="internal_upper", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **kwargs_internal)
-            plot_obj_list.append(plot_obj_internal)
+            plot_obj_list.append(
+                plot_band("internal_lower", "internal_upper", **kwargs_internal)
+            )
         # Plot the baseline estimate
-        plot_obj_baseline = da_decomp.sel(level="baseline", drop=True).hvplot.line(
-            **kwargs_baseline
-        )
+        plot_obj_baseline = _insert_time_gaps(
+            da_decomp.sel(level="baseline", drop=True)
+        ).hvplot.line(**kwargs_baseline)
         plot_obj_list.append(plot_obj_baseline)
         # Collate the plots
         plot_obj = hv.Overlay(plot_obj_list).collate()
@@ -1141,6 +1161,45 @@ class ClimEpiDatasetAccessor:
             """Multiple data variables present. The data variable to use must be
             specified."""
         )
+
+
+def _find_time_gaps(obj: xr.Dataset | xr.DataArray) -> np.ndarray:
+    # Find gaps in time, i.e. time steps more than _TIME_GAP_FACTOR times the median
+    # time step, returning the index of the time point that ends each gap. No gaps are
+    # found in data with fewer than three times, or with times that do not strictly
+    # increase.
+    if "time" not in obj.indexes or obj.sizes["time"] < 3:
+        return np.array([], dtype=int)
+    time_deltas = np.diff(obj["time"].values).astype("timedelta64[ns]")
+    if (time_deltas <= np.timedelta64(0, "ns")).any():
+        return np.array([], dtype=int)
+    return np.flatnonzero(time_deltas > _TIME_GAP_FACTOR * np.median(time_deltas)) + 1
+
+
+def _insert_time_gaps(obj: _T_Xarray) -> _T_Xarray:
+    # Insert a time point with missing values at the midpoint of each gap in time, so
+    # that plotted lines break at gaps instead of joining across them.
+    gap_ends = _find_time_gaps(obj)
+    if not gap_ends.size:
+        return obj
+    time_values = obj["time"].values
+    gap_starts = time_values[gap_ends - 1]
+    midpoints = gap_starts + (time_values[gap_ends] - gap_starts) / 2
+    return obj.reindex(time=np.sort(np.concatenate([time_values, midpoints])))
+
+
+def _plot_areas(ds: xr.Dataset, **kwargs: Any) -> param.Parameterized:
+    # Plot areas with hvplot.area, separately for each part of the data between gaps in
+    # time (overlaid in a holoviews Overlay if there are gaps). Areas cannot be broken
+    # at missing values inserted at gaps, since HoloViews then fails to draw cftime
+    # times with Bokeh.
+    import hvplot.xarray  # noqa  (registers Dataset.hvplot accessor)
+
+    gap_ends = _find_time_gaps(ds)
+    if not gap_ends.size:
+        return ds.hvplot.area(**kwargs)
+    parts = np.split(np.arange(ds.sizes["time"]), gap_ends)
+    return hv.Overlay([ds.isel(time=part).hvplot.area(**kwargs) for part in parts])
 
 
 def _center_longitudes(ds: xr.Dataset) -> xr.Dataset:
