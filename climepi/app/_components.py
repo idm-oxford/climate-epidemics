@@ -4,6 +4,7 @@ import asyncio
 import html
 import logging
 import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlparse
 
@@ -89,6 +90,11 @@ def linkify(text: str) -> str:
         return f'<a href="{url}" target="_blank" rel="noopener">{label}</a>{trailing}'
 
     return _URL.sub(link, html.escape(text, quote=False))
+
+
+def example_label(examples: Mapping[str, Mapping[str, Any]], example_id: str) -> str:
+    """Name an example (e.g. in ``climdata.EXAMPLES``), or give its ID if unnamed."""
+    return str(examples.get(example_id, {}).get("name", example_id))
 
 
 def status_tone(message: str) -> str:

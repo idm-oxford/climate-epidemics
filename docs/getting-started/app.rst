@@ -12,8 +12,11 @@ locally is contained in the ``app`` subpackage:
 
     app.run_app(enable_climate_download=True, enable_local_files=True)
 
-The example datasets include ``era5_london_2020_daily`` for daily ERA5 temperature
-and precipitation at one grid point in London in 2020.
+The app lists example datasets and models by short names, given by the ``"name"``
+entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
+use their keys. For example, the example datasets include **ERA5 London, 2020 (daily)**
+(``era5_london_2020_daily``) for daily ERA5 temperature and precipitation at one grid
+point in London in 2020.
 
 If climepi package is installed within the current `conda
 <https://docs.conda.io/projects/conda/en/stable/index.html>`_ environment, the

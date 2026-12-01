@@ -17,9 +17,12 @@ from climepi._core import ClimEpiDatasetAccessor  # noqa
 from climepi.climdata._base import get_climate_data, get_climate_data_file_names
 from climepi.climdata._utils import _get_data_version
 
-# Dictionary of example datasets. Each key gives the example dataset name, and the
-# corresponding value should be a dictionary with the following keys/values:
-#   data_dir: Directory where the dataset is to be downloaded/accessed.
+# Dictionary of example datasets. Each key gives the example dataset name used in code
+# (e.g. passed to get_example_dataset), and the corresponding value should be a
+# dictionary with the following keys/values:
+#   name: Optional, short readable name shown in the app instead of the key (e.g.
+#       "ERA5 London, 2020 (daily)"). If not specified, the app shows the key.
+#   doc: Optional, description of the dataset, shown in the app.
 #   data_source: Data source to retrieve data from (see get_climate_data).
 #   frequency: Frequency of the data to retrieve. Should be one of 'daily', 'monthly' or
 #       'yearly' (default is 'monthly').
@@ -40,6 +43,7 @@ _EXAMPLE_CITY_LON_LIST = [
 _EXAMPLE_CITY_LAT_LIST = [51.51, 48.86, 41.01, -33.93, 33.94]
 EXAMPLES = {
     "isimip_cities_daily": {
+        "name": "ISIMIP cities, 2030–2100 (daily)",
         "data_source": "isimip",
         "frequency": "daily",
         "subset": {
@@ -54,6 +58,7 @@ EXAMPLES = {
         "(https://data.isimip.org/).",
     },
     "lens2_2020_2100_monthly": {
+        "name": "LENS2 global, 2020 and 2100 (monthly)",
         "data_source": "lens2",
         "frequency": "monthly",
         "subset": {"years": [2020, 2100]},
@@ -63,6 +68,7 @@ EXAMPLES = {
         "(https://registry.opendata.aws/ncar-cesm2-lens/).",
     },
     "lens2_2020_2100_monthly_one_realization": {
+        "name": "LENS2 global, one realization, 2020 and 2100 (monthly)",
         "data_source": "lens2",
         "frequency": "monthly",
         "subset": {"years": [2020, 2100], "realizations": [0]},
@@ -72,6 +78,7 @@ EXAMPLES = {
         "(https://registry.opendata.aws/ncar-cesm2-lens/).",
     },
     "era5_london_2020_daily": {
+        "name": "ERA5 London, 2020 (daily)",
         "data_source": "era5",
         "frequency": "daily",
         "subset": {
@@ -117,7 +124,11 @@ def get_example_dataset(
         (CESM LENS2 monthly projections for 2020 and 2100),
         'lens2_2020_2100_monthly_one_realization' (a single-realization subset of
         the above), and 'era5_london_2020_daily' (daily ERA5 reanalysis for one
-        grid point in London in 2020).
+        grid point in London in 2020). A short readable name (shown in the app) and a
+        description of each example can be accessed via the
+        ``climepi.climdata.EXAMPLES`` dictionary (e.g.,
+        ``climepi.climdata.EXAMPLES['isimip_cities_daily']['name']`` and
+        ``climepi.climdata.EXAMPLES['isimip_cities_daily']['doc']``).
     base_dir : str or pathlib.Path, optional
         Base directory in which example datasets are stored. The example dataset will be
         downloaded to and accessed from a subdirectory of this directory with the same

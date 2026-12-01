@@ -64,6 +64,15 @@ def _plot_map(self, *args, **kwargs):
     return original_plot_map(self, *args, **{**kwargs, "rasterize": False})
 
 
+def _plotting_label(plot_controller):
+    # The "Plotting: ..." label shown with a plot controller's settings.
+    return next(
+        pane.object
+        for pane in plot_controller.controls.select(pn.pane.HTML)
+        if str(pane.object).startswith("Plotting: ")
+    )
+
+
 @patch("climepi.app._controller.climdata.get_example_dataset", autospec=True)
 def test_load_clim_data_func(mock_get_example_dataset):
     """Unit test for the _load_clim_data_func function."""
@@ -178,11 +187,17 @@ class TestController:
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     @patch.dict(
         "climepi.app._controller.climdata.EXAMPLES",
-        {"data1": {"doc": "data1_doc"}, "data2": {"doc": "data2_doc"}},
+        {
+            "data1": {"name": "Data one", "doc": "data1_doc"},
+            "data2": {"doc": "data2_doc"},
+        },
     )
     @patch.dict(
         "climepi.app._controller.epimod.EXAMPLES",
-        {"model1": {"doc": "model1_doc"}, "model2": {"doc": "model2_doc"}},
+        {
+            "model1": {"name": "Model one", "doc": "model1_doc"},
+            "model2": {"doc": "model2_doc"},
+        },
     )
     def test_init(self, mock_get_example_model):
         """Unit test for the __init__ method."""
@@ -224,6 +239,25 @@ class TestController:
                 f"Unexpected value for {attr}: expected {value}, "
                 f"got {getattr(controller, attr)}"
             )
+        # The example dropdowns show names (or IDs, for examples without one), and
+        # their values are the IDs.
+        selects = {
+            select.name: select
+            for select in controller.data_controls.select(pn.widgets.Select)
+        }
+        assert selects["Example dataset"].options == {
+            "Data one": "data1",
+            "data2": "data2",
+        }
+        assert selects["Example dataset"].value == "data1"
+        assert selects["Example model"].options == {
+            "Model one": "model1",
+            "model2": "model2",
+        }
+        assert selects["Example model"].value == "model1"
+        selects["Example dataset"].value = "data2"
+        assert controller.clim_example_name == "data2"
+        assert controller.clim_example_doc == "data2_doc"
         # The option selector appears once retrieved or local data are kept.
         assert controller.param.clim_data_option.objects == ["Example dataset"]
         assert controller.param.clim_data_option.precedence == -1
@@ -258,7 +292,7 @@ class TestController:
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     @patch.dict(
         "climepi.app._controller.epimod.EXAMPLES",
-        {"model1": {}, "model2": {}, "model3": {}},
+        {"model1": {"name": "Model one"}, "model2": {}, "model3": {}},
     )
     def test_epi_model_plot_view(self, mock_get_example_model):
         """
@@ -287,11 +321,14 @@ class TestController:
         # Create a panel object as would be done in the app
         view_panel = pn.panel(controller.epi_model_plot_view)
         hvt.assert_element_equal(view_panel._pane[0].object, model1.plot_suitability())
-        assert view_panel._pane[0].object.opts.get("plot").kwargs["title"] == "model1"
+        title = view_panel._pane[0].object.opts.get("plot").kwargs["title"]
+        assert title == "Model one"  # the example's name, rather than its ID
         # Updating epi_model_name should update the view panel by triggering
         # _get_epi_model
         controller.epi_example_name = "model2"
         hvt.assert_element_equal(view_panel._pane[0].object, model2.plot_suitability())
+        # An example without a name is titled by its ID.
+        assert view_panel._pane[0].object.opts.get("plot").kwargs["title"] == "model2"
         # Check case where epi_model.plot_suitability raises an error
         controller.epi_output_choice = "Suitability values"
         controller.epi_example_name = "model3"
@@ -313,7 +350,7 @@ class TestController:
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     @patch.dict(
         "climepi.app._controller.climdata.EXAMPLES",
-        {"data1": {}, "data2": {}, "data3": {}},
+        {"data1": {"name": "Data one"}, "data2": {}, "data3": {}},
     )
     @patch.dict("climepi.app._controller.epimod.EXAMPLES", {"model": {}})
     def test_load_clim_data(self, mock_get_example_model, mock_get_example_dataset):
@@ -359,7 +396,9 @@ class TestController:
         controller.param.trigger("clim_data_load_initiator")
 
         assert controller.clim_data_loaded
-        assert controller.clim_data_status == "Data loaded: data1"
+        # The data are loaded by ID, and shown by name.
+        assert controller.clim_data_status == "Data loaded: Data one"
+        assert _plotting_label(controller.clim_plot_controller) == "Plotting: Data one"
         xrt.assert_identical(controller._ds_clim, ds1)
         xrt.assert_identical(controller.clim_plot_controller._ds_base, ds1)
         assert controller.clim_plot_controller.plot_status == "Plot not yet generated"
@@ -382,7 +421,7 @@ class TestController:
         ):
             controller.param.trigger("clim_data_load_initiator")
         assert controller.clim_data_loaded
-        assert controller.clim_data_status == "Data loaded: data1"
+        assert controller.clim_data_status == "Data loaded: Data one"
         xrt.assert_identical(controller._ds_clim, ds1)
 
         # Test loading a different dataset
@@ -394,7 +433,8 @@ class TestController:
         controller.param.trigger("clim_data_load_initiator")
 
         assert controller.clim_data_loaded
-        assert controller.clim_data_status == "Data loaded: data2"
+        assert controller.clim_data_status == "Data loaded: data2"  # no name
+        assert _plotting_label(controller.clim_plot_controller) == "Plotting: data2"
         xrt.assert_identical(controller._ds_clim, ds2)
         xrt.assert_identical(controller.clim_plot_controller._ds_base, ds2)
         assert controller.epi_plot_controller._ds_base is None
@@ -409,6 +449,7 @@ class TestController:
         assert controller.clim_data_option == "Local: local.nc"
         assert controller.clim_data_loaded
         assert controller.clim_data_status == "Data loaded: local.nc"
+        assert _plotting_label(controller.clim_plot_controller) == "Plotting: local.nc"
         xrt.assert_identical(controller._ds_clim, ds1)
         xrt.assert_identical(controller.clim_plot_controller._ds_base, ds1)
 
@@ -520,11 +561,11 @@ class TestController:
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     @patch.dict(
         "climepi.app._controller.climdata.EXAMPLES",
-        {"data": {}},
+        {"data": {"name": "Data"}},
     )
     @patch.dict(
         "climepi.app._controller.epimod.EXAMPLES",
-        {"model1": {}, "model2": {}, "model3": {}},
+        {"model1": {"name": "Model one"}, "model2": {}, "model3": {}},
     )
     def test_run_epi_model(self, mock_get_example_model, mock_get_example_dataset):
         """
@@ -595,6 +636,10 @@ class TestController:
             controller._ds_epi,
             epi_model1.run(ds, return_yearly_portion_suitable=False),
         )
+        assert (
+            _plotting_label(controller.epi_plot_controller)
+            == "Plotting: Model one, run on Data"
+        )
 
         # Run model2, returning yearly portion suitable
         controller.epi_example_name = "model2"
@@ -610,6 +655,10 @@ class TestController:
             epi_model2.run(
                 ds, return_yearly_portion_suitable=True, suitability_threshold=0.5
             ),
+        )
+        assert (
+            _plotting_label(controller.epi_plot_controller)
+            == "Plotting: model2, run on Data"  # the model has no name
         )
         xrt.assert_identical(
             controller._ds_epi, controller.epi_plot_controller._ds_base
@@ -1111,7 +1160,8 @@ def test_local_load_outcomes(server_document):
 
         ds = generate_dataset(data_var="temperature", frequency="monthly")
         controller._load_local_climate(lambda: ds, "late.nc", LOCAL, outcomes.append)
-        controller.clim_example_name = controller.param.clim_example_name.objects[-1]
+        example_ids = list(controller.param.clim_example_name.objects)
+        controller.clim_example_name = example_ids[-1]
         controller._clim_revision += 1  # the selection changes while loading
         server_document.tick()
         assert str(outcomes.pop()) == "The climate data selection changed. Try again."

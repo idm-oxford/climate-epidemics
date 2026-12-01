@@ -38,12 +38,20 @@ def test_linkify(text, expected):
     assert app_components.linkify(text) == expected
 
 
+def test_example_label():
+    """Test that examples are labeled by their names, or else their IDs."""
+    examples = {"named": {"name": "A name", "doc": "Details"}, "unnamed": {}}
+    assert app_components.example_label(examples, "named") == "A name"
+    assert app_components.example_label(examples, "unnamed") == "unnamed"
+    assert app_components.example_label(examples, "unknown") == "unknown"
+
+
 @pytest.mark.parametrize(
     "message,tone",
     [
         ("Data not loaded", "neutral"),
         ("Loading data...", "info"),
-        ("Data loaded: isimip_cities_daily", "success"),
+        ("Data loaded: ISIMIP cities, 2030–2100 (daily)", "success"),
         ("Data loaded: error_analysis.nc", "success"),
         ("Data load failed: missing file", "danger"),
         ("Need to load climate data", "danger"),

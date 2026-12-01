@@ -43,10 +43,12 @@ def run_app(
         datasets will be downloaded to and accessed from the OS cache.
     clim_dataset_example_names: list of str
         List of example names for climate datasets, optional. If None, the default list
-        in ``climdata.EXAMPLE_NAMES`` is used.
+        in ``climdata.EXAMPLE_NAMES`` is used. These are the keys of
+        ``climdata.EXAMPLES``; the app shows each example's ``"name"`` entry instead.
     epi_model_example_names: list of str
         List of example names for epidemiological models, optional. If None, the default
-        list in ``epimod.EXAMPLE_NAMES`` is used.
+        list in ``epimod.EXAMPLE_NAMES`` is used. These are the keys of
+        ``epimod.EXAMPLES``; the app shows each example's ``"name"`` entry instead.
     enable_custom_epi_model: bool
         Whether to enable the option to specify a custom temperature range in which
         transmission can occur. Default is ``True``.

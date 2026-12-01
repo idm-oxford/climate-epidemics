@@ -24,6 +24,7 @@ from climepi.app._components import (
     LINK_CSS,
     StatusMessage,
     control_section,
+    example_label,
     linkify,
     parameter_controls,
     source_divider,
@@ -174,16 +175,21 @@ class Controller(param.Parameterized):
         self.epi_plot_controller = _PlotController(
             task=self._task, automatic_color_range=False
         )
-        self.param.clim_example_name.objects = (
-            clim_dataset_example_names or climdata.EXAMPLE_NAMES
-        )
-        self.param.clim_example_name.default = self.param.clim_example_name.objects[0]
+        # Dropdowns show the examples' names, and their values are the IDs.
+        clim_example_ids = clim_dataset_example_names or climdata.EXAMPLE_NAMES
+        self.param.clim_example_name.objects = {
+            example_label(climdata.EXAMPLES, example_id): example_id
+            for example_id in clim_example_ids
+        }
+        self.param.clim_example_name.default = clim_example_ids[0]
         self.clim_example_name = self.param.clim_example_name.default
         self._update_clim_example_name_doc()
-        self.param.epi_example_name.objects = (
-            epi_model_example_names or epimod.EXAMPLE_NAMES
-        )
-        self.param.epi_example_name.default = self.param.epi_example_name.objects[0]
+        epi_example_ids = epi_model_example_names or epimod.EXAMPLE_NAMES
+        self.param.epi_example_name.objects = {
+            example_label(epimod.EXAMPLES, example_id): example_id
+            for example_id in epi_example_ids
+        }
+        self.param.epi_example_name.default = epi_example_ids[0]
         self.epi_example_name = self.param.epi_example_name.default
         if enable_custom_epi_model:
             self.param.epi_model_option.precedence = 1
@@ -319,7 +325,7 @@ class Controller(param.Parameterized):
                 "Select a valid epidemiological model to see its suitability curve."
             )
         if self.epi_model_option == "Example model":
-            title = self.epi_example_name
+            title = example_label(epimod.EXAMPLES, self.epi_example_name)
         else:
             low, high = self.epi_temperature_range
             title = f"Custom model: suitable from {low:g} to {high:g} °C"
@@ -345,7 +351,7 @@ class Controller(param.Parameterized):
                 self.clim_example_name,
                 self._clim_dataset_example_base_dir,
             ),
-            name=self.clim_example_name,
+            name=example_label(climdata.EXAMPLES, self.clim_example_name),
             source=ExampleSource(self.clim_example_name),
         )
 

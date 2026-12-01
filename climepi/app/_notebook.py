@@ -7,7 +7,9 @@ import nbformat
 import numpy as np
 
 import climepi
+from climepi import epimod
 from climepi.app._code import Call, Expression, PlotRecord, assignment, literal_code
+from climepi.app._components import example_label
 from climepi.climdata._data_getter_class import SubsetPartial
 
 _INDENT = "    "
@@ -41,7 +43,7 @@ class ExampleSource:
     Parameters
     ----------
     name : str
-        Name of the example dataset.
+        Identifier of the example dataset (a key of ``climdata.EXAMPLES``).
     """
 
     name: str
@@ -128,7 +130,7 @@ class ModelSpec:
     Parameters
     ----------
     example_name : str, optional
-        Name of the example model.
+        Identifier of the example model (a key of ``epimod.EXAMPLES``).
     temperature_range : tuple of float, optional
         Temperatures (°C) between which conditions are suitable.
     """
@@ -138,9 +140,9 @@ class ModelSpec:
 
     @property
     def label(self) -> str:
-        """Name the model, e.g. for plots of its results."""
+        """Name the model readably, e.g. for plots of its results."""
         if self.example_name is not None:
-            return self.example_name
+            return example_label(epimod.EXAMPLES, self.example_name)
         assert self.temperature_range is not None
         low, high = self.temperature_range
         return f"custom model suitable from {low:g} to {high:g} °C"

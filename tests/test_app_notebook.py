@@ -97,6 +97,16 @@ def test_model_spec():
     assert model.temperature_range == (15.0, 30.0)
 
 
+@patch.dict(epimod.EXAMPLES, {"unnamed": {}})
+def test_model_spec_label():
+    """Test that models are labeled by their example's name, ID or temperatures."""
+    example = notebook.ModelSpec(example_name="mordecai_ae_aegypti_niche")
+    assert example.label == "Ae. aegypti niche (Mordecai et al.)"
+    assert notebook.ModelSpec(example_name="unnamed").label == "unnamed"
+    custom = notebook.ModelSpec(temperature_range=(15.0, 30.0))
+    assert custom.label == "custom model suitable from 15 to 30 °C"
+
+
 @pytest.mark.parametrize(
     "yearly,threshold,arguments",
     [
@@ -190,9 +200,15 @@ def test_imports_for_local_files():
 
 
 @patch("climepi.app._controller.climdata.get_example_dataset", autospec=True)
-@patch.dict("climepi.app._controller.climdata.EXAMPLES", {"data": {}})
+@patch.dict(
+    "climepi.app._controller.climdata.EXAMPLES", {"data": {"name": "Named data"}}
+)
 def test_session_notebook_reproduces_app(mock_get_example_dataset):
-    """Test that a notebook downloaded from the app reproduces its results."""
+    """
+    Test that a notebook downloaded from the app reproduces its results.
+
+    The notebook loads examples by their IDs, rather than the names the app shows.
+    """
     ds = generate_dataset(frequency="monthly", extra_dims={"realization": [0, 1, 2]})
     ds = ds.climepi.sel_geo("SCG")
     mock_get_example_dataset.return_value = ds
@@ -206,7 +222,10 @@ def test_session_notebook_reproduces_app(mock_get_example_dataset):
         controller.epi_plot_controller.param.trigger("plot_initiator")
         assert controller.epi_plot_controller.plot_generated
         cells = _code_cells(controller._notebook_file().read().decode("utf-8"))
+        assert controller.clim_data_status == "Data loaded: Named data"
+        assert "Named data" not in "\n".join(cells)
         namespace = _run("\n".join(cells))
+        mock_get_example_dataset.assert_called_with("data")
         xrt.assert_identical(
             namespace["ds_clim_plot"], controller.clim_plot_controller._plotter._ds
         )

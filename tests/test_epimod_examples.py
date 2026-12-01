@@ -158,3 +158,10 @@ def test_get_example_details():
     assert result == "back of the hand"
     with pytest.raises(ValueError, match="Available examples are"):
         epimod._examples._get_example_details("flipper")
+
+
+def test_example_names():
+    """Test that each example model has a distinct, short readable name."""
+    names = [details["name"] for details in epimod.EXAMPLES.values()]
+    assert all(isinstance(name, str) and 0 < len(name) <= 60 for name in names)
+    assert len(set(names)) == len(names)

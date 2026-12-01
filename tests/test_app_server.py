@@ -157,7 +157,7 @@ def restore_signal_handlers():
 @patch("climepi.app._controller.climdata.EXAMPLE_NAMES", ["data"])
 @patch.dict(
     "climepi.app._controller.climdata.EXAMPLES",
-    {"data": {}},
+    {"data": {"name": "Test data"}},
 )
 @patch(
     "climepi.app._controller.epimod.EXAMPLE_NAMES",
@@ -165,13 +165,14 @@ def restore_signal_handlers():
 )
 @patch.dict(
     "climepi.app._controller.epimod.EXAMPLES",
-    {"model": {}},
+    {"model": {"name": "Test model"}},
 )
 def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port, page):
     """
     Test the run_app method.
 
-    Uses the Playwright library to test the app.
+    Uses the Playwright library to test the app, which shows examples by name and
+    loads them by ID.
     """
     ds = generate_dataset(
         data_var="temperature", frequency="monthly", extra_dims={"realization": 2}
@@ -227,11 +228,19 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
         expect(page).to_have_title("climepi app")
 
         try:
+            for label, name in [
+                ("Example dataset", "Test data"),
+                ("Example model", "Test model"),
+            ]:
+                expect(page.get_by_label(label, exact=True)).to_have_value(name)
             page.get_by_role("button", name="Load data").click()
             expect(page.get_by_text("Loading data...", exact=True)).to_be_visible()
             expect(page.get_by_role("button", name="Run model")).to_be_disabled()
             controls["load"].set()
-            expect(page.get_by_text("Data loaded: data", exact=True)).to_be_visible()
+            expect(
+                page.get_by_text("Data loaded: Test data", exact=True)
+            ).to_be_visible()
+            expect(page.get_by_text("Plotting: Test data", exact=True)).to_be_visible()
 
             page.get_by_text("Suitability model", exact=True).last.click()
             page.get_by_role("button", name="Run model").click()
@@ -241,6 +250,9 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
             expect(page.get_by_text("Model run complete", exact=True)).to_be_visible()
 
             page.get_by_text("Suitability projections", exact=True).click()
+            expect(
+                page.get_by_text("Plotting: Test model, run on Test data", exact=True)
+            ).to_be_visible()
             page.get_by_role("button", name="Generate plot").click()
             expect(page.get_by_text("Generating plot...", exact=True)).to_be_visible()
             controls["plot"].set()
@@ -251,6 +263,7 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
             for control in controls.values():
                 control.set()
         mock_get_example_dataset.assert_called_once_with("data", base_dir=None)
+        mock_get_example_model.assert_called_with("model")
 
         assert len(pn.state.cache["controllers"]) == 1
         server.stop()
