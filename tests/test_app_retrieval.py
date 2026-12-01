@@ -1,6 +1,7 @@
 """Unit tests for the _retrieval module of the app subpackage."""
 
 import asyncio
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -513,7 +514,12 @@ def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path):
     dialog._folder.value = str(tmp_path)
     _run_async(dialog._retrieve())
     assert dialog._status.tone == "danger"
-    assert list(tmp_path.iterdir()) == []
+    # Windows cannot remove a partial file that the stopped write still holds open,
+    # but it is never named as complete data.
+    left = [path.name for path in tmp_path.iterdir()]
+    assert all(name.startswith(".") and name.endswith(".part") for name in left)
+    if sys.platform != "win32":
+        assert left == []
 
 
 @pytest.mark.parametrize(
