@@ -1,11 +1,14 @@
-"""Unit tests for the _app_construction module of the app subpackage."""
+"""Unit tests for the _server module of the app subpackage."""
 
+import re
 import signal
 import socket
 import sys
+import threading
 import time
 import warnings
 from contextlib import contextmanager
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import dask
@@ -13,8 +16,9 @@ import panel as pn
 import pytest
 from playwright.sync_api import expect
 
-import climepi.app._app_classes_methods as app_classes_methods
-import climepi.app._app_construction as app_construction
+import climepi.app._controller as app_controller
+import climepi.app._plotting as app_plotting
+import climepi.app._server as app_server
 from climepi import epimod
 from climepi.testing.fixtures import generate_dataset
 
@@ -91,7 +95,7 @@ def _run_threaded_app(page, **kwargs):
     """Run the app in a thread and always clean it up."""
     server = None
     try:
-        server = app_construction.run_app(threaded=True, show=False, **kwargs)
+        server = app_server.run_app(threaded=True, show=False, **kwargs)
         yield server
     finally:
         if server is not None and server.is_alive():
@@ -148,36 +152,68 @@ def restore_signal_handlers():
         signal.signal(signal.SIGTERM, original_sigterm)
 
 
-@patch("climepi.app._app_classes_methods.epimod.get_example_model", autospec=True)
-@patch("climepi.app._app_classes_methods.climdata.get_example_dataset", autospec=True)
-@patch("climepi.app._app_classes_methods.climdata.EXAMPLE_NAMES", ["data"])
+@patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+@patch("climepi.app._controller.climdata.get_example_dataset", autospec=True)
+@patch("climepi.app._controller.climdata.EXAMPLE_NAMES", ["data"])
 @patch.dict(
-    "climepi.app._app_classes_methods.climdata.EXAMPLES",
-    {"data": {}},
+    "climepi.app._controller.climdata.EXAMPLES",
+    {"data": {"name": "Test data"}},
 )
 @patch(
-    "climepi.app._app_classes_methods.epimod.EXAMPLE_NAMES",
+    "climepi.app._controller.epimod.EXAMPLE_NAMES",
     ["model"],
 )
 @patch.dict(
-    "climepi.app._app_classes_methods.epimod.EXAMPLES",
-    {"model": {}},
+    "climepi.app._controller.epimod.EXAMPLES",
+    {"model": {"name": "Test model"}},
 )
 def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port, page):
     """
     Test the run_app method.
 
-    Uses the Playwright library to test the app.
+    Uses the Playwright library to test the app, which shows examples by name and
+    loads them by ID.
     """
     ds = generate_dataset(
         data_var="temperature", frequency="monthly", extra_dims={"realization": 2}
-    ).climepi.sel_geo("SCG")
-    mock_get_example_dataset.return_value = ds
+    ).isel(lat=[0], lon=[0])
+    page_errors = []
+    page.on("pageerror", lambda error: page_errors.append(str(error)))
+    controls = {name: Event() for name in ("load", "model", "plot")}
+
+    def wait_for_browser(operation):
+        if not controls[operation].wait(15):
+            raise TimeoutError(f"Browser did not display progress for {operation}")
+
+    def load_dataset(*args, **kwargs):
+        wait_for_browser("load")
+        return ds
+
+    def slow_operation(operation, func):
+        def run(*args, **kwargs):
+            wait_for_browser(operation)
+            return func(*args, **kwargs)
+
+        return run
+
+    mock_get_example_dataset.side_effect = load_dataset
     mock_get_example_model.return_value = epimod.SuitabilityModel(
         temperature_range=[-5, 55]
     )
 
-    with _run_threaded_app(page, port=port) as server:
+    with (
+        patch.object(
+            app_controller,
+            "_run_epi_model_func",
+            slow_operation("model", app_controller._run_epi_model_func),
+        ),
+        patch.object(
+            app_plotting,
+            "_get_view_func",
+            slow_operation("plot", app_plotting._get_view_func),
+        ),
+        _run_threaded_app(page, port=port) as server,
+    ):
         _wait_for_server_startup(port)
 
         captured = capsys.readouterr()
@@ -191,9 +227,43 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
         assert "Session created" in captured.out
         expect(page).to_have_title("climepi app")
 
-        page.get_by_role("button", name="Load data").click()
-        page.get_by_text("Data loaded").wait_for()
+        try:
+            for label, name in [
+                ("Example dataset", "Test data"),
+                ("Example model", "Test model"),
+            ]:
+                expect(page.get_by_label(label, exact=True)).to_have_value(name)
+            page.get_by_role("button", name="Load data").click()
+            expect(page.get_by_text("Loading data...", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Run model")).to_be_disabled()
+            controls["load"].set()
+            expect(
+                page.get_by_text("Data loaded: Test data", exact=True)
+            ).to_be_visible()
+            expect(page.get_by_text("Plotting: Test data", exact=True)).to_be_visible()
+
+            page.get_by_text("Suitability model", exact=True).last.click()
+            page.get_by_role("button", name="Run model").click()
+            expect(page.get_by_text("Running model...", exact=True)).to_be_visible()
+            expect(page.get_by_role("button", name="Load data")).to_be_disabled()
+            controls["model"].set()
+            expect(page.get_by_text(re.compile("^Model run complete"))).to_be_visible()
+
+            page.get_by_text("Suitability projections", exact=True).click()
+            expect(
+                page.get_by_text("Plotting: Test model, run on Test data", exact=True)
+            ).to_be_visible()
+            page.get_by_role("button", name="Generate plot").click()
+            expect(page.get_by_text("Generating plot...", exact=True)).to_be_visible()
+            controls["plot"].set()
+            expect(page.get_by_text("Plot generated", exact=True)).to_be_visible()
+            expect(page.locator("canvas:visible").first).to_be_visible()
+            assert not page_errors
+        finally:
+            for control in controls.values():
+                control.set()
         mock_get_example_dataset.assert_called_once_with("data", base_dir=None)
+        mock_get_example_model.assert_called_with("model")
 
         assert len(pn.state.cache["controllers"]) == 1
         server.stop()
@@ -202,12 +272,14 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
     assert "controllers" not in pn.state.cache
     captured = capsys.readouterr()
     assert "Cleaning up sessions" in captured.out
-    assert "Session cleaned up successfully (deleted temporary file(s))" in captured.out
+    assert (
+        "Session closed (its temporary files are removed once unused)" in captured.out
+    )
     assert "Stopping app" in captured.out
 
 
-@patch("climepi.app._app_construction.pn.serve", autospec=True)
-@patch("climepi.app._app_construction.Client", autospec=True)
+@patch("climepi.app._server.pn.serve", autospec=True)
+@patch("climepi.app._server.Client", autospec=True)
 @pytest.mark.parametrize(
     "start,threaded,dask_distributed",
     [
@@ -221,7 +293,7 @@ def test_run_app_opts(
     mock_client, mock_serve, start, threaded, dask_distributed, capsys
 ):
     """Unit test for the run_app method with different keyword arguments."""
-    server = app_construction.run_app(
+    server = app_server.run_app(
         start=start, threaded=threaded, dask_distributed=dask_distributed
     )
     mock_serve.assert_called_once()
@@ -263,81 +335,165 @@ def test_run_app_opts(
         assert "Closing Dask client" not in captured.out
 
 
+@patch("climepi.app._server._session", autospec=True)
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_deprecated_options(mock_serve, mock_session):
+    """Test that the deprecated custom dataset options enable local files."""
+    with pytest.warns(FutureWarning, match="enable_custom_clim_dataset"):
+        server = app_server.run_app(
+            start=False, enable_custom_clim_dataset=True, custom_clim_data_dir="data"
+        )
+    session = mock_serve.call_args[0][0]["/climepi_app"]
+    session()
+    assert mock_session.call_args.kwargs["enable_local_files"]
+    server.stop()
+    with pytest.raises(TypeError):
+        app_server.run_app(None, None, True)  # options after the first two are keywords
+
+
+def test_cleanup_session_failure(capsys):
+    """Test that a session that cannot be closed does not stop others closing."""
+    failing, other = MagicMock(), MagicMock()
+    failing.close.side_effect = PermissionError("in use")
+    pn.state.cache["controllers"] = {"failing": failing, "other": other}
+    app_server._shutdown()
+    other.close.assert_called_once()
+    captured = capsys.readouterr()
+    assert "Could not close a session" in captured.out
+    assert captured.out.count("Session closed") == 1
+
+
 def test_get_logger(capsys):
     """Unit test for the get_logger method."""
-    logger = app_construction.get_logger("test")
+    logger = app_server.get_logger("test")
     logger.info("Test message")
     captured = capsys.readouterr()
     assert "INFO | test | Test message" in captured.out
-    cached_logger = app_construction.get_logger("test")
+    cached_logger = app_server.get_logger("test")
     assert cached_logger is logger
 
 
-@patch("climepi.app._app_construction._layout", autospec=True)
-@patch("climepi.app._app_construction.pn", autospec=True)
-def test_session(mock_panel, mock_layout):
+@patch("climepi.app._server.build_page", autospec=True)
+@patch("climepi.app._server.Controller", autospec=True)
+@patch("climepi.app._server.pn", autospec=True)
+def test_session(mock_panel, mock_controller, mock_build_page):
     """Unit test for the _session method."""
     mock_panel.state = MagicMock()
     mock_panel.state.curdoc.session_context.id = "an_id"
     mock_panel.state.cache = {}
-    mock_layout.return_value = ("a template", "a controller")
-    template = app_construction._session(
+    mock_build_page.return_value = "a template"
+    template = app_server._session(
         clim_dataset_example_base_dir=None,
         clim_dataset_example_names=["data"],
-        enable_custom_clim_dataset=True,
-        custom_clim_data_dir=None,
         epi_model_example_names=["model"],
         enable_custom_epi_model=False,
+        enable_local_files=True,
     )
     assert template == "a template"
-    assert mock_panel.state.cache["controllers"]["an_id"] == "a controller"
+    mock_controller.assert_called_once_with(
+        clim_dataset_example_base_dir=None,
+        clim_dataset_example_names=["data"],
+        epi_model_example_names=["model"],
+        enable_custom_epi_model=False,
+        enable_climate_download=False,
+        enable_local_files=True,
+    )
+    mock_build_page.assert_called_once_with(
+        mock_controller.return_value,
+        enable_climate_download=False,
+        enable_local_files=True,
+    )
+    controllers = mock_panel.state.cache["controllers"]
+    assert controllers["an_id"] is mock_controller.return_value
     mock_panel.state.on_session_destroyed.assert_called_once_with(
-        app_construction._session_destroyed
+        app_server._session_destroyed
     )
 
 
-@patch("climepi.app._app_construction.Client", autospec=True)
+@patch("climepi.app._server.Client", autospec=True)
 def test_setup_dask(mock_client, capsys):
     """Unit test for the _setup_dask method."""
-    app_construction._setup_dask(dask_distributed=False)
+    app_server._setup_dask(dask_distributed=False)
     mock_client.assert_not_called()
     assert "dask_client" not in pn.state.cache
     assert "Using the Dask single-machine scheduler" in capsys.readouterr().out
 
-    app_construction._setup_dask(dask_distributed=True)
+    app_server._setup_dask(dask_distributed=True)
     mock_client.assert_called_once_with("tcp://127.0.0.1:64719")
     assert pn.state.cache["dask_client"] == mock_client.return_value
     assert "Client connected to Dask local cluster" in capsys.readouterr().out
 
     mock_client.side_effect = OSError()
     with pytest.raises(OSError, match="Error connecting to Dask local cluster"):
-        app_construction._setup_dask(dask_distributed=True)
+        app_server._setup_dask(dask_distributed=True)
 
 
-@patch("climepi.app._app_classes_methods.epimod.get_example_model", autospec=True)
-def test_layout(_):
-    """Unit test for the _layout method."""
-    template, controller = app_construction._layout(
-        clim_dataset_example_base_dir=None,
-        clim_dataset_example_names=None,
-        enable_custom_clim_dataset=True,
-        custom_clim_data_dir=None,
-        epi_model_example_names=None,
-        enable_custom_epi_model=False,
-    )
-    assert isinstance(template, pn.template.BootstrapTemplate)
-    assert isinstance(controller, app_classes_methods.Controller)
-    assert template.sidebar[0] == controller.data_controls
+def test_open_local_files(port, page, tmp_path):
+    """Test opening a folder of NetCDF files where it is saved and using it."""
+    ds = generate_dataset(data_var=["temperature", "precipitation"])
+    bounds = ["time_bnds", "lat_bnds", "lon_bnds"]
+    folder = tmp_path / "london"
+    folder.mkdir()
+    ds[["temperature", *bounds]].to_netcdf(folder / "temperature.nc")
+    ds[["precipitation", *bounds]].to_netcdf(folder / "precipitation.nc")
+    (folder / "README.txt").write_text("Not climate data")
+    with (
+        # The system's file dialog cannot be driven from the browser.
+        patch(
+            "climepi.app._local_files.choose_paths", return_value=[folder]
+        ) as mock_choose_paths,
+        _run_threaded_app(page, port=port, enable_local_files=True),
+    ):
+        _wait_for_server_startup(port)
+        page.goto(f"http://localhost:{port}/climepi_app")
+        page.get_by_role("button", name="Open local files").click()
+        page.get_by_role("button", name="Choose folder").click()
+        expect(
+            page.get_by_role("status").filter(has_text="Data loaded: london")
+        ).to_be_visible()
+        mock_choose_paths.assert_called_once_with(True)
+        expect(page.get_by_label("Climate data option")).to_have_value("Local: london")
+        expect(page.get_by_role("button", name="Choose folder")).to_be_hidden()
+        controller = next(iter(pn.state.cache["controllers"].values()))
+        assert set(controller._ds_clim.data_vars) >= {"temperature", "precipitation"}
+    assert sorted(path.name for path in folder.iterdir()) == [
+        "README.txt",
+        "precipitation.nc",
+        "temperature.nc",
+    ]
+
+
+def test_mobile_layout(port, page):
+    """Keep data controls and the active workspace visible on a narrow screen."""
+    page.set_viewport_size({"width": 390, "height": 844})
+    with _run_threaded_app(page, port=port):
+        _wait_for_server_startup(port)
+        page.goto(f"http://localhost:{port}/climepi_app")
+
+        expect(page.get_by_role("heading", name="Climate data")).to_be_visible()
+        expect(page.get_by_role("button", name="Load data")).to_be_visible()
+        expect(page.get_by_role("heading", name="No plot yet")).to_be_visible()
+        expect(
+            page.get_by_role("status").filter(has_text="Data not loaded")
+        ).to_be_visible()
+        sidebar = page.locator("#sidebar").bounding_box()
+        main = page.locator("#main").bounding_box()
+        assert sidebar is not None and main is not None
+        assert sidebar["width"] == 390
+        assert main["y"] >= sidebar["y"] + sidebar["height"]
+        assert page.evaluate("document.documentElement.scrollWidth") == 390
 
 
 def test_cleanup_session(capsys):
     """Unit test for the _cleanup_session method."""
     mock_controller = MagicMock()
     pn.state.cache["controllers"] = {"an_id": mock_controller}
-    app_construction._cleanup_session("an_id")
-    mock_controller.cleanup_temp_file.assert_called_once()
+    app_server._cleanup_session("an_id")
+    mock_controller.close.assert_called_once()
     captured = capsys.readouterr()
-    assert "Session cleaned up successfully (deleted temporary file(s))" in captured.out
+    assert (
+        "Session closed (its temporary files are removed once unused)" in captured.out
+    )
 
 
 def test_session_destroyed(capsys):
@@ -346,10 +502,12 @@ def test_session_destroyed(capsys):
     pn.state.cache["controllers"] = {"an_id": mock_controller}
     session_context = MagicMock()
     session_context.id = "an_id"
-    app_construction._session_destroyed(session_context)
-    mock_controller.cleanup_temp_file.assert_called_once()
+    app_server._session_destroyed(session_context)
+    mock_controller.close.assert_called_once()
     captured = capsys.readouterr()
-    assert "Session cleaned up successfully (deleted temporary file(s))" in captured.out
+    assert (
+        "Session closed (its temporary files are removed once unused)" in captured.out
+    )
 
 
 def test_shutdown(capsys):
@@ -360,20 +518,20 @@ def test_shutdown(capsys):
     mock_client = MagicMock()
     mock_client.return_value.futures = "some futures"
     pn.state.cache["dask_client"] = mock_client
-    app_construction._shutdown()
-    mock_controller1.cleanup_temp_file.assert_called_once()
-    mock_controller2.cleanup_temp_file.assert_called_once()
+    app_server._shutdown()
+    mock_controller1.close.assert_called_once()
+    mock_controller2.close.assert_called_once()
     mock_client.cancel.assert_called_once_with(mock_client.futures, force=True)
     mock_client.close.assert_called_once()
     captured = capsys.readouterr()
-    assert captured.out.count("Session cleaned up successfully") == 2
+    assert captured.out.count("Session closed") == 2
     assert "Closing Dask client" in captured.out
     assert "Stopping app" in captured.out
     assert pn.state.cache == {}
 
 
-@patch("climepi.app._app_construction.signal", autospec=True)
-@patch("climepi.app._app_construction._shutdown", autospec=True)
+@patch("climepi.app._server.signal", autospec=True)
+@patch("climepi.app._server._shutdown", autospec=True)
 def test_set_shutdown(mock_shutdown, mock_signal):
     """Unit test for the _set_shutdown method."""
     server = MagicMock()
@@ -407,7 +565,7 @@ def test_set_shutdown(mock_shutdown, mock_signal):
 
     mock_signal.signal.side_effect = _signal
 
-    app_construction._set_shutdown(server, threaded=True)
+    app_server._set_shutdown(server, threaded=True)
     assert server.is_alive()
     out = server.stop()
     assert out == "stopped"
@@ -426,13 +584,22 @@ def test_set_shutdown(mock_shutdown, mock_signal):
     assert mock_shutdown.call_count == 3
 
 
-@patch("climepi.app._app_construction.os.kill", autospec=True)
-@patch("climepi.app._app_construction.os.getpid", return_value=1234)
+@patch("climepi.app._server.signal", autospec=True)
+def test_set_shutdown_outside_main_thread(mock_signal):
+    """Test that signal handlers are only installed from the main thread."""
+    thread = threading.Thread(target=app_server._set_shutdown, args=(MagicMock(), True))
+    thread.start()
+    thread.join()
+    mock_signal.signal.assert_not_called()
+
+
+@patch("climepi.app._server.os.kill", autospec=True)
+@patch("climepi.app._server.os.getpid", return_value=1234)
 def test_extend_signal_handler(_, mock_kill):
     """Unit test for the _extend_signal_handler function."""
     original_handler = MagicMock()
     extension = MagicMock()
-    new_handler = app_construction._extend_signal_handler(original_handler, extension)
+    new_handler = app_server._extend_signal_handler(original_handler, extension)
     new_handler("a signum", "a frame")
     extension.assert_called_once_with()
     original_handler.assert_called_once_with("a signum", "a frame")
@@ -448,14 +615,50 @@ def test_extend_signal_handler(_, mock_kill):
     mock_kill.assert_not_called()
     # Check case where original is SIG_DFL
     extension.reset_mock()
-    new_handler2 = app_construction._extend_signal_handler(signal.SIG_DFL, extension)
+    new_handler2 = app_server._extend_signal_handler(signal.SIG_DFL, extension)
     new_handler2(signal.SIGTERM, "a frame")
     extension.assert_called_once_with()
     mock_kill.assert_called_once_with(1234, signal.SIGTERM)
     # Check case where original is signal.SIG_IGN
     extension.reset_mock()
     mock_kill.reset_mock()
-    new_handler3 = app_construction._extend_signal_handler(signal.SIG_IGN, extension)
+    new_handler3 = app_server._extend_signal_handler(signal.SIG_IGN, extension)
     new_handler3("a signum", "a frame")
     extension.assert_called_once_with()
     mock_kill.assert_not_called()
+
+
+def test_quiet_known_messages():
+    """Test that library messages needing no action are left out of the output."""
+    param_logger = app_server.param.get_logger()
+    handler = param_logger.handlers[0]
+    filters = list(handler.filters)
+    known = app_server._KnownMessageFilter
+    handler.filters[:] = [item for item in filters if not isinstance(item, known)]
+    records = []
+    try:
+        with warnings.catch_warnings():
+            app_server._quiet_known_messages()
+            app_server._quiet_known_messages()  # filters are added once
+            assert not param_logger.propagate
+            assert sum(isinstance(item, known) for item in handler.filters) == 1
+            with patch.object(handler, "emit", side_effect=records.append):
+                logger = param_logger.getChild("CurvePlot01")
+                logger.warning(
+                    "Converting cftime.datetime from a non-standard calendar (noleap)"
+                )
+                logger.warning(
+                    "sizing_mode=None on Row is overridden by a child's sizing"
+                )
+                logger.warning("Something else")
+            assert [record.getMessage() for record in records] == ["Something else"]
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.warn(
+                    "invalid value encountered in create_collection",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            assert not caught
+    finally:
+        param_logger.propagate = True
+        handler.filters[:] = filters

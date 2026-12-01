@@ -1,6 +1,6 @@
 """Unit tests for the _base module of the climdata subpackage."""
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -50,12 +50,14 @@ def test_get_climate_data(data_source):
                 frequency=frequency,
                 subset=subset,
                 save_dir=save_dir,
+                progress=None,
             )
         elif data_source == "glens":
             mock_data_getter.assert_called_once_with(
                 frequency=frequency,
                 subset=subset,
                 save_dir=save_dir,
+                progress=None,
             )
         elif data_source == "isimip":
             mock_data_getter.assert_called_once_with(
@@ -65,6 +67,7 @@ def test_get_climate_data(data_source):
                 subset_check_interval=10,
                 max_subset_wait_time=max_subset_wait_time,
                 subset_method="remote",
+                progress=None,
             )
         else:
             raise ValueError("Should not be here.")
@@ -152,6 +155,18 @@ def test_get_data_getter(data_source):
     assert result._frequency == frequency
     assert result._subset == subset
     assert str(result._save_dir) == save_dir
+
+
+def test_get_data_getter_progress():
+    """Test that _get_data_getter passes the progress callback to every source."""
+    for data_source in climdata._base._data_getter_classes():
+        progress = MagicMock()
+        result = climdata._base._get_data_getter(data_source, progress=progress)
+        assert result._progress is progress
+        result._report_progress("Doing something...", 0.5)
+        progress.assert_called_once_with("Doing something...", 0.5)
+    result = climdata._base._get_data_getter("lens2")
+    assert isinstance(result._progress, climdata._utils._ConsoleProgress)
 
 
 def test_get_data_getter_subset_method():

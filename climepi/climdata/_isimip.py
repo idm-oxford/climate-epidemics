@@ -21,6 +21,23 @@ from climepi.climdata._data_getter_class import ClimateDataGetter
 from climepi.climdata._utils import _standardize_names_and_units
 
 
+class SubsetPendingError(TimeoutError):
+    """
+    ISIMIP server-side subsetting did not finish within the maximum wait time.
+
+    Parameters
+    ----------
+    message : str
+        Description of the error.
+    job_urls : list of str
+        Status URLs of the unfinished subsetting jobs.
+    """
+
+    def __init__(self, message: str, job_urls: list[str]) -> None:
+        super().__init__(message)
+        self.job_urls = job_urls
+
+
 class ISIMIPDataGetter(ClimateDataGetter):
     """
     Class for accessing and downloading ISIMIP data.
@@ -64,6 +81,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
         "ec-earth3",
         "miroc6",
     ]
+    optional_scenarios = ["ssp245"]
     available_realizations = [0]
     lon_res = 0.5
     lat_res = 0.5
@@ -229,13 +247,19 @@ class ISIMIPDataGetter(ClimateDataGetter):
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise TimeoutError(
+                    raise SubsetPendingError(
                         "ISIMIP subsetting is still in progress. Run the same request "
                         "again later, increase 'max_subset_wait_time', or use "
                         "subset_method='local' to download the original files. "
-                        "Pending jobs:\n" + "\n".join(pending)
+                        "Pending jobs:\n" + "\n".join(pending),
+                        pending,
                     )
-                time.sleep(min(self._subset_check_interval, remaining))
+                self._wait(
+                    min(self._subset_check_interval, remaining),
+                    "Waiting for the ISIMIP server to subset the data "
+                    f"({len(jobs) - len(pending)} of {len(jobs)} jobs finished). "
+                    "Check progress at:\n" + "\n".join(pending),
+                )
                 for url in pending:
                     response = session.get(url, timeout=30)
                     response.raise_for_status()
@@ -250,11 +274,14 @@ class ISIMIPDataGetter(ClimateDataGetter):
         assert self._client_results is not None
         assert self._temp_save_dir is not None
         temp_file_names = []
-        for result in self._client_results:
+        count = len(self._client_results)
+        for number, result in enumerate(self._client_results, start=1):
             known_hash = None
             if result.get("checksum") and result.get("checksum_type"):
                 known_hash = f"{result['checksum_type']}:{result['checksum']}"
-            download_path = self._download_file(result["file_url"], known_hash)
+            download_path = self._download_file(
+                result["file_url"], known_hash, number=number, count=count
+            )
             if download_path.suffix == ".zip":
                 with zipfile.ZipFile(download_path) as archive:
                     files = [
@@ -344,6 +371,7 @@ class ISIMIP3aDataGetter(ISIMIPDataGetter):
     data_source = "isimip3a"
     available_years = list(range(1901, 2020))
     available_scenarios = ["obsclim"]
+    optional_scenarios = ["counterclim"]
     available_models = ["gswp3-w5e5"]
     _simulation_round = "ISIMIP3a"
     _catalog_filters = {"product": "InputData"}
@@ -356,6 +384,7 @@ class ISIMIP4aDataGetter(ISIMIPDataGetter):
     data_source = "isimip4a"
     available_years = list(range(1901, 2026))
     available_scenarios = ["obsclim"]
+    optional_scenarios = []
     available_models = ["gswp3-era5"]
     _simulation_round = "ISIMIP4a"
     _catalog_filters = {"resolution": "30arcmin"}
@@ -368,9 +397,21 @@ class ISIMIP4bDataGetter(ISIMIPDataGetter):
     data_source = "isimip4b"
     available_years = list(range(2022, 2101))
     available_scenarios = ["esm-scen7-vl", "esm-scen7-h"]
+    optional_scenarios = ["esm-hist"]
     available_models = ["ec-earth3-esm-1-1", "ukesm1-3-ll"]
     _simulation_round = "ISIMIP4b"
     _catalog_filters = {"resolution": "30arcmin", "bias_adjustment": "era5"}
+
+    @classmethod
+    def year_limits(
+        cls, scenarios: list[str], realizations: list[int]
+    ) -> tuple[int, int]:
+        """Return the common years for the selected ISIMIP4b runs."""
+        if "esm-hist" not in scenarios:
+            return super().year_limits(scenarios, realizations)
+        # The historical scenario covers 1850 to 2021, before the future scenarios.
+        first = 1850 if set(scenarios) == {"esm-hist"} else min(cls.available_years)
+        return first, 2021
 
 
 def _request_session() -> requests.Session:

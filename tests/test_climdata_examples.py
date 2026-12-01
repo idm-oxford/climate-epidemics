@@ -211,3 +211,10 @@ def test_make_all_examples(
     mock_get_example_dataset.assert_any_call(
         "leave", base_dir=base_dir, force_remake=force_remake
     )
+
+
+def test_example_names():
+    """Test that each example dataset has a distinct, short readable name."""
+    names = [details["name"] for details in climdata.EXAMPLES.values()]
+    assert all(isinstance(name, str) and 0 < len(name) <= 60 for name in names)
+    assert len(set(names)) == len(names)

@@ -5,24 +5,31 @@ import os
 import signal
 import sys
 import traceback
+import warnings
+from threading import current_thread, main_thread
 from typing import Any, Callable, Literal, overload
 
 import bokeh
 import panel as pn
+import param
 from dask.distributed import Client
 
-from climepi.app._app_classes_methods import Controller
+from climepi.app._controller import Controller
 from climepi.app._dask_port_address import DASK_SCHEDULER_ADDRESS
+from climepi.app._layout import build_page
 
 
 def run_app(
     clim_dataset_example_base_dir: str | os.PathLike | None = None,
     clim_dataset_example_names: list[str] | None = None,
-    enable_custom_clim_dataset: bool = False,
-    custom_clim_data_dir: str | os.PathLike | None = None,
+    *,
     epi_model_example_names: list[str] | None = None,
     enable_custom_epi_model: bool = True,
     dask_distributed: bool = False,
+    enable_climate_download: bool = False,
+    enable_local_files: bool = False,
+    enable_custom_clim_dataset: bool | None = None,
+    custom_clim_data_dir: str | os.PathLike | None = None,
     **kwargs: Any,
 ) -> pn.io.server.Server | pn.io.threads.StoppableThread:
     """
@@ -35,18 +42,12 @@ def run_app(
         datasets will be downloaded to and accessed from the OS cache.
     clim_dataset_example_names: list of str
         List of example names for climate datasets, optional. If None, the default list
-        in ``climdata.EXAMPLE_NAMES`` is used.
-    enable_custom_clim_dataset: bool
-        Whether to enable the option to load a custom climate dataset. Default is
-        ``False``. If ``True``, :func:`xarray.open_mfdataset()` will be called on all
-        netCDF files in the directory specified by ``custom_clim_data_dir`` if the
-        loading of custom data is triggered.
-    custom_clim_data_dir: str or pathlib.Path
-        Directory containing the custom climate dataset. Must be specified if
-        ``enable_custom_clim_dataset`` is ``True``.
+        in ``climdata.EXAMPLE_NAMES`` is used. These are the keys of
+        ``climdata.EXAMPLES``; the app shows each example's ``"name"`` entry instead.
     epi_model_example_names: list of str
         List of example names for epidemiological models, optional. If None, the default
-        list in ``epimod.EXAMPLE_NAMES`` is used.
+        list in ``epimod.EXAMPLE_NAMES`` is used. These are the keys of
+        ``epimod.EXAMPLES``; the app shows each example's ``"name"`` entry instead.
     enable_custom_epi_model: bool
         Whether to enable the option to specify a custom temperature range in which
         transmission can occur. Default is ``True``.
@@ -56,6 +57,24 @@ def run_app(
         use the distributed scheduler, a Dask local cluster must be started from a
         separate terminal by running ``python -m climepi.app.cluster`` before starting
         the app.
+    enable_climate_download: bool
+        Enable retrieving climate data from the sources supported by
+        :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
+        temporary folder or (if ``enable_local_files`` is also ``True``) a folder on the
+        machine running the app, to which data in the temporary folder can also be
+        exported. Intended for local use. The command-line launcher enables this option
+        automatically.
+    enable_local_files: bool
+        Enable opening NetCDF files, or CSV time series, saved on the machine running
+        the app as climate data, and saving retrieved data to its folders. App users can
+        browse that machine's folders, so only enable this when running the app for
+        yourself. The command-line launcher enables this option automatically.
+    enable_custom_clim_dataset: bool, optional
+        Deprecated: use ``enable_local_files``, which lets app users open files from
+        any folder. ``True`` enables ``enable_local_files``.
+    custom_clim_data_dir: str or pathlib.Path, optional
+        Deprecated and ignored: with ``enable_local_files``, app users choose files
+        from any folder.
     **kwargs
         Additional keyword arguments to pass to :func:`panel.serve()`.
 
@@ -64,27 +83,30 @@ def run_app(
     panel.io.server.Server or panel.io.threads.StoppableThread
         The server or thread running the app (return value of :func:`panel.serve()`).
     """
+    if enable_custom_clim_dataset is not None or custom_clim_data_dir is not None:
+        warnings.warn(
+            "'enable_custom_clim_dataset' and 'custom_clim_data_dir' are deprecated "
+            "and will be removed in a future version. Use 'enable_local_files=True', "
+            "which lets app users open files from any folder on the computer running "
+            "the app.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        enable_local_files = enable_local_files or bool(enable_custom_clim_dataset)
     logger = get_logger(name="setup")
     logger.info("Setting up the app")
+    _quiet_known_messages()
 
     _setup_dask(dask_distributed=dask_distributed)
-
-    def session_created(
-        session_context: bokeh.application.application.SessionContext,
-    ) -> None:
-        logger_session = get_logger(name="session")
-        logger_session.info("Session created")
-
-    pn.state.on_session_created(session_created)
 
     def session():
         return _session(
             clim_dataset_example_base_dir=clim_dataset_example_base_dir,
             clim_dataset_example_names=clim_dataset_example_names,
-            enable_custom_clim_dataset=enable_custom_clim_dataset,
-            custom_clim_data_dir=custom_clim_data_dir,
             epi_model_example_names=epi_model_example_names,
             enable_custom_epi_model=enable_custom_epi_model,
+            enable_climate_download=enable_climate_download,
+            enable_local_files=enable_local_files,
         )
 
     start = kwargs.get("start", True)
@@ -105,6 +127,40 @@ def run_app(
         server.start()
         server.io_loop.start()
     return server
+
+
+# Library messages that need no action in the app: Bokeh draws dates in the standard
+# calendar, and Panel lays out each plot in two steps.
+_KNOWN_LOG_MESSAGES = (
+    "Converting cftime.datetime from a non-standard calendar",
+    "by a child's sizing",
+)
+
+
+class _KnownMessageFilter(logging.Filter):
+    """Leave out log messages that need no action in the app."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Return whether to show a record."""
+        message = record.getMessage()
+        return not any(text in message for text in _KNOWN_LOG_MESSAGES)
+
+
+def _quiet_known_messages() -> None:
+    # Leave library warnings that need no action out of the app's output. Param's
+    # own handler shows its messages, so they are not also passed to the handler
+    # that the server adds to the root logger.
+    param_logger = param.get_logger()
+    param_logger.propagate = False
+    for handler in param_logger.handlers:
+        if not any(isinstance(item, _KnownMessageFilter) for item in handler.filters):
+            handler.addFilter(_KnownMessageFilter())
+    # Cartopy projects map boundaries through geometries that shapely warns about.
+    warnings.filterwarnings(
+        "ignore",
+        message="invalid value encountered in create_collection",
+        category=RuntimeWarning,
+    )
 
 
 @pn.cache()
@@ -137,6 +193,7 @@ def get_logger(name: str) -> logging.Logger:
 
 
 def _setup_dask(dask_distributed: bool) -> None:
+    # Connect to a Dask local cluster if requested.
     logger = get_logger(name="setup")
     if dask_distributed:
         try:
@@ -157,29 +214,31 @@ def _session(
     *,
     clim_dataset_example_base_dir: str | os.PathLike | None,
     clim_dataset_example_names: list[str] | None,
-    enable_custom_clim_dataset: bool,
-    custom_clim_data_dir: str | os.PathLike | None,
     epi_model_example_names: list[str] | None,
     enable_custom_epi_model: bool,
+    enable_climate_download: bool = False,
+    enable_local_files: bool = False,
 ):
-    # Get the template and controller
-
-    template, controller = _layout(
+    # Create a session's controller and page, and clean up when it ends.
+    get_logger(name="session").info("Session created")
+    controller = Controller(
         clim_dataset_example_base_dir=clim_dataset_example_base_dir,
         clim_dataset_example_names=clim_dataset_example_names,
-        enable_custom_clim_dataset=enable_custom_clim_dataset,
-        custom_clim_data_dir=custom_clim_data_dir,
         epi_model_example_names=epi_model_example_names,
         enable_custom_epi_model=enable_custom_epi_model,
+        enable_climate_download=enable_climate_download,
+        enable_local_files=enable_local_files,
+    )
+    template = build_page(
+        controller,
+        enable_climate_download=enable_climate_download,
+        enable_local_files=enable_local_files,
     )
 
     assert pn.state.curdoc is not None
     assert pn.state.curdoc.session_context is not None
     session_id = pn.state.curdoc.session_context.id
-    pn.state.cache["controllers"] = {
-        **pn.state.cache.get("controllers", {}),
-        session_id: controller,
-    }
+    pn.state.cache.setdefault("controllers", {})[session_id] = controller
 
     # Ensure temp files are cleaned up when a session is closed
 
@@ -188,65 +247,30 @@ def _session(
     return template
 
 
-def _layout(
-    *,
-    clim_dataset_example_base_dir: str | os.PathLike | None,
-    clim_dataset_example_names: list[str] | None,
-    enable_custom_clim_dataset: bool,
-    custom_clim_data_dir: str | os.PathLike | None,
-    epi_model_example_names: list[str] | None,
-    enable_custom_epi_model: bool,
-):
-    # Define the layout of the app
-
-    template = pn.template.BootstrapTemplate(title="climepi app")
-
-    controller = Controller(
-        clim_dataset_example_base_dir=clim_dataset_example_base_dir,
-        clim_dataset_example_names=clim_dataset_example_names,
-        enable_custom_clim_dataset=enable_custom_clim_dataset,
-        custom_clim_data_dir=custom_clim_data_dir,
-        epi_model_example_names=epi_model_example_names,
-        enable_custom_epi_model=enable_custom_epi_model,
-    )
-
-    data_controls = controller.data_controls
-    assert template.sidebar is not None
-    template.sidebar.append(data_controls)
-
-    clim_plot_controls = controller.clim_plot_controls
-    epi_plot_controls = controller.epi_plot_controls
-    clim_plot_view = controller.clim_plot_view
-    epi_model_plot_view = controller.epi_model_plot_view
-    epi_plot_view = controller.epi_plot_view
-
-    assert template.main is not None
-    template.main.append(
-        pn.Tabs(
-            ("Climate data", pn.Row(clim_plot_controls, clim_plot_view)),
-            ("Epidemiological model", pn.Row(epi_model_plot_view)),
-            ("Epidemiological projections", pn.Row(epi_plot_controls, epi_plot_view)),
-        )
-    )
-
-    return template, controller
-
-
 def _cleanup_session(session_id: str) -> None:
-    # Clean up the session
-    controller = pn.state.cache["controllers"].pop(session_id)
-    controller.cleanup_temp_file()
+    # Close a session's controller, if it is still open.
+    controller = pn.state.cache.get("controllers", {}).pop(session_id, None)
+    if controller is None:
+        return
     logger = get_logger(name="session")
-    logger.info("Session cleaned up successfully (deleted temporary file(s))")
+    try:
+        controller.close()
+    except Exception:
+        # Keep closing other sessions, e.g. when the app stops.
+        logger.exception("Could not close a session")
+        return
+    logger.info("Session closed (its temporary files are removed once unused)")
 
 
 def _session_destroyed(
     session_context: bokeh.application.application.SessionContext,
 ) -> None:
+    # Close the controller of a session that has ended.
     _cleanup_session(session_id=session_context.id)
 
 
 def _shutdown() -> None:
+    # Close all sessions and the Dask client when the app stops.
     logger = get_logger(name="stop")
     logger.info("Cleaning up sessions")
     session_ids = list(pn.state.cache.get("controllers", {}).keys())
@@ -268,15 +292,19 @@ def _set_shutdown(
     server: pn.io.threads.StoppableThread, threaded: Literal[True]
 ) -> None: ...
 def _set_shutdown(server, threaded):
+    # Close the sessions when the server stops or the process is interrupted.
     original_stop = server.stop
 
     def _stop():
+        # Close the sessions before stopping the server.
         if not threaded or server.is_alive():
             _shutdown()
         return original_stop()
 
     server.stop = _stop
 
+    if current_thread() is not main_thread():
+        return
     original_sigint = signal.getsignal(signal.SIGINT)
     original_sigterm = signal.getsignal(signal.SIGTERM)
 
@@ -287,6 +315,7 @@ def _set_shutdown(server, threaded):
 def _extend_signal_handler(
     original_handler: Any, extension: Callable[[], None]
 ) -> Callable[[Any, Any], None]:
+    # Run an extra function on a signal, then the original handler.
     def new_handler(signum, frame):
         try:
             extension()

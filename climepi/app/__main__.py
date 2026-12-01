@@ -2,7 +2,7 @@
 
 import argparse
 
-from climepi.app._app_construction import run_app
+from climepi.app._server import run_app
 
 parser = argparse.ArgumentParser(description="Run the climepi app locally.")
 parser.add_argument(
@@ -16,4 +16,8 @@ parser.add_argument(
 )
 
 args = parser.parse_args()
-run_app(dask_distributed=args.dask_distributed)
+run_app(
+    dask_distributed=args.dask_distributed,
+    enable_climate_download=True,
+    enable_local_files=True,
+)

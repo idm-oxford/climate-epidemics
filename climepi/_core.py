@@ -6,21 +6,24 @@ Contains the ClimEpiDatasetAccessor class for xarray datasets.
 
 from __future__ import annotations
 
-from typing import Any, Hashable, Literal, overload
+from typing import Any, Hashable, Literal, TypeVar, overload
 
 # Lazy imports (PEP 810) on Python 3.15+; no-op on earlier versions.
 __lazy_modules__ = ["scipy.stats", "holoviews", "xarray.plot.utils"]
 
 import holoviews as hv
 import numpy as np
+import pandas as pd
 import param
 import scipy.stats
 import xarray as xr
 from xarray.plot.utils import label_from_attrs
 
 from climepi._ensemble_stats import (
+    _DEFAULT_POLYFIT_DEG,
     _ensemble_stats_direct,
     _ensemble_stats_fit,
+    _resolve_internal_variability_method,
 )
 from climepi._geocoding import geocode
 from climepi._xcdat import (
@@ -35,6 +38,11 @@ from climepi.utils import (
     add_var_attrs_from_other,
     list_non_bnd_data_vars,
 )
+
+_T_Xarray = TypeVar("_T_Xarray", xr.Dataset, xr.DataArray)
+
+# Time steps more than this many times the median time step are gaps in plots.
+_TIME_GAP_FACTOR = 1.5
 
 
 @xr.register_dataset_accessor("climepi")
@@ -66,9 +74,11 @@ class ClimEpiDatasetAccessor:
             Keyword arguments to pass to the model's run method. For suitability models,
             passing ``return_yearly_portion_suitable=True`` will return the number of
             days/months suitable each year (depending on the resolution of the data),
-            rather than the full suitability dataset, and additionally passing a value
-            for ``suitability_threshold`` will set the minimum suitability threshold
-            for a day/month to be considered suitable (default is 0).
+            rather than the full suitability dataset. Additionally passing a value for
+            ``suitability_threshold`` will then set the minimum suitability threshold
+            for a day/month to be considered suitable (default is 0), and passing
+            ``drop_incomplete=True`` will leave out years that the data do not fully
+            cover (default is ``False``).
 
         Returns
         -------
@@ -103,7 +113,9 @@ class ClimEpiDatasetAccessor:
         :class:`~geopy.geocoders.Nominatim` geocoder (uses OpenStreetMap data
         https://openstreetmap.org/copyright). Returns a dataset with a new "location"
         coordinate, which is used as a dimension coordinate in place of the lon and lat
-        coordinates if multiple locations are provided.
+        coordinates if multiple locations are provided. When a single location is
+        geocoded, the full address found is stored in the ``geocoded_address``
+        attribute of the ``location`` coordinate, so that the match can be checked.
 
         Parameters
         ----------
@@ -153,11 +165,15 @@ class ClimEpiDatasetAccessor:
                 data_vars=concat_vars,
                 coords=["lat", "lon", "location"],
             ).swap_dims(location_dim="location")
+            # Concatenation keeps the first location's attributes, so drop its address.
+            ds_new["location"].attrs.pop("geocoded_address", None)
             return ds_new
+        address = None
         if lon is None and lat is None:
             location_geopy = geocode(location, **kwargs)
             lat = location_geopy.latitude
             lon = location_geopy.longitude  # in the range [-180, 180]
+            address = location_geopy.address
         elif lon is None or lat is None:
             raise ValueError(
                 "If 'lon' or 'lat' is provided, both 'lon' and 'lat' must be provided.",
@@ -174,12 +190,16 @@ class ClimEpiDatasetAccessor:
             lon = lon + 360
         ds_new = self._obj.sel(lat=lat, lon=lon, method="nearest")
         ds_new = ds_new.assign_coords(location=location)
+        if address is not None:
+            ds_new["location"].attrs["geocoded_address"] = address
         return ds_new
 
     def temporal_group_average(
         self,
         data_var: Hashable | list[Hashable] | None = None,
         frequency: Literal["daily", "monthly", "yearly"] = "yearly",
+        *,
+        drop_incomplete: bool = False,
         **kwargs: Any,
     ) -> xr.Dataset:
         """
@@ -195,6 +215,14 @@ class ClimEpiDatasetAccessor:
         frequency : str, optional
             Frequency to compute the group average for (options are 'yearly', 'monthly'
             or 'daily'). Default is 'yearly'.
+        drop_incomplete : bool, optional
+            Whether to leave out each period (year, month or day) that the time bounds
+            of the data do not fully cover, such as a year for which there are only
+            data for some months. A period is complete if the summed lengths of the
+            time steps in it (from the time bounds, which are added if not present)
+            match its length. A ``ValueError`` is raised if no period is complete.
+            Default is ``False``, which averages over the time steps in each period,
+            however few.
         **kwargs : dict, optional
             Additional keyword arguments to pass to
             :meth:`xcdat.temporal.group_average`.
@@ -211,7 +239,12 @@ class ClimEpiDatasetAccessor:
             data_var_list = self._process_data_var_argument(data_var, as_list=True)
             return xr.merge(
                 [
-                    self.temporal_group_average(data_var_curr, frequency, **kwargs)
+                    self.temporal_group_average(
+                        data_var_curr,
+                        frequency,
+                        drop_incomplete=drop_incomplete,
+                        **kwargs,
+                    )
                     for data_var_curr in data_var_list
                 ],
                 compat="no_conflicts",  # will become xarray default
@@ -223,12 +256,24 @@ class ClimEpiDatasetAccessor:
             # boolean data types
             ds_copy = self._obj.copy()
             ds_copy[data_var] = ds_copy[data_var].astype("float64")
-            return ds_copy.climepi.temporal_group_average(data_var, frequency, **kwargs)
-        xcdat_freq_map = {"yearly": "year", "monthly": "month", "daily": "day"}
+            return ds_copy.climepi.temporal_group_average(
+                data_var, frequency, drop_incomplete=drop_incomplete, **kwargs
+            )
+        xcdat_freq_map: dict[str, Literal["year", "month", "day"]] = {
+            "yearly": "year",
+            "monthly": "month",
+            "daily": "day",
+        }
         xcdat_freq = xcdat_freq_map[frequency]
         # Add time bounds if necessary and ensure these are loaded into memory (can
         # play weirdly with Dask otherwise)
         ds_in = self._obj.bounds.add_missing_bounds(axes="T")
+        if "calendar" not in ds_in.time.encoding:
+            # xcdat reads the calendar from the encoding, which is only set for data
+            # read from files (not, e.g., for lazily opened ERA5 data).
+            time = ds_in.time.copy()
+            time.encoding["calendar"] = time.dt.calendar
+            ds_in = ds_in.assign_coords(time=time)
         ds_in["time_bnds"] = ds_in["time_bnds"].compute()
         # Compute the group average
         ds_m = ds_in.temporal.group_average(data_var, freq=xcdat_freq, **kwargs)
@@ -247,10 +292,16 @@ class ClimEpiDatasetAccessor:
         centered_times = center_times(ds_m[["time", "time_bnds"]])
         ds_m["time"] = centered_times.time
         ds_m["time_bnds"] = centered_times.time_bnds
+        if drop_incomplete:
+            ds_m = _drop_incomplete_periods(ds_m, ds_in, period=xcdat_freq)
         return ds_m
 
     def yearly_average(
-        self, data_var: Hashable | list[Hashable] | None = None, **kwargs: Any
+        self,
+        data_var: Hashable | list[Hashable] | None = None,
+        *,
+        drop_incomplete: bool = False,
+        **kwargs: Any,
     ) -> xr.Dataset:
         """
         Compute the yearly mean of a data variable.
@@ -262,6 +313,10 @@ class ClimEpiDatasetAccessor:
         data_var : Hashable or list of Hashable, optional
             Name(s) of the data variable(s) to compute the yearly mean for. If not
             provided, all non-bounds data variables will be used.
+        drop_incomplete : bool, optional
+            Whether to leave out years that the time bounds of the data do not fully
+            cover (see :meth:`~xarray.Dataset.climepi.temporal_group_average`). Default
+            is ``False``.
         **kwargs : dict, optional
             Additional keyword arguments to pass to
             :meth:`xcdat.temporal.group_average`.
@@ -272,11 +327,18 @@ class ClimEpiDatasetAccessor:
             A new dataset containing the yearly mean of the selected data variable(s).
         """
         return self.temporal_group_average(
-            data_var=data_var, frequency="yearly", **kwargs
+            data_var=data_var,
+            frequency="yearly",
+            drop_incomplete=drop_incomplete,
+            **kwargs,
         )
 
     def monthly_average(
-        self, data_var: Hashable | list[Hashable] | None = None, **kwargs: Any
+        self,
+        data_var: Hashable | list[Hashable] | None = None,
+        *,
+        drop_incomplete: bool = False,
+        **kwargs: Any,
     ) -> xr.Dataset:
         """
         Compute the monthly mean of a data variable.
@@ -288,6 +350,10 @@ class ClimEpiDatasetAccessor:
         data_var : Hashable or list of Hashable, optional
             Name(s) of the data variable(s) to compute the monthly mean for. If not
             provided, all non-bounds data variables will be used.
+        drop_incomplete : bool, optional
+            Whether to leave out months that the time bounds of the data do not fully
+            cover (see :meth:`~xarray.Dataset.climepi.temporal_group_average`). Default
+            is ``False``.
         **kwargs : dict, optional
             Additional keyword arguments to pass to
             :meth:`xcdat.temporal.group_average`.
@@ -299,13 +365,18 @@ class ClimEpiDatasetAccessor:
             variable(s).
         """
         return self.temporal_group_average(
-            data_var=data_var, frequency="monthly", **kwargs
+            data_var=data_var,
+            frequency="monthly",
+            drop_incomplete=drop_incomplete,
+            **kwargs,
         )
 
     def yearly_portion_suitable(
         self,
         suitability_var_name: Hashable | None = None,
         suitability_threshold: float = 0,
+        *,
+        drop_incomplete: bool = False,
     ) -> xr.Dataset:
         """
         Calculate the portion of each year that is suitable given suitability data.
@@ -322,6 +393,11 @@ class ClimEpiDatasetAccessor:
         suitability_threshold : float, optional
             Minimum suitability threshold for a month to be considered suitable. Default
             is 0.
+        drop_incomplete : bool, optional
+            Whether to leave out years that the time bounds of the data do not fully
+            cover (see :meth:`~xarray.Dataset.climepi.temporal_group_average`), rather
+            than counting the suitable months or days in the part of the year covered.
+            Default is ``False``.
 
         Returns
         -------
@@ -359,11 +435,15 @@ class ClimEpiDatasetAccessor:
             .sum("time")
             .rename(suitable="portion_suitable", year="time")
         )
-        # Convert years to datetime objects and add bounds - note this approach is
-        # involves calculating a yearly average and is likely inefficient, particularly
-        # if not using Dask.
-        ds_yearly_avg = self._obj.climepi.yearly_average(suitability_var_name)
-        ds_portion_suitable = ds_portion_suitable.assign_coords(time=ds_yearly_avg.time)
+        # Convert years to datetime objects and add bounds (leaving out incomplete years
+        # if required) - note this approach involves calculating a yearly average and is
+        # likely inefficient, particularly if not using Dask.
+        ds_yearly_avg = self._obj.climepi.yearly_average(
+            suitability_var_name, drop_incomplete=drop_incomplete
+        )
+        ds_portion_suitable = ds_portion_suitable.sel(
+            time=ds_yearly_avg.time.dt.year.values
+        ).assign_coords(time=ds_yearly_avg.time)
         ds_portion_suitable = add_bnds_from_other(ds_portion_suitable, ds_yearly_avg)
         # Add long_name attribute
         ds_portion_suitable["portion_suitable"].attrs = {
@@ -378,7 +458,7 @@ class ClimEpiDatasetAccessor:
         uncertainty_level: float = 90,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
     ) -> xr.Dataset:
         """
@@ -393,15 +473,17 @@ class ClimEpiDatasetAccessor:
             Uncertainty level (percentage) for computing ensemble percentiles. Default
             is 90.
         internal_variability_method : str, optional
-            Whether to compute statistics directly at each time point ('direct') or
-            to estimate them using a polynomial ('polyfit') or spline ('splinefit')
-            fit to the time series, assuming the variance is constant in time. By
-            default, the 'direct' method is used if multiple realizations are available
-            (i.e., the dataset has a non-singleton 'realization' dimension), and the
-            'polyfit' method is used if only a single realization is available. Note
-            that if the 'splinefit' method is used and the dataset has a non-singleton
-            'realization' dimension, then the spline fit is applied to the mean of the
-            realizations at each time point.
+            Whether to compute statistics directly at each time point ('direct') or to
+            estimate them using a polynomial ('polyfit') or spline ('splinefit') fit to
+            the time series, assuming the variance is constant in time. By default, the
+            'direct' method is used if multiple realizations are available (i.e., the
+            dataset has a non-singleton 'realization' dimension), and the 'polyfit'
+            method is used if only a single realization is available, provided there are
+            more than ``deg + 1`` time points to estimate the variance from (otherwise,
+            internal variability is not estimated). Note that if the 'splinefit' method
+            is used and the dataset has a non-singleton 'realization' dimension, then
+            the spline fit is applied to the mean of the realizations at each time
+            point.
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -420,12 +502,9 @@ class ClimEpiDatasetAccessor:
         data_var_list = self._process_data_var_argument(data_var, as_list=True)
         # Drop bounds for now (re-add at end)
         ds_raw = self._obj[data_var_list]
-        if internal_variability_method is None:
-            internal_variability_method = (
-                "direct"
-                if ("realization" in self._obj.dims and self._obj.realization.size > 1)
-                else "polyfit"
-            )
+        internal_variability_method = _resolve_internal_variability_method(
+            self._obj, internal_variability_method, deg=deg
+        )
         if internal_variability_method == "direct":
             ds_stat = _ensemble_stats_direct(
                 ds_raw, uncertainty_level=uncertainty_level
@@ -455,7 +534,7 @@ class ClimEpiDatasetAccessor:
         fraction: bool = False,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
     ) -> xr.Dataset:
         """
@@ -478,7 +557,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -570,7 +651,7 @@ class ClimEpiDatasetAccessor:
         uncertainty_level: float = 90,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
     ) -> xr.Dataset:
         """
@@ -593,7 +674,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -609,6 +692,9 @@ class ClimEpiDatasetAccessor:
             selected data variable(s) along a new 'level' dimension.
         """
         data_var_list = self._process_data_var_argument(data_var, as_list=True)
+        internal_variability_method = _resolve_internal_variability_method(
+            self._obj, internal_variability_method, deg=deg
+        )
         ds_raw = self._obj[data_var_list].squeeze()  # drops bounds for now
         # Make "scenario", "model" and "realization" dimensions of the data variable if
         # they are not present or are (singleton) non-dimension coordinates (reduces
@@ -740,7 +826,13 @@ class ClimEpiDatasetAccessor:
         """
         Generate a time series plot of a data variable.
 
-        Wraps :meth:`hvplot.hvPlot.line`.
+        Wraps :meth:`hvplot.hvPlot.line`, or :meth:`hvplot.hvPlot.scatter` when
+        there is a single timestamp.
+
+        Lines break at gaps in time, so that, for example, data for only 2020 and 2100
+        are not joined across the years between. A gap is a time step more than 1.5
+        times the median time step, and a time point with missing values is inserted
+        at its midpoint.
 
         Parameters
         ----------
@@ -748,7 +840,7 @@ class ClimEpiDatasetAccessor:
             Name of the data variable to plot. If not provided, the function
             will attempt to automatically select a suitable variable.
         **kwargs : dict
-            Additional keyword arguments to pass to :meth:`hvplot.hvPlot.line`.
+            Additional keyword arguments to pass to the plotting method.
 
         Returns
         -------
@@ -758,10 +850,15 @@ class ClimEpiDatasetAccessor:
         import hvplot.xarray  # noqa  (registers DataArray.hvplot accessor)
 
         data_var = self._process_data_var_argument(data_var)
-        da_plot = self._obj[data_var].squeeze()
+        da_plot = self._obj[data_var]
+        singleton_dims = [
+            dim for dim, size in da_plot.sizes.items() if dim != "time" and size == 1
+        ]
+        da_plot = _insert_time_gaps(da_plot.squeeze(dim=singleton_dims))
         kwargs_hvplot = {"x": "time", **kwargs}
-        plot_obj = da_plot.hvplot.line(**kwargs_hvplot)
-        return plot_obj
+        if da_plot.sizes.get("time") == 1:
+            return da_plot.hvplot.scatter(**kwargs_hvplot)
+        return da_plot.hvplot.line(**kwargs_hvplot)
 
     def plot_map(
         self,
@@ -773,7 +870,9 @@ class ClimEpiDatasetAccessor:
         """
         Generate a map plot of a data variable.
 
-        Wraps :meth:`hvplot.hvPlot.quadmesh`.
+        Wraps :meth:`hvplot.hvPlot.quadmesh`. Data with longitudes from 0 to 360 are
+        plotted with longitudes from -180 to 180 (centering global maps on the prime
+        meridian), unless this would split a region crossing the antimeridian.
 
         Parameters
         ----------
@@ -797,7 +896,7 @@ class ClimEpiDatasetAccessor:
 
         data_var = self._process_data_var_argument(data_var)
         da_plot = (
-            self._obj[data_var]
+            _center_longitudes(self._obj[[data_var]])[data_var]
             .squeeze()
             .astype(
                 # quadmesh with project=True seems to require float dtype
@@ -828,7 +927,7 @@ class ClimEpiDatasetAccessor:
         fraction: bool = False,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
         **kwargs: Any,
     ) -> param.Parameterized:
@@ -840,6 +939,11 @@ class ClimEpiDatasetAccessor:
         creates an area plot showing these contributions over time.
 
         Wraps :meth:`hvplot.hvPlot.area`.
+
+        Areas break at gaps in time, so that, for example, data for only 2020 and 2100
+        are not joined across the years between. A gap is a time step more than 1.5
+        times the median time step. If there are gaps, the areas for each part of the
+        data between gaps are drawn separately and overlaid.
 
         Parameters
         ----------
@@ -856,7 +960,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -872,8 +978,6 @@ class ClimEpiDatasetAccessor:
         :mod:`holoviews` object
             The resulting plot object.
         """
-        import hvplot.xarray  # noqa  (registers Dataset.hvplot accessor)
-
         data_var = self._process_data_var_argument(data_var)
         da_var_decomp = self.variance_decomposition(
             data_var,
@@ -904,9 +1008,12 @@ class ClimEpiDatasetAccessor:
             "xlabel": xlabel,
             "ylabel": ylabel,
             "group_label": "Uncertainty type",
+            # Cycle through three colors, so that the areas drawn on each side of a gap
+            # in time match.
+            "color": hv.Cycle().values[:3],
             **kwargs,
         }
-        plot_obj = ds_plot.hvplot.area(**kwargs_hvplot)
+        plot_obj = _plot_areas(ds_plot, **kwargs_hvplot)
         return plot_obj
 
     def plot_uncertainty_interval_decomposition(
@@ -915,7 +1022,7 @@ class ClimEpiDatasetAccessor:
         uncertainty_level: float = 90,
         internal_variability_method: Literal["direct", "polyfit", "splinefit"]
         | None = None,
-        deg: int = 3,
+        deg: int = _DEFAULT_POLYFIT_DEG,
         lam: float | None = None,
         kwargs_baseline: dict[str, Any] | None = None,
         **kwargs_area: Any,
@@ -928,6 +1035,12 @@ class ClimEpiDatasetAccessor:
         for a data variable over time.
 
         Wraps :meth:`hvplot.hvPlot.area`.
+
+        Areas and the baseline line break at gaps in time, so that, for example, data
+        for only 2020 and 2100 are not joined across the years between. A gap is a time
+        step more than 1.5 times the median time step. If there are gaps, each area is
+        drawn separately for each part of the data between gaps, and a time point with
+        missing values is inserted in the baseline at the midpoint of each gap.
 
         Parameters
         ----------
@@ -943,7 +1056,9 @@ class ClimEpiDatasetAccessor:
             series, assuming the variance is constant in time. By default, the 'direct'
             method is used if multiple realizations are available (i.e., the dataset has
             a non-singleton 'realization' dimension), and the 'polyfit' method is used
-            if only a single realization is available.
+            if only a single realization is available, provided there are more than
+            ``deg + 1`` time points to estimate the variance from (otherwise, internal
+            variability is not estimated).
         deg : int, optional
             Degree of the polynomial to fit to the time series if using the 'polyfit'
             method (ignored if using other methods). Default is 3.
@@ -966,6 +1081,9 @@ class ClimEpiDatasetAccessor:
         import hvplot.xarray  # noqa  (registers Dataset.hvplot accessor)
 
         data_var = self._process_data_var_argument(data_var)
+        internal_variability_method = _resolve_internal_variability_method(
+            self._obj, internal_variability_method, deg=deg
+        )
         da_decomp = self.uncertainty_interval_decomposition(
             data_var,
             uncertainty_level=uncertainty_level,
@@ -1012,52 +1130,50 @@ class ClimEpiDatasetAccessor:
             **kwargs_area,
         }
 
+        def plot_band(lower: str, upper: str, **kwargs: Any) -> param.Parameterized:
+            # Plot the area between two levels of the decomposition.
+            ds_band = xr.Dataset(
+                {
+                    "lower": da_decomp.sel(level=lower, drop=True),
+                    "upper": da_decomp.sel(level=upper, drop=True),
+                }
+            )
+            return _plot_areas(ds_band, y="lower", y2="upper", **kwargs)
+
         # Plot uncertainty intervals
         plot_obj_list = []
         if "scenario" in self._obj.dims and self._obj.scenario.size > 1:
-            plot_obj_scenario_lower = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="scenario_lower", drop=True),
-                    "upper": da_decomp.sel(level="model_lower", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **kwargs_scenario)
-            plot_obj_scenario_upper = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="model_upper", drop=True),
-                    "upper": da_decomp.sel(level="scenario_upper", drop=True),
-                }
-            ).hvplot.area(
-                y="lower", y2="upper", **{**kwargs_scenario, **{"label": None}}
+            plot_obj_list.extend(
+                [
+                    plot_band("scenario_lower", "model_lower", **kwargs_scenario),
+                    plot_band(
+                        "model_upper",
+                        "scenario_upper",
+                        **{**kwargs_scenario, **{"label": None}},
+                    ),
+                ]
             )
-            plot_obj_list.extend([plot_obj_scenario_lower, plot_obj_scenario_upper])
         if "model" in self._obj.dims and self._obj.model.size > 1:
-            plot_obj_model_lower = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="model_lower", drop=True),
-                    "upper": da_decomp.sel(level="internal_lower", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **kwargs_model)
-            plot_obj_model_upper = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="internal_upper", drop=True),
-                    "upper": da_decomp.sel(level="model_upper", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **{**kwargs_model, **{"label": None}})
-            plot_obj_list.extend([plot_obj_model_lower, plot_obj_model_upper])
+            plot_obj_list.extend(
+                [
+                    plot_band("model_lower", "internal_lower", **kwargs_model),
+                    plot_band(
+                        "internal_upper",
+                        "model_upper",
+                        **{**kwargs_model, **{"label": None}},
+                    ),
+                ]
+            )
         if ("realization" in self._obj.dims and self._obj.realization.size > 1) or (
             internal_variability_method != "direct"
         ):
-            plot_obj_internal = xr.Dataset(
-                {
-                    "lower": da_decomp.sel(level="internal_lower", drop=True),
-                    "upper": da_decomp.sel(level="internal_upper", drop=True),
-                }
-            ).hvplot.area(y="lower", y2="upper", **kwargs_internal)
-            plot_obj_list.append(plot_obj_internal)
+            plot_obj_list.append(
+                plot_band("internal_lower", "internal_upper", **kwargs_internal)
+            )
         # Plot the baseline estimate
-        plot_obj_baseline = da_decomp.sel(level="baseline", drop=True).hvplot.line(
-            **kwargs_baseline
-        )
+        plot_obj_baseline = _insert_time_gaps(
+            da_decomp.sel(level="baseline", drop=True)
+        ).hvplot.line(**kwargs_baseline)
         plot_obj_list.append(plot_obj_baseline)
         # Collate the plots
         plot_obj = hv.Overlay(plot_obj_list).collate()
@@ -1104,3 +1220,94 @@ class ClimEpiDatasetAccessor:
             """Multiple data variables present. The data variable to use must be
             specified."""
         )
+
+
+def _drop_incomplete_periods(
+    ds_m: xr.Dataset, ds_in: xr.Dataset, period: Literal["year", "month", "day"]
+) -> xr.Dataset:
+    # Leave out each period of a temporal group average ds_m that the time bounds of the
+    # averaged data ds_in do not fully cover, i.e. where the summed lengths of the time
+    # steps in the period fall short of its length (with a relative tolerance allowing
+    # for rounding in decoded times). Time steps are matched to periods by their year,
+    # month and/or day, as in xcdat (whose output times may be cftime objects even if
+    # the input times are not).
+    lengths_in, lengths_m = (  # in seconds
+        np.diff(ds["time_bnds"].transpose("time", ...).values, axis=1)[:, 0].astype(
+            "timedelta64[ns]"
+        )
+        / np.timedelta64(1, "s")
+        for ds in (ds_in, ds_m)
+    )
+    components = {
+        "year": ["year"],
+        "month": ["year", "month"],
+        "day": ["year", "month", "day"],
+    }[period]
+    periods_in, periods_m = (
+        pd.MultiIndex.from_arrays([getattr(ds.time.dt, c).values for c in components])
+        for ds in (ds_in, ds_m)
+    )
+    period_inds = periods_m.get_indexer(periods_in)
+    covered = np.bincount(period_inds, weights=lengths_in, minlength=len(lengths_m))
+    complete = covered >= (1 - 1e-6) * lengths_m
+    if not complete.any():
+        raise ValueError(
+            f"The data do not fully cover any {period}, so no {period}s are left after "
+            f"leaving out incomplete {period}s. Pass drop_incomplete=False to average "
+            f"over the time steps in each {period}."
+        )
+    return ds_m.isel(time=complete)
+
+
+def _find_time_gaps(obj: xr.Dataset | xr.DataArray) -> np.ndarray:
+    # Find gaps in time, i.e. time steps more than _TIME_GAP_FACTOR times the median
+    # time step, returning the index of the time point that ends each gap. No gaps are
+    # found in data with fewer than three times, or with times that do not strictly
+    # increase.
+    if "time" not in obj.indexes or obj.sizes["time"] < 3:
+        return np.array([], dtype=int)
+    time_deltas = np.diff(obj["time"].values).astype("timedelta64[ns]")
+    if (time_deltas <= np.timedelta64(0, "ns")).any():
+        return np.array([], dtype=int)
+    return np.flatnonzero(time_deltas > _TIME_GAP_FACTOR * np.median(time_deltas)) + 1
+
+
+def _insert_time_gaps(obj: _T_Xarray) -> _T_Xarray:
+    # Insert a time point with missing values at the midpoint of each gap in time, so
+    # that plotted lines break at gaps instead of joining across them.
+    gap_ends = _find_time_gaps(obj)
+    if not gap_ends.size:
+        return obj
+    time_values = obj["time"].values
+    gap_starts = time_values[gap_ends - 1]
+    midpoints = gap_starts + (time_values[gap_ends] - gap_starts) / 2
+    return obj.reindex(time=np.sort(np.concatenate([time_values, midpoints])))
+
+
+def _plot_areas(ds: xr.Dataset, **kwargs: Any) -> param.Parameterized:
+    # Plot areas with hvplot.area, separately for each part of the data between gaps in
+    # time (overlaid in a holoviews Overlay if there are gaps). Areas cannot be broken
+    # at missing values inserted at gaps, since HoloViews then fails to draw cftime
+    # times with Bokeh.
+    import hvplot.xarray  # noqa  (registers Dataset.hvplot accessor)
+
+    gap_ends = _find_time_gaps(ds)
+    if not gap_ends.size:
+        return ds.hvplot.area(**kwargs)
+    parts = np.split(np.arange(ds.sizes["time"]), gap_ends)
+    return hv.Overlay([ds.isel(time=part).hvplot.area(**kwargs) for part in parts])
+
+
+def _center_longitudes(ds: xr.Dataset) -> xr.Dataset:
+    # Express longitudes from -180 to 180 if any exceed 180, unless the largest gap
+    # between neighboring longitudes would grow (as for a region crossing the
+    # antimeridian, e.g. from 170 to 190).
+    if "lon" not in ds.dims or ds.lon.size < 2 or not (ds.lon > 180).any():
+        return ds
+    lon = np.sort(ds.lon.values)
+    swapped = np.sort((lon + 180) % 360 - 180)
+    if np.diff(swapped).max() > np.diff(lon).max():
+        return ds
+    return ds.assign_coords(
+        lon=ds.lon.copy(data=(ds.lon.values + 180) % 360 - 180)
+    ).sortby("lon")

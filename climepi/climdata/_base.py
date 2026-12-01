@@ -1,6 +1,7 @@
 """Module defining get_climate_data and get_climate_data_file_names functions."""
 
 import os
+from collections.abc import Callable
 from typing import Any, Literal
 
 import xarray as xr
@@ -203,9 +204,12 @@ def get_climate_data(
             lon_range : tuple of two floats, optional
                 Longitude range for which to retrieve data. Should comprise two values
                 giving the western and eastern bounds. For example, (170, -170)
-                selects a range crossing the antimeridian. Ignored if 'locations'
-                is provided. If omitted along with 'locations', all longitudes are
-                retrieved.
+                selects a range crossing the antimeridian. Longitudes in a range
+                that crosses the edge of the data's longitude grid are returned
+                increasing from the western bound (e.g. -3 to 1 for (-3, 1), even
+                where the data use longitudes from 0 to 360). Ignored if
+                'locations' is provided. If omitted along with 'locations', all
+                longitudes are retrieved.
             lat_range : tuple of two floats, optional
                 Latitude range for which to retrieve data. Should comprise two values
                 giving the minimum and maximum latitudes. Ignored if 'locations' is
@@ -298,15 +302,10 @@ def get_climate_data_file_names(
     return file_names
 
 
-def _get_data_getter(
-    data_source: ClimateDataSource,
-    *args: Any,
-    subset_check_interval: float = 10,
-    max_subset_wait_time: float = 20,
-    subset_method: Literal["remote", "local"] = "remote",
-    **kwargs: Any,
-) -> ClimateDataGetter:
-    data_getter_classes: dict[str, type[ClimateDataGetter]] = {
+def _data_getter_classes() -> dict[str, type[ClimateDataGetter]]:
+    # Map each supported data source to its data getter class, in the order the
+    # sources are listed to users.
+    return {
         "lens2": LENS2DataGetter,
         "arise": ARISEDataGetter,
         "glens": GLENSDataGetter,
@@ -316,6 +315,20 @@ def _get_data_getter(
         "isimip4b": ISIMIP4bDataGetter,
         "era5": ERA5DataGetter,
     }
+
+
+def _get_data_getter(
+    data_source: ClimateDataSource,
+    *args: Any,
+    subset_check_interval: float = 10,
+    max_subset_wait_time: float = 20,
+    subset_method: Literal["remote", "local"] = "remote",
+    progress: Callable[[str, float | None], None] | None = None,
+    **kwargs: Any,
+) -> ClimateDataGetter:
+    # Create a data getter for the data source. The progress callback (see
+    # ClimateDataGetter) is passed to the data getter of every source.
+    data_getter_classes = _data_getter_classes()
     if data_source not in data_getter_classes:
         raise ValueError(f"Data source '{data_source}' not supported.")
     if data_source.startswith("isimip"):
@@ -326,4 +339,4 @@ def _get_data_getter(
         )
     elif subset_method != "remote":
         raise ValueError("subset_method is only available for ISIMIP data sources.")
-    return data_getter_classes[data_source](*args, **kwargs)
+    return data_getter_classes[data_source](*args, progress=progress, **kwargs)

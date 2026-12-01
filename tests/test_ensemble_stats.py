@@ -16,6 +16,8 @@ from climepi._ensemble_stats import (
     _ensemble_mean_var_splinefit_multiple_realizations,
     _ensemble_stats_direct,
     _ensemble_stats_fit,
+    _polyfit_possible,
+    _resolve_internal_variability_method,
 )
 from climepi.testing.fixtures import generate_dataset
 
@@ -158,7 +160,9 @@ class TestEnsembleStatsFit:
 
     def test_ensemble_stats_fit_realization_provided(self):
         """Test nothing changes if a (singleton) realization coordinate is provided."""
-        ds = generate_dataset(data_var="temperature", has_bounds=False)
+        ds = generate_dataset(
+            data_var="temperature", frequency="monthly", has_bounds=False
+        )
         kwargs = {
             "uncertainty_level": 90,
             "internal_variability_method": "polyfit",
@@ -172,6 +176,48 @@ class TestEnsembleStatsFit:
 
         xrt.assert_identical(result1, result2)
         xrt.assert_identical(result1, result3)
+
+    def test_ensemble_stats_fit_too_few_time_points(self):
+        """Test that a polynomial fit with no residuals to estimate from is refused."""
+        ds = generate_dataset(data_var="temperature", has_bounds=False)  # 3 years
+        with pytest.raises(ValueError, match="degree 2 needs more than 3 time points"):
+            _ensemble_stats_fit(
+                ds, uncertainty_level=90, internal_variability_method="polyfit", deg=2
+            )
+        result = _ensemble_stats_fit(
+            ds, uncertainty_level=90, internal_variability_method="polyfit", deg=1
+        )
+        assert (result.sel(stat="var") > 0).all()
+
+
+@pytest.mark.parametrize(
+    "times,realizations,deg,expected",
+    [(5, 1, 3, True), (4, 1, 3, False), (4, 2, 3, True), (3, 5, 3, False)],
+)
+def test_polyfit_possible(times, realizations, deg, expected):
+    """Test which numbers of time points and realizations a polynomial can fit."""
+    ds = xr.Dataset(
+        {"temperature": (("time", "realization"), np.ones((times, realizations)))}
+    )
+    assert _polyfit_possible(ds, deg=deg) == expected
+
+
+@pytest.mark.parametrize(
+    "method,times,realizations,expected",
+    [
+        ("splinefit", 3, 1, "splinefit"),
+        ("direct", 6, 1, "direct"),
+        (None, 6, 1, "polyfit"),
+        (None, 4, 1, "direct"),
+        (None, 6, 2, "direct"),
+    ],
+)
+def test_resolve_internal_variability_method(method, times, realizations, expected):
+    """Test the method used, by default fitting only one realization with residuals."""
+    ds = xr.Dataset(
+        {"temperature": (("time", "realization"), np.ones((times, realizations)))}
+    )
+    assert _resolve_internal_variability_method(ds, method, deg=3) == expected
 
 
 class TestEnsembleMeanVarPolyfit:
