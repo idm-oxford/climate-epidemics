@@ -475,82 +475,186 @@ class PlaceFinder(CompositeWidget):
 
 class DragCheckboxes(JSComponent):
     """
-    Checkboxes that can be checked or cleared by dragging over them with a mouse.
+    Chips that are checked or cleared by clicking them or dragging a rectangle.
 
-    Pressing a box with a mouse and moving over others gives each the new state of
-    the first. Touch and keyboard presses toggle a single box.
+    As in a file manager, pressing a chip with a mouse and dragging draws a rectangle
+    with the press and the pointer at opposite corners. The chips inside take the
+    opposite state of the first chip pressed (or, from a gap, of the first chip
+    reached), and chips that leave the rectangle go back to their states from before
+    the drag. A click, a tap, or Space or Enter on a focused chip toggles one chip.
+
+    The rectangle is drawn, and the list scrolled when dragging past its edges, by
+    DragSelect (https://dragselect.com, GPL-3.0), loaded from a CDN. If it cannot be
+    loaded, e.g. offline, clicks still toggle chips one at a time.
     """
 
-    labels = param.List(default=[], doc="The label of each box.")
-    selected = param.List(default=[], doc="The positions of the checked boxes.")
-    disabled = param.Boolean(default=False, doc="Whether the boxes are locked.")
-    inline = param.Boolean(default=False, doc="Whether to lay the boxes out in rows.")
+    labels = param.List(default=[], doc="The label of each chip.")
+    selected = param.List(default=[], doc="The positions of the checked chips.")
+    disabled = param.Boolean(default=False, doc="Whether the chips are locked.")
+    inline = param.Boolean(
+        default=False, doc="Whether to lay the chips out in a grid, not a column."
+    )
 
     _esm = """
-    export function render({ model, el }) {
+    const DRAG_SELECT =
+      "https://cdn.jsdelivr.net/npm/dragselect@3.2.2/dist/ds.esm.min.js";
+
+    // DragSelect instances by view, so a view rendered again stops its old one.
+    const instances = new WeakMap();
+
+    export function render({ model, el, view }) {
       const list = document.createElement("div");
-      list.className = "checklist";
-      let boxes = [];
-      let dragState = null;
-      let pressed = false;
-      const set = (index, on) => {
-        const selected = new Set(model.selected);
-        if (on) { selected.add(index); } else { selected.delete(index); }
-        model.selected = [...selected].sort((a, b) => a - b);
+      list.className = "chips";
+      list.setAttribute("role", "group");
+      let chips = [];
+      let checked = [];
+      let drag = null;  // the states before a drag, and the state it gives
+      let ds = null;
+      let mouse = false;  // whether the last press was with a mouse
+      let removed = false;
+
+      const show = () => {
+        chips.forEach((chip, index) => {
+          chip.classList.toggle("on", checked[index]);
+          chip.setAttribute("aria-checked", String(checked[index]));
+        });
+      };
+      const commit = () => {
+        const selected = [];
+        checked.forEach((on, index) => { if (on) { selected.push(index); } });
+        if (selected.join() !== model.selected.join()) { model.selected = selected; }
+      };
+      const toggle = (index) => {
+        checked[index] = !checked[index];
+        show();
+        commit();
       };
       const update = () => {
-        const selected = new Set(model.selected);
-        boxes.forEach((box, index) => {
-          box.checked = selected.has(index);
-          box.disabled = model.disabled;
-        });
+        if (drag === null) {
+          const selected = new Set(model.selected);
+          checked = chips.map((_, index) => selected.has(index));
+          show();
+        }
         list.classList.toggle("inline", model.inline);
         list.classList.toggle("disabled", model.disabled);
+        chips.forEach((chip) => {
+          chip.tabIndex = model.disabled ? -1 : 0;
+          chip.setAttribute("aria-disabled", String(model.disabled));
+        });
       };
       const build = () => {
-        list.replaceChildren();
-        boxes = model.labels.map((label, index) => {
-          const item = document.createElement("label");
-          item.className = "item";
-          const box = document.createElement("input");
-          box.type = "checkbox";
-          item.append(box, document.createTextNode(label));
-          item.addEventListener("pointerdown", (event) => {
-            if (event.pointerType !== "mouse" || event.button !== 0 || model.disabled) {
-              return;
+        drag = null;
+        chips = model.labels.map((label, index) => {
+          const chip = document.createElement("div");
+          chip.className = "chip";
+          chip.setAttribute("role", "checkbox");
+          chip.textContent = label;
+          // Show a cut-off label in full on hover.
+          chip.addEventListener("mouseenter", () => {
+            chip.title = chip.scrollWidth > chip.clientWidth ? label : "";
+          });
+          chip.addEventListener("keydown", (event) => {
+            if ((event.key === " " || event.key === "Enter") && !model.disabled) {
+              event.preventDefault();
+              toggle(index);
             }
-            event.preventDefault();  // no text selection while dragging
-            pressed = true;
-            dragState = !box.checked;
-            set(index, dragState);
           });
-          item.addEventListener("pointerenter", () => {
-            if (dragState !== null) { set(index, dragState); }
+          // Once loaded, DragSelect handles mouse presses. Other clicks (taps, or
+          // from assistive technology) toggle here, unseen by DragSelect.
+          chip.addEventListener("click", (event) => {
+            event.stopImmediatePropagation();
+            if (!model.disabled && !(ds && mouse && event.detail > 0)) {
+              toggle(index);
+            }
           });
-          // A mouse press has set the box already; other presses toggle it.
-          item.addEventListener("click", (event) => {
-            if (pressed) { event.preventDefault(); }
-          });
-          box.addEventListener("change", () => set(index, box.checked));
-          list.append(item);
-          return box;
+          return chip;
         });
+        list.replaceChildren(...chips);
+        // Grid columns fit the longest label.
+        const longest = Math.max(1, ...model.labels.map((label) => label.length));
+        list.style.setProperty("--chars", String(longest));
+        if (ds) { ds.setSettings({ selectables: chips }); }
         update();
       };
-      const release = () => {
-        dragState = null;
-        setTimeout(() => { pressed = false; });
-      };
-      document.addEventListener("pointerup", release);
-      document.addEventListener("pointercancel", release);
-      model.on("remove", () => {
-        document.removeEventListener("pointerup", release);
-        document.removeEventListener("pointercancel", release);
+
+      // Leave touches to scroll the list, and taps to the click handler.
+      list.addEventListener("pointerdown", (event) => {
+        mouse = event.pointerType === "mouse";
+      }, true);
+      list.addEventListener("touchstart", (event) => {
+        event.stopImmediatePropagation();
+      }, { capture: true, passive: true });
+      list.addEventListener("mousedown", (event) => {
+        if (!ds || !mouse || event.button !== 0 || model.disabled) {
+          event.stopImmediatePropagation();
+          return;
+        }
+        event.preventDefault();  // no text selection while dragging
+        // DragSelect only watches the window and the list for moves, so an
+        // enclosing scroll (e.g. of a dialog) can leave its record of where the
+        // list is out of date.
+        ds.Area.reset();
+        ds.SelectorArea.updatePos();
+      }, true);
+
+      const rectangle = document.createElement("div");
+      Object.assign(rectangle.style, {
+        position: "absolute",
+        display: "none",
+        pointerEvents: "none",
+        background: "rgb(23 89 166 / 12%)",
+        border: "1px solid rgb(23 89 166 / 75%)",
+        borderRadius: "3px",
       });
+      const stop = () => {
+        removed = true;
+        if (ds) { ds.stop(); }
+      };
+      if (view) {
+        const stale = instances.get(view);
+        if (stale) { stale(); }
+        instances.set(view, stop);
+      }
+      model.on("remove", stop);
+      import(DRAG_SELECT).then(({ default: DragSelect }) => {
+        if (removed) { return; }
+        ds = new DragSelect({
+          area: list,
+          selectables: chips,
+          selector: rectangle,
+          customStyles: true,
+          draggability: false,
+          keyboardDrag: false,
+          multiSelectKeys: [],
+          useLayers: false,
+          overflowTolerance: { x: 0, y: 6 },
+        });
+        // Give the chips in the rectangle the state set by the first, and the
+        // others their states from before the drag. DragSelect's own selection
+        // is kept empty.
+        ds.Selection.filterSelected = ({ select }) => {
+          if (drag === null) { drag = { before: [...checked], target: null }; }
+          const inside = new Set();
+          chips.forEach((chip, index) => { if (select.has(chip)) { inside.add(index); } });
+          if (drag.target === null && inside.size) {
+            drag.target = !drag.before[Math.min(...inside)];
+          }
+          checked = drag.before.map((on, index) => (inside.has(index) ? drag.target : on));
+          show();
+          return { select: new Map(), unselect: new Map() };
+        };
+        ds.subscribe("DS:end", () => {
+          if (drag !== null) {
+            drag = null;
+            commit();
+          }
+        });
+      }).catch((error) => {
+        console.warn(`Rectangle selection is unavailable: ${error}`);
+      });
+
       model.on("labels", build);
-      model.on("selected", update);
-      model.on("disabled", update);
-      model.on("inline", update);
+      model.on(["selected", "disabled", "inline"], update);
       build();
       el.append(list);
     }
@@ -558,28 +662,69 @@ class DragCheckboxes(JSComponent):
 
     _stylesheets = [
         """
-        .checklist {
+        .chips {
           display: flex;
           flex-direction: column;
-          gap: 2px;
-          font-size: 0.9rem;
+          gap: 3px;
+          max-height: 8.5rem;
+          overflow-x: hidden;
+          overflow-y: auto;
+          padding: 3px;
+          font-size: 0.86rem;
           user-select: none;
+          -webkit-user-select: none;
         }
-        .checklist.inline {
-          flex-direction: row;
-          flex-wrap: wrap;
-          column-gap: 14px;
+        .chips.inline {
+          display: grid;
+          grid-template-columns: repeat(
+            auto-fill, minmax(calc(var(--chars, 2) * 1ch + 1.2rem), 1fr)
+          );
         }
-        .item {
-          align-items: center;
+        .chip {
+          box-sizing: border-box;
+          flex: none;  /* a long list scrolls, rather than squeezing its chips */
+          padding: 4px 10px;
+          border: 1px solid var(--climepi-line, #cadcf4);
+          border-radius: 6px;
+          background: #fff;
+          color: var(--climepi-ink, #102e55);
           cursor: pointer;
-          display: inline-flex;
-          gap: 6px;
-          min-width: 3.5rem;
+          line-height: 1.3;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
-        .checklist.disabled .item {
+        .chips.inline .chip {
+          padding: 4px 2px;
+          text-align: center;
+          font-variant-numeric: tabular-nums;
+        }
+        .chip:hover {
+          background: #eef4fd;
+          border-color: var(--climepi-accent, #1759a6);
+        }
+        .chip.on {
+          background: var(--climepi-accent, #1759a6);
+          border-color: var(--climepi-accent, #1759a6);
+          color: #fff;
+        }
+        .chip.on:hover {
+          background: #134b8c;
+        }
+        .chip:focus-visible {
+          outline: 2px solid var(--climepi-accent, #1759a6);
+          outline-offset: 1px;
+        }
+        .chips.disabled .chip {
+          background: #eef2f7;
+          border-color: #d5dde8;
           color: #6b7a90;
           cursor: default;
+        }
+        .chips.disabled .chip.on {
+          background: #8d9db3;
+          border-color: #8d9db3;
+          color: #fff;
         }
         """
     ]
@@ -589,7 +734,8 @@ class Checklist(CompositeWidget):
     """
     Check any of a list of values, with a button checking or clearing them all.
 
-    Dragging over the boxes with a mouse checks or clears each box passed over.
+    The values are shown as chips, toggled by clicking them or by dragging a
+    rectangle over them with a mouse (see ``DragCheckboxes``).
     """
 
     value = param.List(default=[], doc="The values checked.")
@@ -601,7 +747,9 @@ class Checklist(CompositeWidget):
     noun = param.String(
         default="", doc="What the values are, for the button (e.g. 'scenarios')."
     )
-    inline = param.Boolean(default=False, doc="Whether to lay the boxes out in rows.")
+    inline = param.Boolean(
+        default=False, doc="Whether to lay the chips out in a grid, not a column."
+    )
 
     _composite_type = pn.Column
 
@@ -634,14 +782,9 @@ class Checklist(CompositeWidget):
                 align="center",
                 sizing_mode="stretch_width",
             ),
-            pn.Column(
-                self._boxes,
-                margin=0,
-                sizing_mode="stretch_width",
-                # Panel's max_height resolves against an auto-height parent and is
-                # ignored, so set the scroll limit directly.
-                styles={"max-height": "8.5rem", "overflow-y": "auto"},
-            ),
+            # The chips scroll within the component, which can then scroll them
+            # while dragging past their edges.
+            self._boxes,
         ]
         self._boxes.param.watch(self._select_boxes, "selected")
         self._update_options()

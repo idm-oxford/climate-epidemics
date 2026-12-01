@@ -1,6 +1,7 @@
 """Unit tests for the _components module of the app subpackage."""
 
 import asyncio
+import re
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -165,18 +166,28 @@ def test_place_finder_disabled():
     assert not finder._input.disabled and not finder._button.disabled
 
 
+def test_drag_checkboxes_pins_drag_select():
+    """Test that the DragCheckboxes class loads one exact version of DragSelect."""
+    versions = re.findall(r"/dragselect@([^/\"]+)/", app_components.DragCheckboxes._esm)
+    assert len(versions) == 1
+    assert re.fullmatch(r"\d+\.\d+\.\d+", versions[0])
+
+
 def test_checklist():
     """Test checking values in the browser, and checking or clearing them all."""
     checklist = app_components.Checklist(
         label="Realizations", options=[0, 1, 2], value=[2, 0], inline=True
     )
     boxes = checklist._boxes
+    # The chips scroll within their own component, not an enclosing column.
+    assert checklist._composite[1] is boxes
     assert boxes.labels == ["0", "1", "2"]
     assert boxes.selected == [0, 2]
     assert boxes.inline
     assert checklist._heading.object == "Realizations"
     assert checklist._toggle.name == "Select all realizations"
-    # Boxes checked in the browser (e.g. by dragging) set the values, in order.
+    # Chips checked in the browser (e.g. by dragging a rectangle) set the values, in
+    # order.
     boxes.selected = [2, 1]
     assert checklist.value == [1, 2]
     checklist.value = [2, 1]  # values set in code keep their order
