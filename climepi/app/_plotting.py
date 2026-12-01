@@ -558,6 +558,8 @@ class _Plotter:
                 label=self._group_label("Uncertainty interval", few),
                 color=look["color"],
                 alpha=0.25,
+                # One band, without edges between the parts for each source.
+                line_alpha=0,
             )
             trajectory.update(line_dash="dashed")
         layers = [
