@@ -69,8 +69,10 @@ def run_app(
         the app as climate data, and saving retrieved data to its folders. App users can
         browse that machine's folders, so only enable this when running the app for
         yourself. Unless an ``address`` is passed (see :func:`panel.serve()`), the app
-        then listens on ``localhost`` only, so that only that machine can open it. The
-        command-line launcher enables this option automatically.
+        then listens on ``localhost`` only, so that only that machine can open it.
+        Other users of a shared machine (e.g. an HPC login node) can still open it,
+        with your permissions to files, so do not enable this there. The command-line
+        launcher enables this option automatically.
     enable_custom_clim_dataset: bool, optional
         No longer supported, and an error is raised if it is True. It allowed loading
         NetCDF files from one directory; use ``enable_local_files``, which lets app

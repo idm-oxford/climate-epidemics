@@ -946,10 +946,23 @@ class TestPlotter:
             ),
             (
                 {"realization": 3},
+                {"ensemble_stat": "upper", "uncertainty_level": 66},
+                {"title": "Ensemble 83rd percentile"},
+            ),
+            (
+                {"realization": 3},
                 {"temporal_scope": "difference between years"},
                 {
                     "title": "Ensemble mean, change from 2000 to 2002",
                     "clabel": "Change in temperature (°C)",
+                },
+            ),
+            (
+                {"realization": 3},
+                {"temporal_scope": "difference between years", "ensemble_stat": "var"},
+                {
+                    "title": "Ensemble variance, change from 2000 to 2002",
+                    "clabel": "Variance of change in temperature (°C²)",
                 },
             ),
         ],
@@ -964,6 +977,26 @@ class TestPlotter:
         labels = {key: kwargs[key] for key in ("title", "clabel") if key in kwargs}
         assert labels == expected
         _check_code(ds, plotter, output)
+
+    @pytest.mark.parametrize(
+        "number,expected",
+        [
+            (1, "1st"),
+            (2, "2nd"),
+            (3, "3rd"),
+            (4, "4th"),
+            (11, "11th"),
+            (12, "12th"),
+            (13, "13th"),
+            (21, "21st"),
+            (22.0, "22nd"),
+            (83, "83rd"),
+            (2.5, "2.5th"),
+        ],
+    )
+    def test_ordinal(self, number, expected):
+        """Test the _ordinal function, which names the percentiles in map titles."""
+        assert app_plotting._ordinal(number) == expected
 
     def test_time_series_titles(self):
         """Test that time series are titled by place, or else by coordinates."""
@@ -1331,7 +1364,11 @@ class TestPlotController:
         )
 
     def test_display_options_reset_for_other_data(self):
-        """Test that axis and color limits are reset for other data, and kept else."""
+        """
+        Test that axis and color limits are reset for other data, and kept else.
+
+        They are compared with the data of the last plot attempted, even if it failed.
+        """
         ds = generate_dataset(data_var=["temperature", "precipitation"])
         plot_controller = app_plotting._PlotController(ds.climepi.sel_geo("SCG"))
         plot_controller.param.trigger("plot_initiator")
@@ -1341,6 +1378,22 @@ class TestPlotController:
         assert (plot_controller.y_min, plot_controller.y_max) == (0, 30)
         plot_controller.data_var = "precipitation"
         plot_controller.param.trigger("plot_initiator")
+        assert (plot_controller.y_min, plot_controller.y_max) == (None, None)
+        # Limits are also reset after a plot that failed, which leaves none shown.
+        plot_controller.param.update(y_min=0, y_max=30)
+        plot_controller.year_range = (2000, 2000)
+        with (
+            patch.object(
+                app_plotting, "_get_view_func", side_effect=ValueError("No data")
+            ),
+            pytest.raises(ValueError, match="No data"),
+        ):
+            plot_controller.param.trigger("plot_initiator")
+        assert plot_controller.plot_status == "Plot generation failed: No data"
+        assert (plot_controller.y_min, plot_controller.y_max) == (0, 30)
+        plot_controller.data_var = "temperature"
+        plot_controller.param.trigger("plot_initiator")
+        assert plot_controller.plot_generated
         assert (plot_controller.y_min, plot_controller.y_max) == (None, None)
 
         plot_controller = app_plotting._PlotController(ds)

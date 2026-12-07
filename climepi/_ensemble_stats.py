@@ -82,8 +82,8 @@ def _ensemble_stats_fit(
         assert deg is not None
         if not _polyfit_possible(ds_in, deg=deg):
             raise ValueError(
-                f"Estimating internal variability with a polynomial fit of degree {deg} "
-                f"needs more than {deg + 1} time points."
+                "Estimating internal variability with a polynomial fit of degree "
+                f"{deg} needs more than {deg + 1} time points."
             )
         ds_mean, ds_var = _ensemble_mean_var_polyfit(ds_in, deg=deg)
     elif internal_variability_method == "splinefit":

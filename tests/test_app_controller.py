@@ -1376,7 +1376,8 @@ def test_export_retrieved_in_server(server_document, tmp_path):
     """
     Test exports that are refused, fail, or finish once the session has ended.
 
-    Data that cannot be moved are opened again where they are.
+    Data that cannot be moved are opened again where they are, even if they were
+    retired while in use (as when a retrieval field is changed).
     """
     controller = app_controller.Controller(
         enable_climate_download=True, enable_local_files=True
@@ -1389,6 +1390,7 @@ def test_export_retrieved_in_server(server_document, tmp_path):
         assert outcomes.pop() is None
         old = controller._ds_clim
         expected = old.compute()
+        files.retire()
         with patch.object(
             app_downloads.shutil, "move", side_effect=OSError("disk full")
         ):
@@ -1400,7 +1402,7 @@ def test_export_retrieved_in_server(server_document, tmp_path):
         assert str(outcomes.pop()) == "disk full"
         assert controller._ds_clim is not old and old._close is None
         xrt.assert_identical(controller._ds_clim.compute(), expected)
-        assert files.directory is not None
+        assert files.directory is not None and files.paths[0].exists()
         assert controller._clim_source.save_dir is None
         assert controller.notebook_download.button.visible
         # Data opened again once the session has ended are closed.

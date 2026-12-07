@@ -39,14 +39,14 @@ def _get_data_version() -> str:
 
 
 def _file_name_part(text: str) -> str:
-    # Write free text (e.g. a location name) as part of a file name, in ASCII. Spaces and
-    # characters that some platforms do not allow in file names are replaced with "_",
-    # accents are removed, however they are encoded, and other non-ASCII characters are
-    # dropped. ASCII text keeps its name (e.g. "Cape Town" gives "Cape_Town"), so that
-    # files saved by earlier versions are still found. Other text, or a part that is
-    # shortened, gets a short hash of the text appended (e.g. "São Paulo" gives
-    # "Sao_Paulo_" and the hash), so that it does not share a file with ASCII text (e.g.
-    # "Sao Paulo") or other text written the same way.
+    # Write free text (e.g. a location name) as part of a file name, in ASCII. Spaces
+    # and characters that some platforms do not allow in file names are replaced with
+    # "_", accents are removed, however they are encoded, and other non-ASCII
+    # characters are dropped. ASCII text keeps its name (e.g. "Cape Town" gives
+    # "Cape_Town"), so that files saved by earlier versions are still found. Other
+    # text, or a part that is shortened, gets a short hash of the text appended (e.g.
+    # "São Paulo" gives "Sao_Paulo_" and the hash), so that it does not share a file
+    # with ASCII text (e.g. "Sao Paulo") or other text written the same way.
     decomposed = unicodedata.normalize("NFKD", text)
     unaccented = "".join(char for char in decomposed if not unicodedata.combining(char))
     part = _UNSAFE_FILE_NAME_CHARS.sub(
@@ -151,15 +151,18 @@ def _compute_with_progress(obj: Any, report: Callable[[float], None]) -> Any:
     # compute=False), passing the fraction of tasks completed to report at the start,
     # at most every _REPORT_INTERVAL seconds, and at the end. The callback is used for
     # this computation only (not registered globally), and an exception raised by
-    # report stops the computation and is passed on. Dask.distributed clients do not
-    # run local callbacks, so only the start and end are reported when one is in use,
-    # so that report can still stop a retrieval (e.g. before files are kept).
+    # report stops the computation and is passed on. Callbacks registered globally
+    # (e.g. a dask ProgressBar used as a context manager) are passed too, since dask
+    # ignores them when callbacks are given. Dask.distributed clients do not run local
+    # callbacks, so only the start and end are reported when one is in use, so that
+    # report can still stop a retrieval (e.g. before files are kept).
     if _distributed_client_in_use():
         report(0.0)
         result = obj.compute()
         report(1.0)
         return result
-    return obj.compute(callbacks=[normalize_callback(_DaskProgress(report))])
+    callbacks = [*Callback.active, normalize_callback(_DaskProgress(report))]
+    return obj.compute(callbacks=callbacks)
 
 
 def _distributed_client_in_use() -> bool:

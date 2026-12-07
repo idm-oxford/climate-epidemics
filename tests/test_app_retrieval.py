@@ -403,7 +403,7 @@ def test_large_subset_waits_for_user(dialog, monkeypatch, answer):
         )
         assert dialog._result.large
     else:
-        assert dialog._status.value == "Retrieval cancelled."
+        assert dialog._status.value == "Retrieval canceled."
         assert dialog._result is None
 
 
@@ -500,7 +500,7 @@ def test_save_to_folder_with_other_files(dialog, monkeypatch, tmp_path, answer):
     else:
         # Nothing is retrieved before the user answers.
         find.assert_not_called()
-        assert dialog._status.value == "Retrieval cancelled."
+        assert dialog._status.value == "Retrieval canceled."
         assert names == ["notes.txt"]
 
 
@@ -653,9 +653,9 @@ def test_retrieval_progress_confirm():
                 break
             threading.Event().wait(0.01)
         progress.cancel()
-        with pytest.raises(retrieval._RetrievalCancelled):
+        with pytest.raises(retrieval._RetrievalCanceled):
             waiting.result(timeout=10)
-    with pytest.raises(retrieval._RetrievalCancelled):
+    with pytest.raises(retrieval._RetrievalCanceled):
         progress.confirm("Too late?")
 
 
@@ -763,8 +763,8 @@ def test_unavailable_subset(dialog, monkeypatch, geocode_error, data, message):
     assert dialog._result is None
 
 
-@pytest.mark.parametrize("cancelled", [True, False])
-def test_close_during_retrieval(dialog, monkeypatch, cancelled):
+@pytest.mark.parametrize("canceled", [True, False])
+def test_close_during_retrieval(dialog, monkeypatch, canceled):
     """Test that closing the session cancels a retrieval, or removes its subset."""
     started, release = threading.Event(), threading.Event()
     outcomes = []
@@ -773,13 +773,13 @@ def test_close_during_retrieval(dialog, monkeypatch, cancelled):
     def prepare_download(request, progress):
         started.set()
         assert release.wait(10)
-        if not cancelled:
+        if not canceled:
             # A retrieval that reports no more steps still finishes.
             progress = retrieval._RetrievalProgress()
         try:
             result = prepare(request, progress)
-        except retrieval._RetrievalCancelled:
-            outcomes.append("cancelled")
+        except retrieval._RetrievalCanceled:
+            outcomes.append("canceled")
             raise
         outcomes.append(result.paths[0])
         return result
@@ -797,14 +797,14 @@ def test_close_during_retrieval(dialog, monkeypatch, cancelled):
 
     _run_async(retrieve())
     assert dialog._result is None
-    if cancelled:
-        assert outcomes == ["cancelled"]
+    if canceled:
+        assert outcomes == ["canceled"]
     else:
         assert not outcomes[0].exists()
 
 
 def test_cancel_retrieval(dialog, monkeypatch):
-    """Test cancelling a retrieval at its next step, and removing its files."""
+    """Test canceling a retrieval at its next step, and removing its files."""
     started, release = threading.Event(), threading.Event()
     directories = []
 
@@ -823,13 +823,13 @@ def test_cancel_retrieval(dialog, monkeypatch):
         assert await asyncio.to_thread(started.wait, 10)
         dialog._cancel.clicks += 1
         assert dialog._cancel.disabled
-        assert dialog._status.value.startswith("Cancelling after the current step...")
+        assert dialog._status.value.startswith("Canceling after the current step...")
         assert dialog._progress_bar.value == -1
         release.set()
         await task
 
     _run_async(retrieve())
-    assert dialog._status.value == "Retrieval cancelled."
+    assert dialog._status.value == "Retrieval canceled."
     assert dialog._result is None
     assert not dialog._prepare.disabled and not dialog._cancel.visible
     assert not directories[0].exists()
@@ -843,8 +843,8 @@ def test_retrieval_progress():
     progress._start -= 75
     assert progress.summary() == ("Downloading data... (1:15)", 0.25)
     progress.cancel()
-    assert progress.summary()[0].startswith("Cancelling after the current step...")
-    with pytest.raises(retrieval._RetrievalCancelled):
+    assert progress.summary()[0].startswith("Canceling after the current step...")
+    with pytest.raises(retrieval._RetrievalCanceled):
         progress.report("Saving the NetCDF file...")
 
 

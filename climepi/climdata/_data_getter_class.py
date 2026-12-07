@@ -609,7 +609,9 @@ class ClimateDataGetter:
         # a stopped save never leaves a partial file that later retrievals would open
         # as complete data (removing it can fail on Windows while it is still open).
         # The names are unique to this save, so that saves of the same data at the same
-        # time (e.g. by two app sessions) do not write to the same file.
+        # time (e.g. by two app sessions) do not write to the same file. Files not yet
+        # renamed when a rename fails (e.g. on Windows, if a file of the same name is
+        # open) are removed too.
         token = uuid4().hex
         partial_paths = [
             path.with_name(f".{path.name}.{token}.part") for path in save_paths
@@ -619,13 +621,13 @@ class ClimateDataGetter:
             _compute_with_progress(
                 delayed_obj, functools.partial(self._report_progress, message)
             )
+            for partial_path, save_path in zip(partial_paths, save_paths, strict=True):
+                partial_path.replace(save_path)
         except BaseException:
             for partial_path in partial_paths:
                 with contextlib.suppress(OSError):
                     partial_path.unlink(missing_ok=True)
             raise
-        for partial_path, save_path in zip(partial_paths, save_paths, strict=True):
-            partial_path.replace(save_path)
 
     def _delete_temporary(self) -> None:
         # Close and remove temporary files even when retrieval fails partway through.

@@ -97,7 +97,7 @@ class SessionTask(param.Parameterized):
                 cleanup()
             else:
                 self._cleanup = cleanup
-                # A cancelled or still-running future finishes through its done
+                # A canceled or still-running future finishes through its done
                 # callback. A finished one may be waiting for a document tick that
                 # never comes once the session is gone, so finish it here.
                 if self._future.cancel():

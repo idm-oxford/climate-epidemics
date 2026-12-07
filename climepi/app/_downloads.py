@@ -3,7 +3,7 @@
 import contextlib
 import io
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -51,6 +51,15 @@ class RetrievedData:
     def release(self) -> None:
         """Mark a dataset using the files as closed."""
         self._update(users=-1)
+
+    @contextlib.contextmanager
+    def kept(self) -> Iterator[None]:
+        """Keep the files while the block runs, even if they are retired meanwhile."""
+        self._update(users=1)
+        try:
+            yield
+        finally:
+            self._update(users=-1)
 
     def open_dataset(self) -> xr.Dataset:
         """Open the files lazily, keeping them until the dataset is closed."""
@@ -129,14 +138,15 @@ class RetrievedData:
         datasets : sequence of xarray.Dataset, optional
             Datasets opened from the files. They are closed before the files are moved,
             since Windows cannot move open files, and must be opened again afterwards.
+            Open them again within :meth:`kept`, so that the files are not removed in
+            between if they are retired and cannot be moved.
         """
         self.check_export(folder)
         directory = self.directory
         assert directory is not None
         # Keep the files while the datasets are closed, which may leave nothing else
         # using them.
-        self._update(users=1)
-        try:
+        with self.kept():
             for dataset in datasets:
                 dataset.close()
             paths = _move_files(self.paths, folder)
@@ -145,8 +155,6 @@ class RetrievedData:
                 self.directory = None
                 self.source = replace(self.source, save_dir=str(folder))
             directory.cleanup()
-        finally:
-            self._update(users=-1)
 
     def retire(self) -> None:
         """Stop offering the files, and remove them once nothing is reading them."""

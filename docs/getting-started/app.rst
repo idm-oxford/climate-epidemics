@@ -15,6 +15,9 @@ locally is contained in the ``app`` subpackage:
 With ``enable_local_files``, app users can open files from any folder on the computer
 running the app, so the app only accepts connections from that computer (it listens on
 ``localhost``, unless another ``address`` is passed to :func:`~climepi.app.run_app`).
+Other people signed in to that computer can still connect, and open your files with your
+permissions, so do not enable it on a shared computer such as an HPC login node. The
+command-line launcher below always enables it.
 
 The app lists example datasets and models by short names, given by the ``"name"``
 entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
@@ -72,9 +75,10 @@ Running a model needs a ``temperature`` variable in °C (and ``precipitation`` i
 for models that use it). Other names and units, such as ``tas`` in K, are not yet
 converted (see `issue #87 <https://github.com/idm-oxford/climate-epidemics/issues/87>`_).
 You can also open a CSV
-file with a time series for one place: a column of dates named ``date`` or ``time`` (in
-any format pandas can read, ideally year-month-day such as 2001-02-28), a
-``temperature`` column in °C and, optionally, a ``precipitation`` column in mm/day.
+file with a time series for one place: a column of dates named ``date`` or ``time``
+(without a time zone, in any format pandas can read, ideally year-month-day such as
+2001-02-28), a ``temperature`` column in °C and, optionally, a ``precipitation``
+column in mm/day.
 The app reads the files where they are and does not copy or change them. Retrieved and
 local data stay available under **Climate data option** for the rest of the session.
 The hosted app offers the example datasets.

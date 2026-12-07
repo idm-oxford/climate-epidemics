@@ -212,7 +212,11 @@ class CsvSource:
         name = Path(self.path).name
         table = pd.read_csv(self.path, usecols=list(self.columns), dtype=self._dtypes)
         table = table.rename(columns=self.columns)
+        # Skip empty rows, which spreadsheet programs may write as commas only.
+        table = table.dropna(how="all")
         table["time"] = pd.to_datetime(table["time"], **self.date_options)
+        if table["time"].isna().any():
+            raise ValueError(f"Some rows of {name} have values but no date.")
         if table["time"].duplicated().any():
             raise ValueError(f"{name} has more than one row for some dates.")
         for variable in self._variables:
@@ -243,12 +247,14 @@ class CsvSource:
                 if renames
                 else []
             ),
+            assignment("table", "table", Call("dropna", kwargs={"how": "all"})),
             assignment(
                 'table["time"]',
                 "pd",
                 Call("to_datetime", (Expression('table["time"]'),), self.date_options),
             ),
-            f'{target} = xr.Dataset.from_dataframe(table.set_index("time").sort_index())',
+            f"{target} = xr.Dataset.from_dataframe("
+            'table.set_index("time").sort_index())',
             f'{target}["time"].attrs = {{"long_name": "Time"}}',
             *(
                 f"{target}[{literal_code(variable)}].attrs = "
@@ -269,6 +275,12 @@ class CsvSource:
         return [name for name in self.columns.values() if name != "time"]
 
 
+def _open_netcdf_paths(paths: Iterable[Path]) -> tuple[xr.Dataset, NetcdfSource]:
+    # Find the NetCDF files chosen, directly or in chosen folders, and open them.
+    files = _netcdf_files(paths)
+    return open_netcdf(files), NetcdfSource(tuple(str(file) for file in files))
+
+
 def _open_csv(path: Path) -> tuple[xr.Dataset, CsvSource]:
     # Find the columns and date format of a CSV time series, then read it.
     source = CsvSource.from_file(path)
@@ -278,17 +290,9 @@ def _open_csv(path: Path) -> tuple[xr.Dataset, CsvSource]:
 def _date_options(dates: pd.Series, name: str) -> dict[str, Any]:
     # Find how to read a CSV file's dates: ISO dates (e.g. 2001-02-28, or 2001 for a
     # year), or other dates (e.g. 28/02/2001) in whichever order of day and month
-    # makes sense. Refuse dates that make different sense in both orders.
-    with contextlib.suppress(TypeError, ValueError):
-        pd.to_datetime(dates, format="ISO8601")
-        return {"format": "ISO8601"}
-    readings = []
-    orders: tuple[dict[str, Any], ...] = ({}, {"dayfirst": True})
-    for options in orders:
-        with contextlib.suppress(TypeError, ValueError), warnings.catch_warnings():
-            # Pandas warns when it reads each date separately, as it may here.
-            warnings.simplefilter("ignore", UserWarning)
-            readings.append((options, pd.to_datetime(dates, **options)))
+    # makes sense. Refuse dates that make different sense in both orders, and dates
+    # with a time zone, which xarray cannot store.
+    readings = _date_readings(dates)
     if not readings:
         raise ValueError(f"Could not read the dates in {name}.")
     if len(readings) == 2 and not readings[0][1].equals(readings[1][1]):
@@ -296,7 +300,28 @@ def _date_options(dates: pd.Series, name: str) -> dict[str, Any]:
             f"The dates in {name} could be read day first or month first (e.g. "
             "01/02/2001). Write them year first, such as 2001-02-01."
         )
-    return readings[0][0]
+    options, read = readings[0]
+    if isinstance(read.dtype, pd.DatetimeTZDtype):
+        raise ValueError(
+            f"The dates in {name} have a time zone, which the app does not support. "
+            "Write them without one, such as 2001-02-28 or 2001-02-28T12:00."
+        )
+    return options
+
+
+def _date_readings(dates: pd.Series) -> list[tuple[dict[str, Any], pd.Series]]:
+    # Read dates as ISO dates if they are, or else both month first and day first,
+    # giving the options of each reading that succeeds.
+    with contextlib.suppress(TypeError, ValueError):
+        return [({"format": "ISO8601"}, pd.to_datetime(dates, format="ISO8601"))]
+    readings = []
+    orders: tuple[dict[str, Any], ...] = ({}, {"dayfirst": True})
+    for options in orders:
+        with contextlib.suppress(TypeError, ValueError), warnings.catch_warnings():
+            # Pandas warns when it reads each date separately, as it may here.
+            warnings.simplefilter("ignore", UserWarning)
+            readings.append((options, pd.to_datetime(dates, **options)))
+    return readings
 
 
 def _dialog_command(folders: bool) -> list[str]:
@@ -306,7 +331,8 @@ def _dialog_command(folders: bool) -> list[str]:
         choose = (
             f'choose folder with prompt "{_FOLDERS_TITLE}"'
             if folders
-            else f'choose file with prompt "{_FILES_TITLE}" of type {{"nc", "nc4", "csv"}}'
+            else f'choose file with prompt "{_FILES_TITLE}" '
+            'of type {"nc", "nc4", "csv"}'
         )
         script = [
             "activate",
@@ -352,7 +378,7 @@ def choose_paths(folders: bool) -> list[Path]:
     Returns
     -------
     list of pathlib.Path
-        The paths chosen (none if the dialog was cancelled).
+        The paths chosen (none if the dialog was canceled).
     """
     result = subprocess.run(
         _dialog_command(folders),
@@ -365,7 +391,7 @@ def choose_paths(folders: bool) -> list[Path]:
 
 
 class FolderField(CompositeWidget):
-    """Enter the path of a folder on this computer, or choose it in the system's dialog."""
+    """Enter a folder's path on this computer, or choose it in the system's dialog."""
 
     value = param.String(default="", doc="The path entered.")
 
@@ -565,8 +591,9 @@ class LocalFiles(param.Parameterized):
                 "a time coordinate, and latitude and longitude coordinates for "
                 "maps.\n\n"
                 "Or choose a CSV (.csv) file with a time series for one place: a "
-                "column of dates named **date** or **time** (in any format pandas "
-                "can read, ideally year-month-day such as 2001-02-28), a "
+                "column of dates named **date** or **time** (without a time zone, "
+                "in any format pandas can read, ideally year-month-day such as "
+                "2001-02-28), a "
                 "**temperature** column in °C and, optionally, a "
                 "**precipitation** column in mm/day. Other columns are ignored.\n\n"
                 "The app reads the files where they are, so nothing is copied or "
@@ -636,8 +663,9 @@ class LocalFiles(param.Parameterized):
         self._open([Path(text).expanduser().absolute()])
 
     def _open(self, paths: list[Path]) -> None:
-        # Check the chosen files, then hand them to the app to open in the background,
-        # where a CSV file's dates are also read.
+        # Hand the chosen files to the app to open in the background, where the files
+        # in chosen folders are found and a CSV file's dates are read, since slow
+        # drives would otherwise hold up every session.
         try:
             if any(path.suffix.lower() == _CSV_SUFFIX for path in paths):
                 if len(paths) > 1:
@@ -645,15 +673,11 @@ class LocalFiles(param.Parameterized):
                 self._set_status("Opening the file...", "info")
                 self._on_open(partial(_open_csv, paths[0]), paths[0].name, self._opened)
             else:
-                files = _netcdf_files(paths)
-                source = NetcdfSource(tuple(str(file) for file in files))
                 self._set_status("Opening the files...", "info")
                 self._on_open(
-                    lambda: (open_netcdf(files), source),
-                    _data_name(paths),
-                    self._opened,
+                    partial(_open_netcdf_paths, paths), _data_name(paths), self._opened
                 )
-        except (OSError, ValueError) as exc:
+        except ValueError as exc:
             self._set_status(str(exc), "warning")
 
     def _opened(self, error: Exception | None) -> None:

@@ -71,6 +71,8 @@ _FOOTER = {
 
 
 class _SourceDetails(NamedTuple):
+    """How a data source is presented: its name, a description and a link."""
+
     name: str
     description: str = ""
     url: str = ""
@@ -151,6 +153,8 @@ def _row(*items: Any) -> pn.FlexBox:
 
 @dataclass(frozen=True)
 class _SubsetRequest:
+    """A request for a subset of a data source, as entered in the dialog."""
+
     source: type[ClimateDataGetter]
     frequency: Literal["daily", "monthly", "yearly"]
     subset: SubsetPartial
@@ -188,8 +192,8 @@ class _SubsetUnavailable(ValueError):
     """A valid request that cannot be fulfilled with the selected data."""
 
 
-class _RetrievalCancelled(Exception):
-    """A retrieval stopped because it was cancelled."""
+class _RetrievalCanceled(Exception):
+    """A retrieval stopped because it was canceled."""
 
 
 class _RetrievalProgress:
@@ -198,30 +202,30 @@ class _RetrievalProgress:
     def __init__(self) -> None:
         self._lock = Lock()
         self._step: tuple[str, float | None] = ("Starting the retrieval...", None)
-        self._cancelled = False
+        self._canceled = False
         self._start = time.monotonic()
         # A question waiting for the user to continue, and the event answering it.
         self._question: str | None = None
         self._answered = Event()
 
     def report(self, message: str, fraction: float | None = None) -> None:
-        """Record the current step, or stop the retrieval if it has been cancelled."""
+        """Record the current step, or stop the retrieval if it has been canceled."""
         with self._lock:
-            if self._cancelled:
-                raise _RetrievalCancelled
+            if self._canceled:
+                raise _RetrievalCanceled
             self._step = (message, fraction)
 
     def confirm(self, question: str) -> None:
-        """Wait for the user to continue, or stop the retrieval if it is cancelled."""
+        """Wait for the user to continue, or stop the retrieval if it is canceled."""
         with self._lock:
-            if self._cancelled:
-                raise _RetrievalCancelled
+            if self._canceled:
+                raise _RetrievalCanceled
             self._question = question
             self._answered.clear()
         self._answered.wait()
         with self._lock:
-            if self._cancelled:
-                raise _RetrievalCancelled
+            if self._canceled:
+                raise _RetrievalCanceled
 
     @property
     def question(self) -> str | None:
@@ -238,7 +242,7 @@ class _RetrievalProgress:
     def cancel(self) -> None:
         """Stop the retrieval when it next reports its progress."""
         with self._lock:
-            self._cancelled = True
+            self._canceled = True
             self._question = None
         self._answered.set()
 
@@ -246,8 +250,8 @@ class _RetrievalProgress:
         """Return the current step with the time elapsed, and the fraction done."""
         with self._lock:
             message, fraction = self._step
-            if self._cancelled:
-                message, fraction = "Cancelling after the current step...", None
+            if self._canceled:
+                message, fraction = "Canceling after the current step...", None
         minutes, seconds = divmod(int(time.monotonic() - self._start), 60)
         return f"{message} ({minutes}:{seconds:02d})", fraction
 
@@ -469,7 +473,8 @@ class ClimateDownload:
         self._place_fields = pn.Column(
             self._place,
             pn.pane.Markdown(
-                "Place search uses [OpenStreetMap](https://www.openstreetmap.org/copyright).",
+                "Place search uses "
+                "[OpenStreetMap](https://www.openstreetmap.org/copyright).",
                 margin=(0, 5),
             ),
             sizing_mode="stretch_width",
@@ -849,9 +854,9 @@ class ClimateDownload:
             self._filename.object = result.name
             self._actions.visible = True
             self._set_status(" ".join(notes), "success")
-        except _RetrievalCancelled:
+        except _RetrievalCanceled:
             if not self._closed:
-                self._set_status("Retrieval cancelled.", "neutral")
+                self._set_status("Retrieval canceled.", "neutral")
         except _SubsetUnavailable as exc:
             if not self._closed:
                 self._set_status(str(exc), "warning")

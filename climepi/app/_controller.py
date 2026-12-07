@@ -481,11 +481,14 @@ class Controller(param.Parameterized):
 
         def work() -> tuple[dict[str, xr.Dataset], Exception | None]:
             error = None
-            try:
-                files.export(folder, [own.dataset for own in owners.values()])
-            except Exception as exc:
-                error = exc
-            return {option: files.open_dataset() for option in owners}, error
+            # Keep the files until the data are opened again, since files that were
+            # retired and could not be moved would otherwise be removed in between.
+            with files.kept():
+                try:
+                    files.export(folder, [own.dataset for own in owners.values()])
+                except Exception as exc:
+                    error = exc
+                return {option: files.open_dataset() for option in owners}, error
 
         def apply(result: tuple[dict[str, xr.Dataset], Exception | None]) -> None:
             reopened, error = result

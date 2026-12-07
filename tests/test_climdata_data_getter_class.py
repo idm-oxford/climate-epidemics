@@ -25,7 +25,7 @@ from climepi.climdata._data_getter_class import CACHE_DIR, ClimateDataGetter
 from climepi.testing.fixtures import generate_dataset
 
 
-class Cancelled(Exception):
+class Canceled(Exception):
     """Exception raised by progress callbacks to cancel a retrieval in tests."""
 
 
@@ -409,9 +409,9 @@ def test_get_data_console(subset_before_download, download, capsys):
 
 
 @patch("requests.get", autospec=True)
-def test_get_data_cancelled(mock_get, tmp_path):
+def test_get_data_canceled(mock_get, tmp_path):
     """
-    Test cancelling a retrieval by raising an exception from the progress callback.
+    Test canceling a retrieval by raising an exception from the progress callback.
 
     The exception should stop the download at once and be passed on, with the
     temporary files removed and no data saved.
@@ -426,7 +426,7 @@ def test_get_data_cancelled(mock_get, tmp_path):
 
     def _progress(message, fraction):
         if message == "Downloading file 1 of 1..." and fraction is not None:
-            raise Cancelled
+            raise Canceled
 
     data_getter = ClimateDataGetter(
         subset={
@@ -442,7 +442,7 @@ def test_get_data_cancelled(mock_get, tmp_path):
     data_getter._subset_remote_data = MagicMock()
     data_getter._download_remote_data = MagicMock(side_effect=_download_remote_data)
     data_getter._open_temp_data = MagicMock()
-    with pytest.raises(Cancelled):
+    with pytest.raises(Canceled):
         data_getter.get_data()
     mock_get.assert_called_once()
     data_getter._open_temp_data.assert_not_called()
@@ -859,9 +859,9 @@ def test_save_processed_data(
 
 
 @pytest.mark.parametrize("unlink_fails", [False, True])
-def test_save_processed_data_cancelled(unlink_fails, tmp_path):
+def test_save_processed_data_canceled(unlink_fails, tmp_path):
     """
-    Test cancelling the _save_processed_data method of the ClimateDataGetter class.
+    Test canceling the _save_processed_data method of the ClimateDataGetter class.
 
     The exception raised by the progress callback should be passed on. Partly written
     files have temporary names, so later retrievals do not open them even if they
@@ -879,7 +879,7 @@ def test_save_processed_data_cancelled(unlink_fails, tmp_path):
 
     def _progress(message, fraction):
         if fraction:
-            raise Cancelled
+            raise Canceled
 
     data_getter = ClimateDataGetter(
         subset={
@@ -897,11 +897,54 @@ def test_save_processed_data_cancelled(unlink_fails, tmp_path):
         patch.object(pathlib.Path, "unlink", side_effect=PermissionError)
         if unlink_fails
         else nullcontext(),
-        pytest.raises(Cancelled),
+        pytest.raises(Canceled),
     ):
         data_getter._save_processed_data()
     assert any(tmp_path.iterdir()) == unlink_fails
     assert not list(tmp_path.glob("*.nc"))
+
+
+def test_save_processed_data_rename_fails(tmp_path):
+    """
+    Test the _save_processed_data method of the ClimateDataGetter class.
+
+    If a complete file cannot be renamed (as on Windows, if a file of the same name is
+    open), the files not yet renamed are removed and the error is passed on.
+    """
+    ds = generate_dataset(
+        data_var="temperature",
+        extra_dims={
+            "scenario": ["overcast"],
+            "model": ["length"],
+            "realization": [1, 2],
+        },
+    )
+    data_getter = ClimateDataGetter(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1, 2],
+        },
+        save_dir=tmp_path,
+    )
+    data_getter.data_source = "broad"
+    data_getter._ds = ds
+    replace = pathlib.Path.replace
+
+    def _replace(path, target):
+        if target.name.endswith("_2.nc"):
+            raise PermissionError("The file is open")
+        return replace(path, target)
+
+    with (
+        patch.object(pathlib.Path, "replace", autospec=True, side_effect=_replace),
+        pytest.raises(PermissionError, match="The file is open"),
+    ):
+        data_getter._save_processed_data()
+    assert [path.name for path in tmp_path.iterdir()] == [
+        "broad_monthly_2015_all_overcast_length_1.nc"
+    ]
 
 
 def test_delete_temporary():

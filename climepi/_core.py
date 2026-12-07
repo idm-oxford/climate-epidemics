@@ -1240,8 +1240,8 @@ class _IncompletePeriodsError(ValueError):
         self.period = period
 
     def __reduce__(self) -> tuple[type, tuple[str]]:
-        # Pickle the error (e.g. raised on a dask.distributed worker) by its period, from
-        # which its message is written again.
+        # Pickle the error (e.g. raised on a dask.distributed worker) by its period,
+        # from which its message is written again.
         return type(self), (self.period,)
 
 

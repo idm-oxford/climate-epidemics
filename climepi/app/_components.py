@@ -654,11 +654,15 @@ class DragCheckboxes(JSComponent):
         ds.Selection.filterSelected = ({ select }) => {
           if (drag === null) { drag = { before: [...checked], target: null }; }
           const inside = new Set();
-          chips.forEach((chip, index) => { if (select.has(chip)) { inside.add(index); } });
+          chips.forEach((chip, index) => {
+            if (select.has(chip)) { inside.add(index); }
+          });
           if (drag.target === null && inside.size) {
             drag.target = !drag.before[Math.min(...inside)];
           }
-          checked = drag.before.map((on, index) => (inside.has(index) ? drag.target : on));
+          checked = drag.before.map(
+            (on, index) => (inside.has(index) ? drag.target : on)
+          );
           show();
           return { select: new Map(), unselect: new Map() };
         };

@@ -245,7 +245,7 @@ def test_subset_remote_data(mock_geocode, mock_session, subset, operations, stat
         assert [call.args[0] for call in session.get.call_args_list] == job_urls
 
 
-class Cancelled(Exception):
+class Canceled(Exception):
     """Exception raised by progress callbacks to cancel a retrieval in tests."""
 
 
@@ -284,7 +284,7 @@ def test_subset_remote_data_progress(mock_session, cancel):
     def _progress(message, fraction):
         messages.append(message)
         if cancel:
-            raise Cancelled
+            raise Canceled
 
     getter = ISIMIPDataGetter(
         subset={"locations": ["A", "B", "C"], "lons": [0, 10, 20], "lats": [0, 10, 20]},
@@ -293,7 +293,7 @@ def test_subset_remote_data_progress(mock_session, cancel):
     )
     getter._client_results = [{"path": "00"}]
     if cancel:
-        with pytest.raises(Cancelled):
+        with pytest.raises(Canceled):
             getter._subset_remote_data()
         session.get.assert_not_called()
     else:

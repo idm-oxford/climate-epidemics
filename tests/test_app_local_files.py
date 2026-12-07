@@ -336,7 +336,10 @@ def test_local_files_typed_path(dialog, folder, monkeypatch):
 
     dialog._path.value_input = "missing"
     dialog._path.param.trigger("enter_pressed")
-    assert dialog._status.value.startswith("There is no file or folder at")
+    # Paths are checked in the background, where the files are opened.
+    assert dialog._status.value.startswith(
+        "Could not open the data: There is no file or folder at"
+    )
     assert not dialog.received
 
     monkeypatch.chdir(path.parent)
@@ -356,9 +359,8 @@ def test_local_files_refused():
         raise ValueError("Wait for the current operation to finish and try again.")
 
     dialog = local_files.LocalFiles(refuse, busy=False)
-    with patch.object(local_files, "_netcdf_files", return_value=[]):
-        dialog.modal.show()
-        dialog._open([Path("data.nc")])
+    dialog.modal.show()
+    dialog._open([Path("data.nc")])
     assert dialog.modal.open
     assert dialog._status.value == (
         "Wait for the current operation to finish and try again."
@@ -372,13 +374,18 @@ def _write_csv(path, text):
 
 
 def test_csv_source(tmp_path):
-    """Test reading a CSV time series, and the code that reads it in the same way."""
+    """
+    Test reading a CSV time series, and the code that reads it in the same way.
+
+    Empty rows are skipped.
+    """
     path = _write_csv(
         tmp_path / "station.csv",
         " Date ,Temperature,notes,PRECIPITATION\n"
         "2000-03-01,12.5,mild,0.2\n"
         "2000-01-01,3.0,,1.5\n"
-        "2000-02-01,4.25,cold,\n",
+        "2000-02-01,4.25,cold,\n"
+        ",,,\n",  # an empty row, as spreadsheet programs may write
     )
     source = local_files.CsvSource.from_file(path)
     assert source.columns == {
@@ -442,6 +449,10 @@ def test_csv_source_dates(tmp_path, dates, options, months):
         ("date,time,temperature\n2000,2000,1\n", "more than one time column"),
         ("date,temperature\nnot a date,1\n", "Could not read the dates in bad.csv"),
         (
+            "date,temperature\n2001-01-01T00:00Z,1\n",
+            "The dates in bad.csv have a time zone",
+        ),
+        (
             "date,temperature\n01/01/2001,1\n01/02/2001,2\n",
             "could be read day first or month first",
         ),
@@ -449,7 +460,11 @@ def test_csv_source_dates(tmp_path, dates, options, months):
     ],
 )
 def test_csv_source_columns_explained(tmp_path, text, match):
-    """Test that missing or repeated columns, and unreadable dates, are explained."""
+    """
+    Test that missing or repeated columns, and unreadable dates, are explained.
+
+    Dates with a time zone are refused, since xarray cannot store them.
+    """
     path = _write_csv(tmp_path / "bad.csv", text)
     with pytest.raises(ValueError, match=match):
         local_files.CsvSource.from_file(path)
@@ -466,10 +481,11 @@ def test_csv_source_columns_explained(tmp_path, text, match):
             "date,temperature\n2000-01-01,warm\n",
             "temperature values in bad.csv must be numbers",
         ),
+        ("date,temperature\n2000-01-01,1\n,2\n", "Some rows of bad.csv have values"),
     ],
 )
 def test_csv_source_values_explained(tmp_path, text, match):
-    """Test that repeated dates and values that are not numbers are explained."""
+    """Test that repeated or missing dates, and values not numbers, are explained."""
     path = _write_csv(tmp_path / "bad.csv", text)
     with pytest.raises(ValueError, match=match):
         local_files.CsvSource.from_file(path).open()

@@ -27,7 +27,7 @@ from climepi.climdata._utils import (
 )
 
 
-class Cancelled(Exception):
+class Canceled(Exception):
     """Exception raised by progress callbacks to cancel a retrieval in tests."""
 
 
@@ -196,6 +196,16 @@ def test_compute_with_progress(interval):
     assert not dask.callbacks.Callback.active
 
 
+def test_compute_with_progress_global_callbacks():
+    """Test that callbacks registered globally still run with _compute_with_progress."""
+    finished = []
+    obj = dask.delayed(sum)([dask.delayed(abs)(i) for i in range(5)])
+    with dask.callbacks.Callback(posttask=lambda key, *_: finished.append(key)):
+        assert _compute_with_progress(obj, lambda _fraction: None) == 10
+    assert len(finished) >= 6
+    assert not dask.callbacks.Callback.active
+
+
 @pytest.mark.parametrize("scheduler", ["threads", "synchronous"])
 def test_compute_with_progress_exception(scheduler):
     """
@@ -211,13 +221,13 @@ def test_compute_with_progress_exception(scheduler):
 
     def _report(fraction):
         if fraction > 0:
-            raise Cancelled
+            raise Canceled
 
     obj = dask.delayed(sum)([dask.delayed(_task)(i) for i in range(50)])
     with (
         patch.object(climdata._utils, "_REPORT_INTERVAL", 0),
         dask.config.set(scheduler=scheduler),
-        pytest.raises(Cancelled),
+        pytest.raises(Canceled),
     ):
         _compute_with_progress(obj, _report)
     if scheduler == "synchronous":
@@ -231,7 +241,7 @@ def test_compute_with_progress_distributed():
 
     Clients do not run local callbacks, so the object should be computed without them,
     reporting only the start and the end. An exception raised by the report at the end
-    is passed on, so that a cancelled retrieval keeps no files.
+    is passed on, so that a canceled retrieval keeps no files.
     """
     obj = MagicMock()
     report = MagicMock()
@@ -243,9 +253,9 @@ def test_compute_with_progress_distributed():
 
         def cancel_at_end(fraction):
             if fraction == 1:
-                raise Cancelled
+                raise Canceled
 
-        with pytest.raises(Cancelled):
+        with pytest.raises(Canceled):
             _compute_with_progress(obj, cancel_at_end)
 
 
@@ -304,7 +314,7 @@ def test_pooch_progress(interval):
 
 def test_pooch_progress_exception():
     """Test that _PoochProgress wraps exceptions raised by the report function."""
-    error = ValueError("Cancelled")
+    error = ValueError("Canceled")
     progress = _PoochProgress(MagicMock(side_effect=error))
     progress.total = 1024
     with pytest.raises(_ReportError) as exc_info:
@@ -347,7 +357,7 @@ def test_fetch_with_progress(mock_get, total, tmp_path):
         assert fractions == pytest.approx([1 / 3, 2 / 3, 1, 1, 1])
 
 
-@pytest.mark.parametrize("error", [Cancelled(), ValueError("Cancelled")])
+@pytest.mark.parametrize("error", [Canceled(), ValueError("Canceled")])
 @patch("requests.get", autospec=True)
 def test_fetch_with_progress_exception(mock_get, error, tmp_path):
     """

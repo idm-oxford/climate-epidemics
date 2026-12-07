@@ -230,6 +230,8 @@ def _check_standard_dates(time: xr.DataArray) -> None:
 
 
 class _PlotOutput(NamedTuple):
+    """A plot drawn, and a record of how it was made."""
+
     view: pn.viewable.Viewable
     record: PlotRecord
 
@@ -238,6 +240,17 @@ def _get_view_func(plotter: "_Plotter", display: dict[str, Any]) -> _PlotOutput:
     # Prepare the plotter's data (the first time only) and draw the plot.
     plotter.prepare()
     return plotter.render(display)
+
+
+def _ordinal(number: float) -> str:
+    # Write a number as an ordinal, e.g. 1st, 22nd, 83rd, 12th, or 2.5th.
+    text = f"{number:g}"
+    if not float(number).is_integer():
+        return f"{text}th"
+    whole = int(number)
+    if whole % 100 in (11, 12, 13):
+        return f"{text}th"
+    return text + {1: "st", 2: "nd", 3: "rd"}.get(whole % 10, "th")
 
 
 _CAPITALIZED_LABEL_CSS = """
@@ -309,7 +322,8 @@ class _Plotter:
         self._call("compute")
         if not np.isfinite(self._ds[data_var]).any().item():
             raise ValueError(
-                "This selection has no data to plot. Try a different location or year range."
+                "This selection has no data to plot. Try a different location or "
+                "year range."
             )
         self._prepared = True
 
@@ -767,7 +781,7 @@ class _Plotter:
                 "mean": "Ensemble mean",
                 "std": "Ensemble standard deviation",
                 "var": "Ensemble variance",
-            }.get(stat) or f"Ensemble {percentile[stat]:g}th percentile"
+            }.get(stat) or f"Ensemble {_ordinal(percentile[stat])} percentile"
             estimated = " (estimated from trends)" if self._method == "polyfit" else ""
             parts.append(name + estimated)
         if difference:
@@ -779,10 +793,11 @@ class _Plotter:
         quantity, units = attrs.get("long_name"), attrs.get("units")
         if quantity and units and (difference or stat == "var"):
             quantity = quantity[0].lower() + quantity[1:]
-            if difference:
-                labels["clabel"] = f"Change in {quantity} ({units})"
+            if stat == "var":
+                of = f"change in {quantity}" if difference else quantity
+                labels["clabel"] = f"Variance of {of} ({units}²)"
             else:
-                labels["clabel"] = f"Variance of {quantity} ({units}²)"
+                labels["clabel"] = f"Change in {quantity} ({units})"
         return labels
 
     def color_limits(self) -> tuple[float, float] | None:
@@ -918,6 +933,9 @@ class _PlotController(param.Parameterized):
         # The plot shown, and a record of how it was made.
         self._plotter: _Plotter | None = None
         self.plot_record: PlotRecord | None = None
+        # The plot type, data variable and temporal resolution of the last plot
+        # generated or attempted, for which the axis and color limits were chosen.
+        self._limits_for: tuple[Any, ...] | None = None
         self._redraw_pending = False
         self._generate_button = pn.widgets.Button(
             label="Generate plot",
@@ -960,9 +978,9 @@ class _PlotController(param.Parameterized):
                         },
                         "color_range": {
                             "label": "Color range",
-                            "description": "Automatic covers most values (the 2nd to 98th "
-                            "percentiles) north of 60° S, so that Antarctica does not "
-                            "stretch the colors.",
+                            "description": "Automatic covers most values (the 2nd "
+                            "to 98th percentiles) north of 60° S, so that Antarctica "
+                            "does not stretch the colors.",
                         },
                         "color_min": {"label": "Color minimum"},
                         "color_max": {"label": "Color maximum"},
@@ -1208,17 +1226,17 @@ class _PlotController(param.Parameterized):
         ds_base = self._ds_base
         if self.plot_generated or self._task.busy or ds_base is None:
             return
-        previous = self._plotter
         self._clear_view()  # figure sizing issue if not done before generating
         revision = self._plot_revision
         self.plot_status = "Generating plot..."
         self.plot_generating = True
         settings = {name: getattr(self, name) for name in _SETTINGS}
-        if previous is not None and any(
-            previous._settings[name] != settings[name]
-            for name in ("plot_type", "data_var", "temporal_scope")
-        ):
-            # Axis and color limits chosen for other data would not fit.
+        limits_for = tuple(
+            settings[name] for name in ("plot_type", "data_var", "temporal_scope")
+        )
+        if self._limits_for not in (None, limits_for):
+            # Axis and color limits chosen for other data would not fit, even if the
+            # plot of those data failed.
             self.param.update(
                 y_min=None,
                 y_max=None,
@@ -1228,6 +1246,7 @@ class _PlotController(param.Parameterized):
                 if self.color_range == _CUSTOM
                 else self.color_range,
             )
+        self._limits_for = limits_for
 
         def apply(output: _PlotOutput) -> None:
             self.plot_generating = False
