@@ -575,12 +575,12 @@ class TestController:
         controller.param.epi_model_option.objects.append("Some unsupported option")
         with pytest.raises(
             ValueError,
-            match="Unrecognised epidemiological model option: Some unsupported option",
+            match="Unrecognized epidemiological model option: Some unsupported option",
         ):
             controller.epi_model_option = "Some unsupported option"
         assert (
             controller.epi_model_status
-            == "Unrecognised epidemiological model option: Some unsupported option"
+            == "Unrecognized epidemiological model option: Some unsupported option"
         )
 
     @patch(
@@ -1044,7 +1044,7 @@ class TestController:
             controller.epi_model_option = "Some unsupported option"
         with pytest.raises(
             ValueError,
-            match="Unrecognised epidemiological model option: Some unsupported option",
+            match="Unrecognized epidemiological model option: Some unsupported option",
         ):
             controller._update_epi_example_model_temperature_range_precedence()
         assert controller.param.epi_example_name.precedence == 1
@@ -1111,7 +1111,7 @@ class TestController:
 
         controller.param.epi_output_choice.objects.append("Some unsupported option")
         with pytest.raises(
-            ValueError, match="Unrecognised epidemiological model output choice"
+            ValueError, match="Unrecognized epidemiological model output choice"
         ):
             controller.epi_output_choice = "Some unsupported option"
 
@@ -1250,8 +1250,11 @@ def test_local_load_outcomes(server_document):
             raise ValueError("unreadable")
 
         controller._load_local_climate(fail, "bad.nc", outcomes.append)
+        assert controller.clim_data_status == "Loading data..."
         server_document.tick()
         assert str(outcomes.pop()) == "unreadable"
+        # The dialog explains the failure, and the status of the data in use is kept.
+        assert controller.clim_data_status == "Data not loaded"
 
         ds = generate_dataset(data_var="temperature", frequency="monthly")
         controller._load_local_climate(lambda: (ds, LOCAL), "late.nc", outcomes.append)

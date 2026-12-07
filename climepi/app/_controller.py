@@ -377,8 +377,10 @@ class Controller(param.Parameterized):
         # use them unless the selection changed meanwhile. Retrieved and local data are
         # kept as a climate data option of the kind given by keep_as (with their files,
         # if retrieved). If given, done is called with the error, or None, once the
-        # data are used or refused.
+        # data are used or refused. Retrieved and local data that cannot be opened leave
+        # the data in use, and their status, since the dialog explains the failure.
         revision = self._clim_revision
+        previous_status = self.clim_data_status
         self.clim_data_status = "Loading data..."
 
         def apply(result: tuple[xr.Dataset, ClimateSource]) -> None:
@@ -405,7 +407,11 @@ class Controller(param.Parameterized):
 
         def fail(exc: Exception) -> None:
             if self._clim_revision == revision:
-                self.clim_data_status = f"Data load failed: {exc}"
+                self.clim_data_status = (
+                    previous_status
+                    if keep_as is not None
+                    else f"Data load failed: {exc}"
+                )
             if done is not None:
                 done(exc)
 
@@ -584,7 +590,7 @@ class Controller(param.Parameterized):
                 return
         else:
             self.epi_model_status = (
-                f"Unrecognised epidemiological model option: {self.epi_model_option}"
+                f"Unrecognized epidemiological model option: {self.epi_model_option}"
             )
             raise ValueError(self.epi_model_status)
         try:
@@ -769,7 +775,7 @@ class Controller(param.Parameterized):
             self.param.epi_temperature_range.precedence = 1
         else:
             raise ValueError(
-                f"Unrecognised epidemiological model option: {self.epi_model_option}"
+                f"Unrecognized epidemiological model option: {self.epi_model_option}"
             )
 
     @param.depends("epi_output_choice", watch=True)
@@ -801,7 +807,7 @@ class Controller(param.Parameterized):
                 )
                 self.param.suitability_threshold.precedence = 1
         else:
-            raise ValueError("Unrecognised epidemiological model output choice.")
+            raise ValueError("Unrecognized epidemiological model output choice.")
 
     def close(self) -> None:
         """

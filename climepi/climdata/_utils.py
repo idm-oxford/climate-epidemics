@@ -39,19 +39,20 @@ def _get_data_version() -> str:
 
 
 def _file_name_part(text: str) -> str:
-    # Write free text (e.g. a location name) as part of a file name, in ASCII. Accents
-    # are removed, however they are encoded (e.g. "São Paulo" gives "Sao_Paulo"), other
-    # non-ASCII characters are dropped, and spaces and characters that some platforms do
-    # not allow in file names are replaced with "_". ASCII text keeps its other
-    # characters, so that files saved by earlier versions are still found. A short hash
-    # of the text is appended if letters or digits are dropped (e.g. "東京") or the part
-    # is shortened, so that different texts never share a file.
+    # Write free text (e.g. a location name) as part of a file name, in ASCII. Spaces and
+    # characters that some platforms do not allow in file names are replaced with "_",
+    # accents are removed, however they are encoded, and other non-ASCII characters are
+    # dropped. ASCII text keeps its name (e.g. "Cape Town" gives "Cape_Town"), so that
+    # files saved by earlier versions are still found. Other text, or a part that is
+    # shortened, gets a short hash of the text appended (e.g. "São Paulo" gives
+    # "Sao_Paulo_" and the hash), so that it does not share a file with ASCII text (e.g.
+    # "Sao Paulo") or other text written the same way.
     decomposed = unicodedata.normalize("NFKD", text)
     unaccented = "".join(char for char in decomposed if not unicodedata.combining(char))
-    lossy = any(char.isalnum() and not char.isascii() for char in unaccented)
     part = _UNSAFE_FILE_NAME_CHARS.sub(
         "_", unaccented.encode("ascii", "ignore").decode()
     )
+    lossy = not text.isascii()
     if len(part) > _MAX_FILE_NAME_PART:
         part, lossy = part[:_MAX_FILE_NAME_PART], True
     if not lossy:

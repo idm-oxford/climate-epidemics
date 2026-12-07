@@ -5,6 +5,7 @@ The ClimEpiDatasetAccessor class is tested in this module.
 """
 
 import itertools
+import pickle
 from unittest.mock import patch
 
 import geoviews
@@ -359,7 +360,11 @@ def test_yearly_average_drop_incomplete():
 
 @pytest.mark.parametrize("method", ["yearly_average", "monthly_average"])
 def test_temporal_group_average_drop_incomplete_error(method):
-    """Test that an error is raised if leaving out incomplete periods leaves none."""
+    """
+    Test that an error is raised if leaving out incomplete periods leaves none.
+
+    The error is pickled (e.g. from a dask.distributed worker) with its message.
+    """
     ds = generate_dataset(frequency="daily")  # 28 January to 8 February 2000
     period = {"yearly_average": "year", "monthly_average": "month"}[method]
     with pytest.raises(
@@ -367,6 +372,9 @@ def test_temporal_group_average_drop_incomplete_error(method):
     ) as error:
         getattr(ds.climepi, method)(drop_incomplete=True)
     assert error.value.period == period
+    unpickled = pickle.loads(pickle.dumps(error.value))
+    assert type(unpickled) is _core._IncompletePeriodsError
+    assert (str(unpickled), unpickled.period) == (str(error.value), period)
 
 
 class TestYearlyPortionSuitable:
@@ -971,21 +979,16 @@ def test_plot_map_centers_longitudes():
     )
 
 
-def test_plot_map_single_latitude():
+@pytest.mark.parametrize("dim", ["lat", "lon"])
+def test_plot_map_single_row(dim):
     """
-    Test the plot_map method for a grid with a single latitude.
+    Test that the plot_map method refuses a single latitude or longitude.
 
-    The grid's latitude is kept, while other singleton dimensions are dropped.
+    HoloViews cannot tell the extent of the cells (it draws a row at half height).
     """
-    ds = generate_dataset(
-        data_var="temperature", extra_dims={"realization": [0]}, lon_0_360=False
-    ).isel(time=[0], lat=[1])
-    result = ds.climepi.plot_map(rasterize=False, project=False).QuadMesh.I.data
-    assert result.temperature.dims == ("lat", "lon")
-    npt.assert_equal(
-        result.temperature.values, ds.temperature.squeeze(["time", "realization"])
-    )
-    hv.render(ds.climepi.plot_map())
+    ds = generate_dataset(data_var="temperature").isel(time=0, **{dim: [1]})
+    with pytest.raises(ValueError, match="Maps need at least two latitudes"):
+        ds.climepi.plot_map()
 
 
 @pytest.mark.parametrize(

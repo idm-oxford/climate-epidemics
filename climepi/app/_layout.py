@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import panel as pn
+import param
 
 from climepi.app._components import (
     CARD_STYLES,
@@ -152,7 +153,7 @@ def plot_workspace(plot_controller: Any, prerequisites: str) -> pn.FlexBox:
         sizing_mode="stretch_width",
     )
 
-    def update_state(_event=None) -> None:
+    def update_state(_event: param.parameterized.Event | None = None) -> None:
         generating = plot_controller.plot_generating
         options.visible = bool(controls)
         prompt.visible = generating or not plot_view

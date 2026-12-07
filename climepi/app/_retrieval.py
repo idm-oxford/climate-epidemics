@@ -13,6 +13,7 @@ from typing import Any, Callable, Literal, NamedTuple, cast
 
 import h5py
 import panel as pn
+import param
 import xarray as xr
 from geopy.exc import GeopyError
 from panel.widgets.base import CompositeWidget
@@ -653,7 +654,7 @@ class ClimateDownload:
         # replace a value outside it silently.
         return pn.widgets.FloatInput(label=label, value=None, step=0.25, width=175)
 
-    def _update_source(self, *_events) -> None:
+    def _update_source(self, *_events: param.parameterized.Event) -> None:
         # Show the choices of the data source selected, selecting the first of each.
         source = self._sources[self._source.value]
         self._source_info.object = _source_information(source)
@@ -665,7 +666,9 @@ class ClimateDownload:
         self._realizations.param.update(options=realizations, value=realizations[:1])
         self._update_years(reset=True)
 
-    def _update_years(self, *_events, reset: bool = False) -> None:
+    def _update_years(
+        self, *_events: param.parameterized.Event, reset: bool = False
+    ) -> None:
         # Limit the years to those available for the selection, and say which they are.
         minimum, maximum = self._sources[self._source.value].year_limits(
             self._scenarios.value,
@@ -689,11 +692,11 @@ class ClimateDownload:
         # requested, rather than replaced by the browser.
         self._start.value, self._end.value = first, last
 
-    def _update_save_to(self, *_events) -> None:
+    def _update_save_to(self, *_events: param.parameterized.Event) -> None:
         # Show the folder fields when saving to a folder.
         self._folder_fields.visible = self._save_to.value == "folder"
 
-    def _update_geometry(self, *_events) -> None:
+    def _update_geometry(self, *_events: param.parameterized.Event) -> None:
         # Show the fields for the kind of area selected.
         self._point_fields.visible = self._geometry.value == "point"
         self._place_fields.visible = self._geometry.value == "place"
@@ -781,7 +784,7 @@ class ClimateDownload:
         self._cancel.param.update(visible=working, disabled=False)
         self._progress_bar.param.update(visible=working, value=-1)
 
-    def _retire_result(self, _event=None) -> None:
+    def _retire_result(self, _event: param.parameterized.Event | None = None) -> None:
         # Stop offering retrieved data once the selection changes. A field changes
         # when it loses focus, as the next click starts, so the footer keeps its
         # widgets and its height, which would otherwise move the button clicked.
@@ -802,7 +805,7 @@ class ClimateDownload:
             self._export.hide()
         self._status.param.update(value="", tone="neutral")
 
-    async def _retrieve(self, _event=None) -> None:
+    async def _retrieve(self, _event: param.parameterized.Event | None = None) -> None:
         # Retrieve the data requested in a worker thread, showing its progress.
         if self._working or self._closed or self._exporting or self._opening:
             return
@@ -894,20 +897,24 @@ class ClimateDownload:
         # Animate the bar until some progress is measured.
         self._progress_bar.value = round(100 * fraction) if fraction else -1
 
-    def _continue_retrieval(self, _event=None) -> None:
+    def _continue_retrieval(
+        self, _event: param.parameterized.Event | None = None
+    ) -> None:
         # Let a retrieval waiting for the user continue.
         if self._progress is not None:
             self._progress.agree()
             self._show_progress(self._progress)
 
-    def _cancel_retrieval(self, _event=None) -> None:
+    def _cancel_retrieval(
+        self, _event: param.parameterized.Event | None = None
+    ) -> None:
         # Stop the retrieval at its next step, keeping the controls locked until then.
         if self._progress is not None:
             self._progress.cancel()
             self._cancel.disabled = True
             self._show_progress(self._progress)
 
-    def _use_result(self, _event=None) -> None:
+    def _use_result(self, _event: param.parameterized.Event | None = None) -> None:
         # Start opening the retrieved data in the app, keeping the selection (and so the
         # files) meanwhile, and explain if they cannot be used.
         result = self._result
@@ -951,13 +958,13 @@ class ClimateDownload:
         # Whether retrieved data are being moved to a folder.
         return self._export is not None and self._export.exporting
 
-    def _show_export(self, _event=None) -> None:
+    def _show_export(self, _event: param.parameterized.Event | None = None) -> None:
         # Show the form exporting the retrieved data.
         if self._result is not None and self._export is not None:
             self._export_button.visible = False
             self._export.show(self._result)
 
-    def _lock_result(self, event) -> None:
+    def _lock_result(self, event: param.parameterized.Event) -> None:
         # Keep the selection, and the files, while the files are moved.
         self._lock(event.new)
 

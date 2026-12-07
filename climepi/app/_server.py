@@ -72,11 +72,11 @@ def run_app(
         then listens on ``localhost`` only, so that only that machine can open it. The
         command-line launcher enables this option automatically.
     enable_custom_clim_dataset: bool, optional
-        No longer supported, and an error is raised if it is passed. It allowed loading
+        No longer supported, and an error is raised if it is True. It allowed loading
         NetCDF files from one directory; use ``enable_local_files``, which lets app
         users open files from any folder, instead.
     custom_clim_data_dir: str or pathlib.Path, optional
-        No longer supported, and an error is raised if it is passed (see
+        No longer supported, and an error is raised if it is given (see
         ``enable_custom_clim_dataset``).
     **kwargs
         Additional keyword arguments to pass to :func:`panel.serve()`.
@@ -86,8 +86,9 @@ def run_app(
     panel.io.server.Server or panel.io.threads.StoppableThread
         The server or thread running the app (return value of :func:`panel.serve()`).
     """
-    if enable_custom_clim_dataset is not None or custom_clim_data_dir is not None:
+    if enable_custom_clim_dataset or custom_clim_data_dir is not None:
         # The replacement opens files from any folder, so callers must choose it.
+        # Passing False, the former default, changes nothing.
         raise ValueError(
             "'enable_custom_clim_dataset' and 'custom_clim_data_dir' are no longer "
             "supported. Pass 'enable_local_files=True' instead, which lets app users "
@@ -103,7 +104,7 @@ def run_app(
 
     _setup_dask(dask_distributed=dask_distributed)
 
-    def session():
+    def session() -> pn.template.BootstrapTemplate:
         return _session(
             clim_dataset_example_base_dir=clim_dataset_example_base_dir,
             clim_dataset_example_names=clim_dataset_example_names,
@@ -222,7 +223,7 @@ def _session(
     enable_custom_epi_model: bool,
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
-):
+) -> pn.template.BootstrapTemplate:
     # Create a session's controller and page, and clean up when it ends.
     get_logger(name="session").info("Session created")
     controller = Controller(
@@ -299,7 +300,7 @@ def _set_shutdown(server, threaded):
     # Close the sessions when the server stops or the process is interrupted.
     original_stop = server.stop
 
-    def _stop():
+    def _stop() -> None:
         # Close the sessions before stopping the server.
         if not threaded or server.is_alive():
             _shutdown()
@@ -320,7 +321,7 @@ def _extend_signal_handler(
     original_handler: Any, extension: Callable[[], None]
 ) -> Callable[[Any, Any], None]:
     # Run an extra function on a signal, then the original handler.
-    def new_handler(signum, frame):
+    def new_handler(signum: int, frame: Any) -> None:
         try:
             extension()
         except Exception:

@@ -566,6 +566,33 @@ class TestPlotter:
             ):
                 _plot(ds, location_string=place)
 
+    @pytest.mark.parametrize(
+        "axis,center,bounds,inside",
+        [
+            ("lat", 51.0, [50.5, 51.5], True),
+            ("lat", 40.0, [39.5, 40.5], False),
+            ("lon", 0.0, [359.0, 1.0], True),  # bounds crossing 0 degrees east
+            ("lon", 10.0, [9.0, 11.0], False),
+        ],
+    )
+    def test_place_outside_single_row(self, axis, center, bounds, inside):
+        """
+        Test that a place outside a grid with one latitude or longitude is refused.
+
+        The single row or column of cells reaches as far as the width of its bounds
+        from its center (Lords, at 51.53 degrees north and 0.17 west, is inside), and
+        any distance without them.
+        """
+        ds = generate_dataset().isel({axis: [0]}).assign_coords({axis: [center]})
+        ds[f"{axis}_bnds"] = ds[f"{axis}_bnds"].copy(data=[bounds])
+        if inside:
+            _plot(ds, location_string="Lords")
+        else:
+            with pytest.raises(ValueError, match="place found \\(Lords\\) is outside"):
+                _plot(ds, location_string="Lords")
+        no_bounds = ds.drop_vars(f"{axis}_bnds")
+        assert app_plotting._grid_reach(no_bounds, axis) == np.inf
+
     @pytest.mark.parametrize("frequency", ["daily", "yearly"])
     def test_time_series_with_one_timestamp(self, frequency):
         """Plot a single annual point from either daily data or an annual result."""
@@ -1059,19 +1086,19 @@ class TestPlotController:
         assert plot_controller.plot_record is None
         assert plot_controller.colormap == app_plotting._AUTOMATIC
 
-    @pytest.mark.parametrize("single,maps", [("lat", True), ("lon", False)])
-    def test_maps_of_single_rows(self, single, maps):
+    @pytest.mark.parametrize("single", ["lat", "lon"])
+    def test_maps_of_single_rows(self, single):
         """
-        Test that maps are offered for a grid with a single latitude, and not longitude.
+        Test that maps are not offered for a grid with a single latitude or longitude.
 
-        HoloViews cannot draw a grid with a single longitude.
+        HoloViews cannot draw a single row or column of cells. Time series are offered.
         """
         ds = generate_dataset(data_var="temperature").isel({single: [1]})
         plot_controller = app_plotting._PlotController(ds)
-        assert ("map" in plot_controller.param.plot_type.objects) == maps
-        if maps:
-            plot_controller.param.trigger("plot_initiator")
-            assert plot_controller.plot_status == "Plot generated"
+        assert plot_controller.param.plot_type.objects == [
+            "time series",
+            "variance decomposition",
+        ]
 
     @pytest.mark.parametrize(
         "temporal,spatial,dims",

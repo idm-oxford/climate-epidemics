@@ -184,22 +184,36 @@ def _get_scope_dict(ds_in: xr.Dataset) -> dict[str, str]:
 
 
 def _check_in_grid(grid: xr.Dataset, cell: xr.Dataset, point: Any) -> None:
-    # Refuse a place further from the grid cell selected for it than the grid's
-    # spacing, in latitude or longitude, since it is outside the area of the data (e.g.
-    # of a regional grid), whose nearest cell would be plotted. The spacing is the
-    # largest gap between neighboring latitudes, or between longitudes going round the
-    # globe, leaving out the gap outside a region.
-    lats = np.sort(grid.lat.values)
-    lons = np.sort(grid.lon.values % 360)
-    lon_gaps = np.sort(np.diff(lons, append=lons[0] + 360))
+    # Refuse a place further from the grid cell selected for it than the grid's reach
+    # (see _grid_reach), in latitude or longitude, since it is outside the area of the
+    # data (e.g. of a regional grid), whose nearest cell would be plotted.
     lat_gap = abs(point.latitude - cell.lat.item())
     lon_gap = abs((point.longitude - cell.lon.item() + 180) % 360 - 180)
-    if (lats.size > 1 and lat_gap > np.diff(lats).max()) or (
-        lons.size > 1 and lon_gap > lon_gaps[-2]
-    ):
+    if lat_gap > _grid_reach(grid, "lat") or lon_gap > _grid_reach(grid, "lon"):
         raise ValueError(
             f"The place found ({point.address}) is outside the area of these data."
         )
+
+
+def _grid_reach(grid: xr.Dataset, axis: str) -> float:
+    # How far a place can be from the center of the nearest grid cell, along the
+    # latitude or longitude axis, and still be in the area of the data. This is the
+    # grid's spacing: the largest gap between neighboring latitudes, or between
+    # longitudes going round the globe, leaving out the gap outside a region. A single
+    # latitude or longitude reaches the width of its cell, from its bounds if given, and
+    # any distance otherwise.
+    values = grid[axis].values % 360 if axis == "lon" else grid[axis].values
+    values = np.sort(values)
+    if values.size > 1 and axis == "lat":
+        return float(np.diff(values).max())
+    if values.size > 1:
+        return float(np.sort(np.diff(values, append=values[0] + 360))[-2])
+    bounds_name = grid[axis].attrs.get("bounds", f"{axis}_bnds")
+    if bounds_name not in grid:
+        return np.inf
+    lower, upper = grid[bounds_name].values.ravel()[:2]
+    width = upper - lower
+    return float(abs(width) if axis == "lat" else width % 360 or 360)
 
 
 def _check_standard_dates(time: xr.DataArray) -> None:
@@ -1124,11 +1138,14 @@ class _PlotController(param.Parameterized):
         scope = self._scope_dict_base
         assert ds_base is not None and scope is not None
         # A map needs no location, so it works as soon as a grid is loaded. HoloViews
-        # cannot draw a grid with a single longitude, whose cell width it cannot tell.
+        # cannot draw a single row or column of cells, whose extent it cannot tell.
+        maps = (
+            scope["spatial"] == "grid" and min(ds_base.lat.size, ds_base.lon.size) > 1
+        )
         self._set_choices(
             "plot_type",
             ["map", "time series", "variance decomposition"]
-            if scope["spatial"] == "grid" and ds_base.sizes.get("lon", 0) > 1
+            if maps
             else ["time series", "variance decomposition"],
         )
         self._set_choices("data_var", list_non_bnd_data_vars(ds_base))

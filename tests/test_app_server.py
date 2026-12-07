@@ -339,7 +339,6 @@ def test_run_app_opts(
     "options",
     [
         {"enable_custom_clim_dataset": True},
-        {"enable_custom_clim_dataset": False},
         {"custom_clim_data_dir": "data"},
     ],
 )
@@ -356,6 +355,20 @@ def test_run_app_removed_options(mock_serve, options):
     mock_serve.assert_not_called()
     with pytest.raises(TypeError):
         app_server.run_app(None, None, True)  # options after the first two are keywords
+
+
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_removed_options_default(mock_serve):
+    """
+    Test that passing the former defaults of the removed options changes nothing.
+
+    The app is served without local files, as by default.
+    """
+    server = app_server.run_app(
+        start=False, enable_custom_clim_dataset=False, custom_clim_data_dir=None
+    )
+    assert "address" not in mock_serve.call_args.kwargs
+    server.stop()
 
 
 @pytest.mark.parametrize(

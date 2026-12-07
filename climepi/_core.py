@@ -872,7 +872,9 @@ class ClimEpiDatasetAccessor:
 
         Wraps :meth:`hvplot.hvPlot.quadmesh`. Data with longitudes from 0 to 360 are
         plotted with longitudes from -180 to 180 (centering global maps on the prime
-        meridian), unless this would split a region crossing the antimeridian.
+        meridian), unless this would split a region crossing the antimeridian. The data
+        need at least two latitudes and two longitudes, from which the extent of each
+        grid cell is found.
 
         Parameters
         ----------
@@ -895,16 +897,16 @@ class ClimEpiDatasetAccessor:
         import hvplot.xarray  # noqa  (registers DataArray.hvplot accessor)
 
         data_var = self._process_data_var_argument(data_var)
+        if min(self._obj.sizes.get("lat", 0), self._obj.sizes.get("lon", 0)) < 2:
+            # HoloViews infers the extent of each cell from its neighbors, so draws a
+            # single row of cells at half height and fails for a single column.
+            raise ValueError(
+                "Maps need at least two latitudes and two longitudes. Plot a time "
+                "series instead."
+            )
         da_plot = _center_longitudes(self._obj[[data_var]])[data_var]
-        # Drop other singleton dimensions, but keep the latitude and longitude, which
-        # quadmesh needs even if either has a single value (e.g. a row of grid cells).
-        singleton_dims = [
-            dim
-            for dim, size in da_plot.sizes.items()
-            if size == 1 and dim not in ("lat", "lon")
-        ]
         # quadmesh with project=True seems to require float dtype
-        da_plot = da_plot.squeeze(dim=singleton_dims).astype(float)
+        da_plot = da_plot.squeeze().astype(float)
         kwargs_hvplot = {
             "x": "lon",
             "y": "lat",
@@ -1236,6 +1238,11 @@ class _IncompletePeriodsError(ValueError):
             f"over the time steps in each {period}."
         )
         self.period = period
+
+    def __reduce__(self) -> tuple[type, tuple[str]]:
+        # Pickle the error (e.g. raised on a dask.distributed worker) by its period, from
+        # which its message is written again.
+        return type(self), (self.period,)
 
 
 def _drop_incomplete_periods(

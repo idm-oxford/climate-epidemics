@@ -70,43 +70,59 @@ def test_drop_string_width_encodings(tmp_path):
     [
         ("Cape Town", "Cape_Town"),
         ("Washington, D.C.", "Washington,_D.C."),
-        ('a<b>c:d"e/f\\g|h?i*j', "a_b_c_d_e_f_g_h_i_j"),
+        ("Biel/Bienne", "Biel_Bienne"),
+        ('a<b>c:d"e\\f|g?h*i', "a_b_c_d_e_f_g_h_i"),
         ("Line\tbreak\n", "Line_break_"),
-        ("São Paulo", "Sao_Paulo"),
-        ("São Paulo", "Sao_Paulo"),
-        ("40.1249° N, 74.0° W", "40.1249_N,_74.0_W"),
+        ("x" * 100, "x" * 100),
         ("", ""),
     ],
 )
 def test_file_name_part(text, expected):
     """
-    Test the _file_name_part function for text written without losing letters.
+    Test the _file_name_part function for ASCII text.
 
-    ASCII text keeps the characters that are allowed in file names on all platforms,
-    and accents are removed however they are encoded.
+    Spaces, and characters not allowed in file names on all platforms, are replaced,
+    without a hash, as in earlier versions.
     """
     assert climdata._utils._file_name_part(text) == expected
 
 
-def test_file_name_part_hash():
+@pytest.mark.parametrize(
+    "text,expected,same_as",
+    [
+        ("São Paulo", "Sao_Paulo", "Sao Paulo"),
+        ("Zürich", "Zurich", "Zurich"),
+        ("Straße", "Strae", "Strae"),
+        ("東京", "", "北京"),
+        ("40.1249° N, 74° W", "40.1249_N,_74_W", "40.1249 N, 74 W"),
+        ("x" * 101, "x" * 100, "x" * 100),
+    ],
+)
+def test_file_name_part_hash(text, expected, same_as):
     """
-    Test that the _file_name_part function appends a hash when it loses information.
+    Test that the _file_name_part function appends a hash when it changes the text.
 
-    Names whose letters are dropped, or that are shortened, give different parts.
+    Text with non-ASCII characters, or that is shortened, gets a hash of the text, so
+    that it does not share a file with text written the same way (e.g. without
+    accents).
     """
-    tokyo, beijing = (
-        climdata._utils._file_name_part(name) for name in ("東京", "北京")
-    )
-    assert len(tokyo) == len(beijing) == 8
-    assert tokyo != beijing
-    assert int(tokyo, 16) >= 0
-    strasse = climdata._utils._file_name_part("Straße")
-    assert strasse.startswith("Strae_") and len(strasse) == len("Strae_") + 8
-    long_names = [("x" * 150) + suffix for suffix in ("a", "b")]
-    parts = [climdata._utils._file_name_part(name) for name in long_names]
-    assert all(part.startswith("x" * 100 + "_") for part in parts)
-    assert all(len(part) == 109 for part in parts)
-    assert parts[0] != parts[1]
+    part = climdata._utils._file_name_part(text)
+    prefix, digest = part[: len(expected)], part[len(expected) :].lstrip("_")
+    assert prefix == expected
+    assert len(digest) == 8 and int(digest, 16) >= 0
+    assert part != climdata._utils._file_name_part(same_as)
+
+
+def test_file_name_part_normalization():
+    """
+    Test that the _file_name_part function gives one part however text is encoded.
+
+    Composed and decomposed accents (e.g. typed on different systems) are the same.
+    """
+    composed, decomposed = "São Paulo", "São Paulo"
+    assert composed != decomposed
+    part = climdata._utils._file_name_part(composed)
+    assert part == climdata._utils._file_name_part(decomposed)
 
 
 @patch.object(climdata._utils, "tqdm")
