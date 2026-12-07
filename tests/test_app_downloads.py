@@ -1,6 +1,9 @@
 """Unit tests for the _downloads module of the app subpackage."""
 
+import asyncio
 import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,6 +16,12 @@ from climepi.app import _downloads as downloads
 from climepi.app._notebook import RetrievedSource
 
 _SOURCE = RetrievedSource("lens2", "monthly", {"years": [2020]})
+
+
+def _run_async(coroutine):
+    # Playwright keeps its own loop running in the main thread.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(asyncio.run, coroutine).result()
 
 
 def _retrieved(names=("a.nc", "b.nc"), source=_SOURCE):
@@ -217,31 +226,45 @@ class _Form:
 
 
 def test_data_export(tmp_path):
-    """Test exporting retrieved data with the DataExport form."""
+    """
+    Test exporting retrieved data with the DataExport form.
+
+    The folder is checked in a worker thread, as slow drives would otherwise hold up
+    the event loop.
+    """
     host = _Form()
     exported = []
     form = downloads.DataExport(
         host.export, host.report, on_exported=lambda: exported.append(True)
     )
     result = _retrieved()
-    form._move()  # nothing to export yet
+    _run_async(form._move())  # nothing to export yet
     assert not form.panel.visible
     form.show(result)
     assert form.panel.visible
-    form._move()
+    _run_async(form._move())
     assert host.messages[-1] == ("Enter or choose a folder.", "warning")
     (tmp_path / "a.nc").write_text("other data")
     form._folder.value = str(tmp_path)
-    form._move()
+    _run_async(form._move())
     assert "already has files" in host.messages[-1][0]
     (tmp_path / "a.nc").unlink()
-    form._move()
+    threads = []
+    check = downloads.check_save_folder
+
+    def record(path):
+        threads.append(threading.current_thread())
+        return check(path)
+
+    with patch.object(downloads, "check_save_folder", side_effect=record):
+        _run_async(form._move())
+    assert [thread.name.startswith("asyncio") for thread in threads] == [True]
     assert host.exports == [(result, tmp_path)]
     assert host.messages[-1] == (f"Moving the data to {tmp_path}...", "info")
     # The form is locked, and kept, while the data are moved.
     assert form.exporting
     assert form._button.disabled and form._folder.disabled
-    form._move()
+    _run_async(form._move())
     form.hide()
     other = _retrieved()
     form.show(other)
@@ -252,7 +275,7 @@ def test_data_export(tmp_path):
     assert host.messages[-1] == ("The data could not be moved: disk full", "danger")
     assert form.panel.visible and not form.exporting and not form._button.disabled
     assert exported == []
-    form._move()
+    _run_async(form._move())
     result.export(tmp_path)
     host.done(None)
     assert host.messages[-1] == (
@@ -276,7 +299,7 @@ def test_data_export_refused_while_busy(tmp_path):
     result = _retrieved()
     form.show(result)
     form._folder.value = str(tmp_path)
-    form._move()
+    _run_async(form._move())
     assert host.messages[-1] == (
         "Wait for the current operation to finish and try again.",
         "warning",
@@ -319,7 +342,7 @@ def test_notebook_download(tmp_path):
     download._show_export()
     assert download._export.panel.visible and not download._open_export.visible
     download._export._folder.value = str(tmp_path)
-    download._export._move()
+    _run_async(download._export._move())
     # The notebook depends on where the data end up.
     assert download._notebook.disabled
     download.modal.hide()

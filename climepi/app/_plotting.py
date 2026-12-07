@@ -4,6 +4,7 @@ import asyncio
 import html
 import io
 import itertools
+import re
 from datetime import timedelta
 from functools import partial
 from threading import Lock
@@ -251,6 +252,15 @@ def _ordinal(number: float) -> str:
     if whole % 100 in (11, 12, 13):
         return f"{text}th"
     return text + {1: "st", 2: "nd", 3: "rd"}.get(whole % 10, "th")
+
+
+def _squared_units(units: str) -> str:
+    # Write units squared: each unit of a ratio of single units (e.g. °C², mm²/day²),
+    # or else the whole in brackets (e.g. (kg m-2 s-1)²).
+    parts = units.split("/")
+    if all(re.fullmatch(r"[^\s*^.\d+-]+", part) for part in parts):
+        return "/".join(f"{part}²" for part in parts)
+    return f"({units})²"
 
 
 _CAPITALIZED_LABEL_CSS = """
@@ -795,7 +805,7 @@ class _Plotter:
             quantity = quantity[0].lower() + quantity[1:]
             if stat == "var":
                 of = f"change in {quantity}" if difference else quantity
-                labels["clabel"] = f"Variance of {of} ({units}²)"
+                labels["clabel"] = f"Variance of {of} ({_squared_units(units)})"
             else:
                 labels["clabel"] = f"Change in {quantity} ({units})"
         return labels

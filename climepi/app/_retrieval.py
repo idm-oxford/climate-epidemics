@@ -31,7 +31,7 @@ from climepi.app._components import (
     name_point,
 )
 from climepi.app._downloads import DataExport, ExportData, RetrievedData
-from climepi.app._local_files import FolderField
+from climepi.app._local_files import FolderField, check_save_folder
 from climepi.app._notebook import RetrievedSource
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
@@ -189,7 +189,7 @@ class _SubsetRequest:
 
 
 class _SubsetUnavailable(ValueError):
-    """A valid request that cannot be fulfilled with the selected data."""
+    """A request that cannot be fulfilled with the selected data or folder."""
 
 
 class _RetrievalCanceled(Exception):
@@ -270,6 +270,11 @@ def _prepare_download(
     data_source = cast(_base.ClimateDataSource, request.source.data_source)
     # Check the folder before contacting any server. The file names do not depend on
     # the coordinates found for a place.
+    if request.folder is not None:
+        try:
+            check_save_folder(request.folder)
+        except ValueError as exc:
+            raise _SubsetUnavailable(str(exc)) from exc
     saved = request.folder is not None and _check_folder(
         request.folder,
         _base.get_climate_data_file_names(data_source, request.frequency, subset),
@@ -773,7 +778,9 @@ class ClimateDownload:
                     raise ValueError("Enter a place name.")
                 # Name the location after the place, as climepi's sel_geo would.
                 subset["locations"] = [place]
-        folder = self._folder.folder() if self._save_to.value == "folder" else None
+        # The folder is checked in the background, as slow drives would otherwise hold
+        # up every session.
+        folder = self._folder.path() if self._save_to.value == "folder" else None
         return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
     def _set_status(self, message: str, kind: str) -> None:

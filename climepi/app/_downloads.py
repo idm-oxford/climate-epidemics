@@ -1,5 +1,6 @@
 """Climate data files retrieved by the app, their export, and notebook downloads."""
 
+import asyncio
 import contextlib
 import io
 import shutil
@@ -15,7 +16,7 @@ import param
 import xarray as xr
 
 from climepi.app._components import CONTROL_HELP, MODAL_CSS, StatusMessage
-from climepi.app._local_files import FolderField, open_netcdf
+from climepi.app._local_files import FolderField, check_save_folder, open_netcdf
 from climepi.app._notebook import RetrievedSource
 
 _NOTEBOOK_NAME = "climepi_session.ipynb"
@@ -279,16 +280,18 @@ class DataExport(param.Parameterized):
         # Lock the form while the data are moved.
         self._folder.disabled = self._button.disabled = self.exporting
 
-    def _move(self, _event: Any = None) -> None:
-        # Check the folder entered, then start moving the files there.
+    async def _move(self, _event: Any = None) -> None:
+        # Check the folder entered in a worker thread, as slow drives would otherwise
+        # hold up every session, then start moving the files there.
         files = self._files
         if files is None or self.exporting:
             return
+        # Lock the form while the folder is checked. The export may also finish before
+        # it returns.
+        self.exporting = True
         try:
-            folder = self._folder.folder()
-            files.check_export(folder)
-            # The export may finish before it returns.
-            self.exporting = True
+            folder = self._folder.path()
+            await asyncio.to_thread(_check_export_folder, files, folder)
             self._report(f"Moving the data to {folder}...", "info")
             self._export(files, folder, self._done)
         except ValueError as exc:
@@ -312,6 +315,12 @@ class DataExport(param.Parameterized):
         )
         if self._on_exported is not None:
             self._on_exported()
+
+
+def _check_export_folder(files: RetrievedData, folder: Path) -> None:
+    # Check that retrieved files can be exported to a folder.
+    check_save_folder(folder)
+    files.check_export(folder)
 
 
 class NotebookDownload:

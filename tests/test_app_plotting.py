@@ -998,6 +998,21 @@ class TestPlotter:
         """Test the _ordinal function, which names the percentiles in map titles."""
         assert app_plotting._ordinal(number) == expected
 
+    @pytest.mark.parametrize(
+        "units,expected",
+        [
+            ("°C", "°C²"),
+            ("K", "K²"),
+            ("mm/day", "mm²/day²"),
+            ("kg m-2 s-1", "(kg m-2 s-1)²"),
+            ("m.s-1", "(m.s-1)²"),
+            ("m/s2", "(m/s2)²"),
+        ],
+    )
+    def test_squared_units(self, units, expected):
+        """Test the _squared_units function, which labels maps of variances."""
+        assert app_plotting._squared_units(units) == expected
+
     def test_time_series_titles(self):
         """Test that time series are titled by place, or else by coordinates."""
         ds = generate_dataset(random=False).isel(lat=[0], lon=[0])

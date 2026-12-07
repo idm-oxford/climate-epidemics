@@ -450,9 +450,9 @@ class FolderField(CompositeWidget):
         if folders:
             self.value = str(folders[0])
 
-    def folder(self) -> Path:
+    def path(self) -> Path:
         """
-        Return the folder entered, after checking that the app can save files in it.
+        Return the folder entered, without checking it (see `check_save_folder`).
 
         Returns
         -------
@@ -462,19 +462,36 @@ class FolderField(CompositeWidget):
         Raises
         ------
         ValueError
-            If no folder is entered, there is no folder at the path, or the app cannot
-            save files in it.
+            If no folder is entered.
         """
         # Paths copied from a file manager may be quoted.
         text = (self.value or "").strip().strip("\"'")
         if not text:
             raise ValueError("Enter or choose a folder.")
-        folder = Path(text).expanduser().absolute()
-        if not folder.is_dir():
-            raise ValueError(f"There is no folder at {folder}.")
-        if not os.access(folder, os.W_OK):
-            raise ValueError(f"The app cannot save files in {folder}.")
-        return folder
+        return Path(text).expanduser().absolute()
+
+
+def check_save_folder(folder: Path) -> None:
+    """
+    Check that the app can save files in a folder.
+
+    This reads the file system, so call it outside the event loop, which a slow drive
+    would otherwise hold up for every session.
+
+    Parameters
+    ----------
+    folder : pathlib.Path
+        The folder.
+
+    Raises
+    ------
+    ValueError
+        If there is no folder at the path, or the app cannot save files in it.
+    """
+    if not folder.is_dir():
+        raise ValueError(f"There is no folder at {folder}.")
+    if not os.access(folder, os.W_OK):
+        raise ValueError(f"The app cannot save files in {folder}.")
 
 
 def _netcdf_files(paths: Iterable[Path]) -> list[Path]:

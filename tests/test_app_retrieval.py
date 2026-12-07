@@ -545,13 +545,29 @@ def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path):
     [("  ", "Enter or choose a folder"), ("missing", "There is no folder at")],
 )
 def test_save_folder_validation(dialog, monkeypatch, tmp_path, folder, message):
-    """Test that a missing or empty folder is explained before retrieving."""
+    """
+    Test that a missing or empty folder is explained before retrieving.
+
+    The folder is checked in a worker thread, as slow drives would otherwise hold up
+    the event loop.
+    """
     monkeypatch.chdir(tmp_path)
     dialog._longitude.value, dialog._latitude.value = 1, 52
     dialog._save_to.value = "folder"
     dialog._folder.value = folder
-    with pytest.raises(ValueError, match=message):
-        dialog._request()
+    threads = []
+    check = retrieval.check_save_folder
+
+    def record(path):
+        threads.append(threading.current_thread())
+        return check(path)
+
+    with patch.object(retrieval, "check_save_folder", side_effect=record):
+        _run_async(dialog._retrieve())
+    assert dialog._status.value.startswith(message)
+    assert dialog._status.tone == "warning"
+    assert all(thread.name.startswith("asyncio") for thread in threads)
+    assert len(threads) == (folder != "  ")
 
 
 def test_save_to_folder_needs_local_files():
@@ -582,11 +598,10 @@ def test_unwritable_save_folder(dialog, tmp_path):
     dialog._longitude.value, dialog._latitude.value = 1, 52
     dialog._save_to.value = "folder"
     dialog._folder.value = str(tmp_path)
-    with (
-        patch.object(local_files.os, "access", return_value=False),
-        pytest.raises(ValueError, match="cannot save files in"),
-    ):
-        dialog._request()
+    with patch.object(local_files.os, "access", return_value=False):
+        _run_async(dialog._retrieve())
+    assert dialog._status.value == f"The app cannot save files in {tmp_path}."
+    assert dialog._status.tone == "warning"
 
 
 def test_retrieval_os_error_explained(dialog, monkeypatch):

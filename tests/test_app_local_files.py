@@ -205,29 +205,31 @@ def test_folder_field_choose(tmp_path):
     assert not field._message.visible
 
 
-def test_folder_field_folder(tmp_path, monkeypatch):
-    """Test the folder method of the FolderField class."""
+def test_folder_field_path(tmp_path, monkeypatch):
+    """Test the path method of the FolderField class, which does not check it."""
     monkeypatch.chdir(tmp_path)
     field = local_files.FolderField(label="Folder")
     for value in ("", "  "):
         field.value = value
         with pytest.raises(ValueError, match="Enter or choose a folder."):
-            field.folder()
-    (tmp_path / "data").mkdir()
+            field.path()
     # A path copied from a file manager may be quoted.
-    field.value = ' "data" '
-    assert field.folder() == tmp_path / "data"
-    field.value = "missing"
+    field.value = ' "missing" '
+    assert field.path() == tmp_path / "missing"
+
+
+def test_check_save_folder(tmp_path):
+    """Test the check_save_folder function."""
+    local_files.check_save_folder(tmp_path)
     with pytest.raises(
-        ValueError, match=re.escape(f"There is no folder at {tmp_path}")
+        ValueError, match=re.escape(f"There is no folder at {tmp_path / 'missing'}")
     ):
-        field.folder()
-    field.value = "data"
+        local_files.check_save_folder(tmp_path / "missing")
     with (
         patch.object(local_files.os, "access", return_value=False),
         pytest.raises(ValueError, match="The app cannot save files in"),
     ):
-        field.folder()
+        local_files.check_save_folder(tmp_path)
 
 
 def test_netcdf_files(tmp_path):
