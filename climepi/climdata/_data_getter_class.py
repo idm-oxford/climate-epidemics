@@ -3,13 +3,13 @@ import functools
 import itertools
 import os
 import pathlib
-import re
 import shutil
 import tempfile
 import time
 import warnings
 from collections.abc import Callable
 from typing import Any, Literal
+from uuid import uuid4
 
 import numpy as np
 import pooch
@@ -22,6 +22,7 @@ from climepi.climdata._utils import (
     _ConsoleProgress,
     _drop_string_width_encodings,
     _fetch_with_progress,
+    _file_name_part,
 )
 
 # Cache directory for formatted data.
@@ -297,9 +298,7 @@ class ClimateDataGetter:
                 locations, scenarios, models, realizations
             ):
                 name_str_list = base_name_str_list + [
-                    # Replace spaces and characters not allowed in file names on some
-                    # platforms
-                    re.sub(r'[ <>:"/\\|?*]', "_", location),
+                    _file_name_part(location),
                     scenario,
                     model,
                     f"{realization}.nc",
@@ -609,7 +608,12 @@ class ClimateDataGetter:
         # Write to temporary names and rename the files once all are complete, so that
         # a stopped save never leaves a partial file that later retrievals would open
         # as complete data (removing it can fail on Windows while it is still open).
-        partial_paths = [path.with_name(f".{path.name}.part") for path in save_paths]
+        # The names are unique to this save, so that saves of the same data at the same
+        # time (e.g. by two app sessions) do not write to the same file.
+        token = uuid4().hex
+        partial_paths = [
+            path.with_name(f".{path.name}.{token}.part") for path in save_paths
+        ]
         try:
             delayed_obj = xr.save_mfdataset(datasets, partial_paths, compute=False)
             _compute_with_progress(

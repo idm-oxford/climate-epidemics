@@ -762,17 +762,19 @@ def test_process_data(location_mode, lon_res_set):
         assert "bounds" not in ds_out["lon"].attrs
 
 
+@patch("climepi.climdata._data_getter_class.uuid4", return_value=MagicMock(hex="token"))
 @patch.object(pathlib.Path, "replace", autospec=True)
 @patch.object(pathlib.Path, "mkdir", autospec=True)
 @patch.object(xr, "save_mfdataset", autospec=True)
 @pytest.mark.parametrize("named_locations", [True, False])
 def test_save_processed_data(
-    mock_save_mfdataset, mock_mkdir, mock_replace, named_locations
+    mock_save_mfdataset, mock_mkdir, mock_replace, _, named_locations
 ):
     """
     Test the _save_processed_data method of the ClimateDataGetter class.
 
-    Files are written to temporary names, and renamed once they are complete.
+    Files are written to temporary names unique to the save, and renamed once they are
+    complete.
     """
     scenarios = ["overcast", "sunny"]
     models = ["inswinger", "length"]
@@ -826,7 +828,7 @@ def test_save_processed_data(
             [
                 pathlib.Path(
                     "outside/edge/.broad_monthly_2015_2016_2018_2100_"
-                    f"{ll}_{s}_{m}_{r}.nc.part"
+                    f"{ll}_{s}_{m}_{r}.nc.token.part"
                 )
                 for s, m, r, ll in itertools.product(
                     scenarios, models, realizations, locations
@@ -843,7 +845,7 @@ def test_save_processed_data(
             [
                 pathlib.Path(
                     "outside/edge/.broad_monthly_2015_2016_2018_2100_all_"
-                    f"{s}_{m}_{r}.nc.part"
+                    f"{s}_{m}_{r}.nc.token.part"
                 )
                 for s, m, r in itertools.product(scenarios, models, realizations)
             ],
@@ -851,7 +853,7 @@ def test_save_processed_data(
         )
     partial_paths = mock_save_mfdataset.call_args.args[1]
     assert mock_replace.call_args_list == [
-        call(path, path.with_name(path.name[1:].removesuffix(".part")))
+        call(path, path.with_name(path.name[1:].removesuffix(".token.part")))
         for path in partial_paths
     ]
 

@@ -1,5 +1,6 @@
 """Plot settings, plot generation and the plot view of the climepi app."""
 
+import asyncio
 import html
 import io
 import itertools
@@ -182,6 +183,38 @@ def _get_scope_dict(ds_in: xr.Dataset) -> dict[str, str]:
     }
 
 
+def _check_in_grid(grid: xr.Dataset, cell: xr.Dataset, point: Any) -> None:
+    # Refuse a place further from the grid cell selected for it than the grid's
+    # spacing, in latitude or longitude, since it is outside the area of the data (e.g.
+    # of a regional grid), whose nearest cell would be plotted. The spacing is the
+    # largest gap between neighboring latitudes, or between longitudes going round the
+    # globe, leaving out the gap outside a region.
+    lats = np.sort(grid.lat.values)
+    lons = np.sort(grid.lon.values % 360)
+    lon_gaps = np.sort(np.diff(lons, append=lons[0] + 360))
+    lat_gap = abs(point.latitude - cell.lat.item())
+    lon_gap = abs((point.longitude - cell.lon.item() + 180) % 360 - 180)
+    if (lats.size > 1 and lat_gap > np.diff(lats).max()) or (
+        lons.size > 1 and lon_gap > lon_gaps[-2]
+    ):
+        raise ValueError(
+            f"The place found ({point.address}) is outside the area of these data."
+        )
+
+
+def _check_standard_dates(time: xr.DataArray) -> None:
+    # Refuse dates missing from the standard calendar (e.g. 30 February in a 360-day
+    # calendar), which Bokeh cannot draw on a time axis.
+    year, month, day = time.dt.year, time.dt.month, time.dt.day
+    leap = (year % 4 == 0) & ((year % 100 != 0) | (year % 400 == 0))
+    if ((month == 2) & ((day > 29) | ((day == 29) & ~leap))).any():
+        raise ValueError(
+            f"These data, in a {time.dt.calendar} calendar, have dates that the "
+            "standard calendar lacks (e.g. 30 February), which plots over time cannot "
+            "show. Choose a coarser temporal resolution."
+        )
+
+
 class _PlotOutput(NamedTuple):
     view: pn.viewable.Viewable
     record: PlotRecord
@@ -232,6 +265,8 @@ class _Plotter:
         self._prepared = False
         # Full address found when a typed location is geocoded.
         self._address = ""
+        # Coordinates of the grid cell plotted for a typed location.
+        self._cell = ""
         # Note on years or months left out of averages for being incomplete.
         self._incomplete = ""
         # Dimensions with several values that are pooled or plotted separately, and
@@ -254,6 +289,8 @@ class _Plotter:
         for dim in _ENSEMBLE_DIMS:
             self._select_values(dim)
         self._average_in_time()
+        if self.plot_type != "map":
+            _check_standard_dates(self._ds.time)
         self._group_ensemble()
         self._call("compute")
         if not np.isfinite(self._ds[data_var]).any().item():
@@ -301,8 +338,12 @@ class _Plotter:
         view = cast(pn.viewable.Viewable, pane.layout)
         notes = [self._incomplete] if self._incomplete else []
         if self._address:
-            # Show the match so a user can check it is the intended place.
-            notes.insert(0, f"Location found: {self._address}")
+            # Show the match, and the grid cell plotted for it, so a user can check
+            # that it is the intended place.
+            notes[:0] = [
+                f"Location found: {self._address}",
+                f"Grid cell plotted: {self._cell}",
+            ]
         if notes:
             caption = pn.pane.HTML(
                 "<br>".join(html.escape(note) for note in notes),
@@ -334,8 +375,14 @@ class _Plotter:
             raise ValueError("Enter a location for this plot.")
         # Geocode here, so that the code selects the same point without doing so.
         point = find_place(name)
-        self._address = point.address
+        grid = self._ds
         self._call("climepi.sel_geo", name, lon=point.longitude, lat=point.latitude)
+        _check_in_grid(grid, self._ds, point)
+        self._address = point.address
+        # Name the grid cell plotted, with its longitude from -180 to 180.
+        self._cell = format_point(
+            self._ds.lat.item(), (self._ds.lon.item() + 180) % 360 - 180
+        )
 
     def _select_values(self, dim: str) -> None:
         # Select the scenarios, models or realizations chosen (all if None), keeping
@@ -478,8 +525,7 @@ class _Plotter:
             options["legend_position"] = "top_left"
         coords = self._ds.coords
         location = coords.get("location")
-        # A point retrieved by its coordinates is named "Point", so name it by them.
-        if location is not None and location.size == 1 and location.item() != "Point":
+        if location is not None and location.size == 1:
             options["title"] = str(location.item())
         elif all(name in coords and coords[name].size == 1 for name in ("lat", "lon")):
             options["title"] = format_point(coords["lat"].item(), coords["lon"].item())
@@ -498,10 +544,20 @@ class _Plotter:
             timestamp = self._ds.indexes["time"][0]
             days = {"daily": 1, "monthly": 31, "yearly": 365}
             span = timedelta(days=days[self._settings["temporal_scope"]] / 2)
-            marker = {"size": 81, "color": _TRAJECTORY_COLOR}
+            marker: dict[str, Any] = {"size": 81}
             xlim = (timestamp - span, timestamp + span)
+            # Each value pooled is drawn as a point (rather than chosen with a widget),
+            # in a color for each group plotted separately.
+            points: dict[str, Any] = {"groupby": []} if self._pooled else {}
+            if self._separate:
+                points["by"] = self._separate
+                if len(self._groups()) > len(_GROUP_COLORS):
+                    points["legend"] = False
+            else:
+                marker["color"] = _TRAJECTORY_COLOR
             plot = Call(
                 "climepi.plot_time_series",
+                kwargs=points,
                 display_kwargs={**_TIME_AXIS, **marker, "xlim": xlim},
             )
             return PlotRecipe([[plot]], post=post)
@@ -773,6 +829,12 @@ class _Plotter:
         return PlotRecipe(layers, combine="+", post=post)
 
 
+async def _plot_data_file(plotter: _Plotter) -> io.BytesIO:
+    # Save the data of a plot in a file for a download, on a worker thread so that the
+    # session's other callbacks run meanwhile.
+    return io.BytesIO(await asyncio.to_thread(plotter.data_file))
+
+
 class _PlotController(param.Parameterized):
     """Plot settings for a dataset, and the plot generated from them."""
 
@@ -860,9 +922,9 @@ class _PlotController(param.Parameterized):
             margin=(6, 0),
             sizing_mode="stretch_width",
         )
-        # The data of the plot shown, as in the notebook, for use elsewhere.
+        # The data of the plot shown, as in the notebook, for use elsewhere. Each plot
+        # shown sets the callback giving its data.
         self.data_download = pn.widgets.FileDownload(
-            callback=lambda: io.BytesIO(cast(_Plotter, self._plotter).data_file()),
             label="Download plot data",
             icon="download",
             color="primary",
@@ -1061,11 +1123,12 @@ class _PlotController(param.Parameterized):
         ds_base = self._ds_base
         scope = self._scope_dict_base
         assert ds_base is not None and scope is not None
-        # A map needs no location, so it works as soon as a grid is loaded.
+        # A map needs no location, so it works as soon as a grid is loaded. HoloViews
+        # cannot draw a grid with a single longitude, whose cell width it cannot tell.
         self._set_choices(
             "plot_type",
             ["map", "time series", "variance decomposition"]
-            if scope["spatial"] == "grid"
+            if scope["spatial"] == "grid" and ds_base.sizes.get("lon", 0) > 1
             else ["time series", "variance decomposition"],
         )
         self._set_choices("data_var", list_non_bnd_data_vars(ds_base))
@@ -1179,6 +1242,8 @@ class _PlotController(param.Parameterized):
         # collapse in between.
         self.view.objects = [output.view]
         self._plotter = plotter
+        # A download started as the plot is replaced still gets the data of this plot.
+        self.data_download.callback = partial(_plot_data_file, plotter)
         self.plot_record = output.record
         self.display_status = ""
         self._update_display_precedence()

@@ -13,6 +13,7 @@ import param
 from panel.custom import JSComponent
 from panel.widgets.base import CompositeWidget
 
+from climepi._core import _IncompletePeriodsError
 from climepi._geocoding import geocode
 
 _LOGGER = logging.getLogger(__name__)
@@ -323,12 +324,11 @@ def explain_incomplete(exc: ValueError) -> ValueError:
         An error suggesting a finer resolution, or the given error if it has another
         cause.
     """
-    message = str(exc)
-    if "drop_incomplete" not in message:
+    if not isinstance(exc, _IncompletePeriodsError):
         return exc
     return ValueError(
-        message.split(", so", 1)[0] + ". Choose a finer temporal resolution, or "
-        "data covering whole years."
+        f"The data do not fully cover any {exc.period}. Choose a finer temporal "
+        "resolution, or data covering whole years."
     )
 
 
@@ -370,6 +370,18 @@ def format_longitude(longitude: float) -> str:
 def format_point(latitude: float, longitude: float) -> str:
     """Write a point's coordinates, e.g. "51.75° N, 1.26° W"."""
     return f"{format_latitude(latitude)}, {format_longitude(longitude)}"
+
+
+def name_point(latitude: float, longitude: float) -> str:
+    """
+    Name a point by its coordinates as entered, e.g. "51.7519° N, 1.2578° W".
+
+    Unlike `format_point`, the coordinates are not rounded, so that different points
+    have different names (which name the files of data retrieved for them).
+    """
+    north_south = "N" if latitude >= 0 else "S"
+    east_west = "E" if longitude >= 0 else "W"
+    return f"{abs(latitude)}° {north_south}, {abs(longitude)}° {east_west}"
 
 
 class PlaceFinder(CompositeWidget):

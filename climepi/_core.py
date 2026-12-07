@@ -829,10 +829,10 @@ class ClimEpiDatasetAccessor:
         Wraps :meth:`hvplot.hvPlot.line`, or :meth:`hvplot.hvPlot.scatter` when
         there is a single timestamp.
 
-        Lines break at gaps in time, so that, for example, data for only 2020 and 2100
-        are not joined across the years between. A gap is a time step more than 1.5
-        times the median time step, and a time point with missing values is inserted
-        at its midpoint.
+        Lines break at gaps in time, so that, for example, monthly data for only 2020
+        and 2100 are not joined across the years between. A gap is a time step more
+        than 1.5 times the median time step (so gaps are only found among three or
+        more times), and a time point with missing values is inserted at its midpoint.
 
         Parameters
         ----------
@@ -895,14 +895,16 @@ class ClimEpiDatasetAccessor:
         import hvplot.xarray  # noqa  (registers DataArray.hvplot accessor)
 
         data_var = self._process_data_var_argument(data_var)
-        da_plot = (
-            _center_longitudes(self._obj[[data_var]])[data_var]
-            .squeeze()
-            .astype(
-                # quadmesh with project=True seems to require float dtype
-                float
-            )
-        )
+        da_plot = _center_longitudes(self._obj[[data_var]])[data_var]
+        # Drop other singleton dimensions, but keep the latitude and longitude, which
+        # quadmesh needs even if either has a single value (e.g. a row of grid cells).
+        singleton_dims = [
+            dim
+            for dim, size in da_plot.sizes.items()
+            if size == 1 and dim not in ("lat", "lon")
+        ]
+        # quadmesh with project=True seems to require float dtype
+        da_plot = da_plot.squeeze(dim=singleton_dims).astype(float)
         kwargs_hvplot = {
             "x": "lon",
             "y": "lat",
@@ -940,10 +942,11 @@ class ClimEpiDatasetAccessor:
 
         Wraps :meth:`hvplot.hvPlot.area`.
 
-        Areas break at gaps in time, so that, for example, data for only 2020 and 2100
-        are not joined across the years between. A gap is a time step more than 1.5
-        times the median time step. If there are gaps, the areas for each part of the
-        data between gaps are drawn separately and overlaid.
+        Areas break at gaps in time, so that, for example, monthly data for only 2020
+        and 2100 are not joined across the years between. A gap is a time step more
+        than 1.5 times the median time step (so gaps are only found among three or
+        more times). If there are gaps, the areas for each part of the data between
+        gaps are drawn separately and overlaid.
 
         Parameters
         ----------
@@ -1036,10 +1039,11 @@ class ClimEpiDatasetAccessor:
 
         Wraps :meth:`hvplot.hvPlot.area`.
 
-        Areas and the baseline line break at gaps in time, so that, for example, data
-        for only 2020 and 2100 are not joined across the years between. A gap is a time
-        step more than 1.5 times the median time step. If there are gaps, each area is
-        drawn separately for each part of the data between gaps, and a time point with
+        Areas and the baseline line break at gaps in time, so that, for example,
+        monthly data for only 2020 and 2100 are not joined across the years between. A
+        gap is a time step more than 1.5 times the median time step (so gaps are only
+        found among three or more times). If there are gaps, each area is drawn
+        separately for each part of the data between gaps, and a time point with
         missing values is inserted in the baseline at the midpoint of each gap.
 
         Parameters
@@ -1222,6 +1226,18 @@ class ClimEpiDatasetAccessor:
         )
 
 
+class _IncompletePeriodsError(ValueError):
+    """No period is fully covered by the data, so none is left to average over."""
+
+    def __init__(self, period: str) -> None:
+        super().__init__(
+            f"The data do not fully cover any {period}, so no {period}s are left after "
+            f"leaving out incomplete {period}s. Pass drop_incomplete=False to average "
+            f"over the time steps in each {period}."
+        )
+        self.period = period
+
+
 def _drop_incomplete_periods(
     ds_m: xr.Dataset, ds_in: xr.Dataset, period: Literal["year", "month", "day"]
 ) -> xr.Dataset:
@@ -1251,11 +1267,7 @@ def _drop_incomplete_periods(
     covered = np.bincount(period_inds, weights=lengths_in, minlength=len(lengths_m))
     complete = covered >= (1 - 1e-6) * lengths_m
     if not complete.any():
-        raise ValueError(
-            f"The data do not fully cover any {period}, so no {period}s are left after "
-            f"leaving out incomplete {period}s. Pass drop_incomplete=False to average "
-            f"over the time steps in each {period}."
-        )
+        raise _IncompletePeriodsError(period)
     return ds_m.isel(time=complete)
 
 

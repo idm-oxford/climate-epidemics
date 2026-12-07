@@ -335,20 +335,47 @@ def test_run_app_opts(
         assert "Closing Dask client" not in captured.out
 
 
-@patch("climepi.app._server._session", autospec=True)
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"enable_custom_clim_dataset": True},
+        {"enable_custom_clim_dataset": False},
+        {"custom_clim_data_dir": "data"},
+    ],
+)
 @patch("climepi.app._server.pn.serve", autospec=True)
-def test_run_app_deprecated_options(mock_serve, mock_session):
-    """Test that the deprecated custom dataset options enable local files."""
-    with pytest.warns(FutureWarning, match="enable_custom_clim_dataset"):
-        server = app_server.run_app(
-            start=False, enable_custom_clim_dataset=True, custom_clim_data_dir="data"
-        )
-    session = mock_serve.call_args[0][0]["/climepi_app"]
-    session()
-    assert mock_session.call_args.kwargs["enable_local_files"]
-    server.stop()
+def test_run_app_removed_options(mock_serve, options):
+    """
+    Test that the removed custom dataset options raise an error.
+
+    They allowed opening files from one directory, and their replacement opens files
+    from any folder, so callers must choose it.
+    """
+    with pytest.raises(ValueError, match="enable_local_files=True"):
+        app_server.run_app(start=False, **options)
+    mock_serve.assert_not_called()
     with pytest.raises(TypeError):
         app_server.run_app(None, None, True)  # options after the first two are keywords
+
+
+@pytest.mark.parametrize(
+    "options,address",
+    [
+        ({}, None),
+        ({"enable_local_files": True}, "localhost"),
+        ({"enable_local_files": True, "address": "0.0.0.0"}, "0.0.0.0"),
+    ],
+)
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_address(mock_serve, options, address):
+    """
+    Test the address the app listens on.
+
+    With local files, the app listens on localhost only, unless an address is given.
+    """
+    server = app_server.run_app(start=False, **options)
+    assert mock_serve.call_args.kwargs.get("address") == address
+    server.stop()
 
 
 def test_cleanup_session_failure(capsys):

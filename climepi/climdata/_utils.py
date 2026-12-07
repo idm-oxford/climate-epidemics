@@ -1,8 +1,11 @@
 """Utility functions for the climdata subpackage."""
 
+import hashlib
 import math
+import re
 import sys
 import time
+import unicodedata
 from collections.abc import Callable
 from typing import Any
 
@@ -19,6 +22,11 @@ FALLBACK_BRANCH = "main"
 # Minimum time in seconds between reports of the fraction of a step completed, so that
 # frequent updates (e.g. for each chunk of a download) do not flood the callback.
 _REPORT_INTERVAL = 0.1
+# Characters replaced in parts of file names written from free text (e.g. location
+# names): spaces, characters some platforms do not allow, and control characters.
+_UNSAFE_FILE_NAME_CHARS = re.compile(r'[ <>:"/\\|?*\x00-\x1f\x7f]')
+# Longest part of a file name written from free text, leaving room for the rest.
+_MAX_FILE_NAME_PART = 100
 
 
 def _get_data_version() -> str:
@@ -28,6 +36,28 @@ def _get_data_version() -> str:
     if version != FALLBACK_BRANCH:
         version = "v" + version
     return version
+
+
+def _file_name_part(text: str) -> str:
+    # Write free text (e.g. a location name) as part of a file name, in ASCII. Accents
+    # are removed, however they are encoded (e.g. "São Paulo" gives "Sao_Paulo"), other
+    # non-ASCII characters are dropped, and spaces and characters that some platforms do
+    # not allow in file names are replaced with "_". ASCII text keeps its other
+    # characters, so that files saved by earlier versions are still found. A short hash
+    # of the text is appended if letters or digits are dropped (e.g. "東京") or the part
+    # is shortened, so that different texts never share a file.
+    decomposed = unicodedata.normalize("NFKD", text)
+    unaccented = "".join(char for char in decomposed if not unicodedata.combining(char))
+    lossy = any(char.isalnum() and not char.isascii() for char in unaccented)
+    part = _UNSAFE_FILE_NAME_CHARS.sub(
+        "_", unaccented.encode("ascii", "ignore").decode()
+    )
+    if len(part) > _MAX_FILE_NAME_PART:
+        part, lossy = part[:_MAX_FILE_NAME_PART], True
+    if not lossy:
+        return part
+    digest = hashlib.sha256(unicodedata.normalize("NFC", text).encode()).hexdigest()
+    return f"{part}_{digest[:8]}" if part else digest[:8]
 
 
 def _standardize_names_and_units(
@@ -121,9 +151,13 @@ def _compute_with_progress(obj: Any, report: Callable[[float], None]) -> Any:
     # at most every _REPORT_INTERVAL seconds, and at the end. The callback is used for
     # this computation only (not registered globally), and an exception raised by
     # report stops the computation and is passed on. Dask.distributed clients do not
-    # run local callbacks, so no fractions are reported when one is in use.
+    # run local callbacks, so only the start and end are reported when one is in use,
+    # so that report can still stop a retrieval (e.g. before files are kept).
     if _distributed_client_in_use():
-        return obj.compute()
+        report(0.0)
+        result = obj.compute()
+        report(1.0)
+        return result
     return obj.compute(callbacks=[normalize_callback(_DaskProgress(report))])
 
 

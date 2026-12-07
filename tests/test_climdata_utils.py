@@ -65,6 +65,50 @@ def test_drop_string_width_encodings(tmp_path):
         assert reopened.model.values.tolist() == ["gfdl-esm4", "canesm5"]
 
 
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Cape Town", "Cape_Town"),
+        ("Washington, D.C.", "Washington,_D.C."),
+        ('a<b>c:d"e/f\\g|h?i*j', "a_b_c_d_e_f_g_h_i_j"),
+        ("Line\tbreak\n", "Line_break_"),
+        ("São Paulo", "Sao_Paulo"),
+        ("São Paulo", "Sao_Paulo"),
+        ("40.1249° N, 74.0° W", "40.1249_N,_74.0_W"),
+        ("", ""),
+    ],
+)
+def test_file_name_part(text, expected):
+    """
+    Test the _file_name_part function for text written without losing letters.
+
+    ASCII text keeps the characters that are allowed in file names on all platforms,
+    and accents are removed however they are encoded.
+    """
+    assert climdata._utils._file_name_part(text) == expected
+
+
+def test_file_name_part_hash():
+    """
+    Test that the _file_name_part function appends a hash when it loses information.
+
+    Names whose letters are dropped, or that are shortened, give different parts.
+    """
+    tokyo, beijing = (
+        climdata._utils._file_name_part(name) for name in ("東京", "北京")
+    )
+    assert len(tokyo) == len(beijing) == 8
+    assert tokyo != beijing
+    assert int(tokyo, 16) >= 0
+    strasse = climdata._utils._file_name_part("Straße")
+    assert strasse.startswith("Strae_") and len(strasse) == len("Strae_") + 8
+    long_names = [("x" * 150) + suffix for suffix in ("a", "b")]
+    parts = [climdata._utils._file_name_part(name) for name in long_names]
+    assert all(part.startswith("x" * 100 + "_") for part in parts)
+    assert all(len(part) == 109 for part in parts)
+    assert parts[0] != parts[1]
+
+
 @patch.object(climdata._utils, "tqdm")
 def test_console_progress(mock_tqdm, capsys):
     """
@@ -169,15 +213,24 @@ def test_compute_with_progress_distributed():
     """
     Test _compute_with_progress when a dask.distributed client is in use.
 
-    Clients do not run local callbacks, so the object should be computed without them.
+    Clients do not run local callbacks, so the object should be computed without them,
+    reporting only the start and the end. An exception raised by the report at the end
+    is passed on, so that a cancelled retrieval keeps no files.
     """
     obj = MagicMock()
     report = MagicMock()
     with patch.object(climdata._utils, "_distributed_client_in_use", return_value=True):
         result = _compute_with_progress(obj, report)
-    assert result == obj.compute.return_value
-    obj.compute.assert_called_once_with()
-    report.assert_not_called()
+        assert result == obj.compute.return_value
+        obj.compute.assert_called_once_with()
+        assert [args.args for args in report.call_args_list] == [(0.0,), (1.0,)]
+
+        def cancel_at_end(fraction):
+            if fraction == 1:
+                raise Cancelled
+
+        with pytest.raises(Cancelled):
+            _compute_with_progress(obj, cancel_at_end)
 
 
 def test_distributed_client_in_use():

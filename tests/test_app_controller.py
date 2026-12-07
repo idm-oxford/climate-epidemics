@@ -67,6 +67,18 @@ def _plot_map(self, *args, **kwargs):
     return original_plot_map(self, *args, **{**kwargs, "rasterize": False})
 
 
+def _retrieved(dataset, name, source=RETRIEVED):
+    # Retrieved files, which open as the given dataset.
+    files = RetrievedData([], name, source)
+    files.open_dataset = lambda: dataset
+    return files
+
+
+def _ignore(_error):
+    # Ignore the outcome of opening climate data.
+    pass
+
+
 def _plotting_label(plot_controller):
     # The "Plotting: ..." label shown with a plot controller's settings.
     return next(
@@ -459,7 +471,9 @@ class TestController:
         # Test loading local files
 
         outcomes = []
-        controller._load_local_climate(lambda: ds1, "local.nc", LOCAL, outcomes.append)
+        controller._load_local_climate(
+            lambda: (ds1, LOCAL), "local.nc", outcomes.append
+        )
         assert outcomes == [None]  # the dialog is told the data are used
         assert controller.clim_data_option == "Local: local.nc"
         assert controller.clim_data_loaded
@@ -733,11 +747,30 @@ class TestController:
         assert not controller.epi_model_ran
         assert controller.epi_model_status.startswith("Need temperature data")
 
+        # Temperature in kelvin is refused rather than read as °C, while other units
+        # are left to the user.
+        for units in ("K", "degrees_K", "Kelvin"):
+            controller._ds_clim = controller._ds_clim.rename(tas="temperature")
+            controller._ds_clim["temperature"].attrs["units"] = units
+            controller.param.trigger("epi_model_run_initiator")
+            assert not controller.epi_model_ran
+            assert controller.epi_model_status == (
+                "Need to convert temperature to °C: the climate data's temperature is "
+                f"in {units}"
+            )
+            controller._ds_clim = controller._ds_clim.rename(temperature="tas")
+
         # Run cleanup on temp file
         controller.close()
 
     def test_own_climate_ownership(self):
-        """Own datasets are kept by name, and close when replaced or the session ends."""
+        """
+        Test keeping retrieved and local datasets as climate data options.
+
+        Datasets are kept by name, numbered if datasets from other sources have the
+        same name. They close when replaced by data from the same source, or when the
+        session ends.
+        """
         closed = []
 
         def tracked(label):
@@ -750,21 +783,35 @@ class TestController:
         try:
             with pytest.raises(ValueError, match="nonempty time"):
                 controller._use_retrieved_climate(
-                    tracked("invalid").isel(time=[]), "empty", RETRIEVED
+                    _retrieved(tracked("invalid").isel(time=[]), "empty"), _ignore
                 )
+            assert closed.pop() == "invalid"  # data that cannot be used are closed
             assert controller._own_climate == {}
             assert controller.clim_data_option == "Example dataset"
             assert selector.precedence == -1
 
             first, second = tracked("first"), tracked("second")
-            controller._use_retrieved_climate(first, "first", RETRIEVED)
-            controller._use_retrieved_climate(second, "second", RETRIEVED)
+            controller._use_retrieved_climate(_retrieved(first, "first"), _ignore)
+            controller._use_retrieved_climate(_retrieved(second, "second"), _ignore)
             assert closed == []  # each retrieval is kept under its own name
             assert controller._ds_clim is second
             assert selector.precedence == 1
-            # Data retrieved again under the same name replace the earlier data.
+            # Data retrieved again by the same request replace the earlier data.
             replacement = tracked("first again")
-            controller._use_retrieved_climate(replacement, "first", RETRIEVED)
+            controller._use_retrieved_climate(_retrieved(replacement, "first"), _ignore)
+            assert closed == ["first"]
+            # Data from another request with the same name are kept apart.
+            other_source = RetrievedSource(
+                "lens2", "monthly", {"years": [2020], "scenarios": ["ssp370"]}
+            )
+            controller._use_retrieved_climate(
+                _retrieved(tracked("first, other"), "first", other_source), _ignore
+            )
+            assert controller.clim_data_option == "Retrieved: first (2)"
+            assert controller.clim_data_status == "Data loaded: first (2)"
+            assert _plotting_label(controller.clim_plot_controller) == (
+                "Plotting: first (2)"
+            )
             assert closed == ["first"]
 
             controller.clim_data_option = "Example dataset"
@@ -773,16 +820,23 @@ class TestController:
             )
             assert closed == ["first"]  # the retrieved data stay available
             controller._load_local_climate(
-                lambda: tracked("local"), "local.nc", LOCAL, lambda _error: None
+                lambda: (tracked("local"), LOCAL), "local.nc", _ignore
             )
             assert closed == ["first", "example"]
+            # Files of the same name in another folder are kept apart.
+            elsewhere = NetcdfSource(("elsewhere/local.nc",))
+            controller._load_local_climate(
+                lambda: (tracked("local elsewhere"), elsewhere), "local.nc", _ignore
+            )
             assert selector.objects == [
                 "Example dataset",
                 "Retrieved: first",
                 "Retrieved: second",
+                "Retrieved: first (2)",
                 "Local: local.nc",
+                "Local: local.nc (2)",
             ]
-            assert controller.clim_data_status == "Data loaded: local.nc"
+            assert controller.clim_data_status == "Data loaded: local.nc (2)"
 
             controller.clim_data_option = "Retrieved: second"
             controller.param.trigger("clim_data_load_initiator")
@@ -791,7 +845,15 @@ class TestController:
             assert closed == ["first", "example"]  # the local data stay available
         finally:
             controller.close()
-        assert sorted(closed) == ["example", "first", "first again", "local", "second"]
+        assert sorted(closed) == [
+            "example",
+            "first",
+            "first again",
+            "first, other",
+            "local",
+            "local elsewhere",
+            "second",
+        ]
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     def test_use_yearly_download(self, mock_get_example_model):
@@ -802,7 +864,9 @@ class TestController:
         dataset = generate_dataset(data_var="temperature", frequency="yearly")
         controller = app_controller.Controller(enable_climate_download=True)
         try:
-            controller._use_retrieved_climate(dataset, "LENS2 subset", RETRIEVED)
+            controller._use_retrieved_climate(
+                _retrieved(dataset, "LENS2 subset"), _ignore
+            )
             assert controller.clim_data_option == "Retrieved: LENS2 subset"
             assert controller.clim_data_status == "Data loaded: LENS2 subset"
             assert controller.clim_plot_controller._ds_base is dataset
@@ -910,9 +974,10 @@ class TestController:
         assert controller.param.clim_example_doc.precedence == 1
         # Change to retrieved data
         controller._use_retrieved_climate(
-            generate_dataset(data_var="temperature", frequency="monthly"),
-            "subset",
-            RETRIEVED,
+            _retrieved(
+                generate_dataset(data_var="temperature", frequency="monthly"), "subset"
+            ),
+            _ignore,
         )
         assert controller.clim_data_option == "Retrieved: subset"
         assert controller.param.clim_example_name.precedence == -1
@@ -1140,10 +1205,12 @@ def test_controller_results_in_server(
         # A subset cannot replace the data while an operation is running.
         controller.param.trigger("epi_model_run_initiator")
         with pytest.raises(ValueError, match="Wait for the current operation"):
-            controller._use_retrieved_climate(controller._ds_clim, "subset", RETRIEVED)
+            controller._use_retrieved_climate(
+                _retrieved(controller._ds_clim, "subset"), _ignore
+            )
         with pytest.raises(ValueError, match="Wait for the current operation"):
             controller._load_local_climate(
-                lambda: controller._ds_clim, "local", LOCAL, lambda _error: None
+                lambda: (controller._ds_clim, LOCAL), "local", _ignore
             )
         # A model result for previous settings is discarded.
         controller.epi_output_choice = "Suitability values"
@@ -1182,12 +1249,12 @@ def test_local_load_outcomes(server_document):
         def fail():
             raise ValueError("unreadable")
 
-        controller._load_local_climate(fail, "bad.nc", LOCAL, outcomes.append)
+        controller._load_local_climate(fail, "bad.nc", outcomes.append)
         server_document.tick()
         assert str(outcomes.pop()) == "unreadable"
 
         ds = generate_dataset(data_var="temperature", frequency="monthly")
-        controller._load_local_climate(lambda: ds, "late.nc", LOCAL, outcomes.append)
+        controller._load_local_climate(lambda: (ds, LOCAL), "late.nc", outcomes.append)
         example_ids = list(controller.param.clim_example_name.objects)
         controller.clim_example_name = example_ids[-1]
         controller._clim_revision += 1  # the selection changes while loading
@@ -1196,6 +1263,21 @@ def test_local_load_outcomes(server_document):
         assert controller._ds_clim is None
     finally:
         controller.close()
+
+
+def test_load_closed_with_session(server_document):
+    """Test that climate data opened as the session closes are closed, not kept."""
+    controller = app_controller.Controller(enable_local_files=True)
+    closed, outcomes = [], []
+    ds = generate_dataset(data_var="temperature", frequency="monthly")
+    ds.set_close(lambda: closed.append("late"))
+    controller._load_local_climate(lambda: (ds, LOCAL), "late.nc", outcomes.append)
+    late_tick = server_document.next_callback()
+    controller.close()
+    assert closed == ["late"]
+    late_tick()  # the data have already been closed
+    assert not outcomes
+    assert not controller._own_climate
 
 
 def _retrieved_files(name):
@@ -1224,8 +1306,8 @@ def test_export_retrieved(_, tmp_path):
     notebook = controller.notebook_download
     plots = controller.clim_plot_controller
     try:
-        controller._use_retrieved_climate(other.open_dataset(), "2", RETRIEVED, other)
-        controller._use_retrieved_climate(files.open_dataset(), "1", RETRIEVED, files)
+        controller._use_retrieved_climate(other, _ignore)
+        controller._use_retrieved_climate(files, _ignore)
         assert notebook.button.visible and not notebook.download.visible
         plots.temporal_scope = "monthly"
         plots.param.trigger("plot_initiator")
@@ -1299,9 +1381,9 @@ def test_export_retrieved_in_server(server_document, tmp_path):
     files = _retrieved_files("subset")
     outcomes = []
     try:
-        controller._use_retrieved_climate(
-            files.open_dataset(), "subset", RETRIEVED, files
-        )
+        controller._use_retrieved_climate(files, outcomes.append)
+        server_document.tick()
+        assert outcomes.pop() is None
         old = controller._ds_clim
         expected = old.compute()
         with patch.object(

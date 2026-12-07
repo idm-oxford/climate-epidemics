@@ -274,7 +274,12 @@ def get_climate_data_file_names(
     """
     Retrieve file names of formatted climate data files.
 
-    File names are as created by :meth:`~climepi.climdata.get_climate_data`.
+    File names are as created by :meth:`~climepi.climdata.get_climate_data`. Location
+    names are written in ASCII: accents are removed, other non-ASCII characters are
+    left out, and spaces and characters that some platforms do not allow in file names
+    are replaced with underscores. If letters or digits are left out (e.g. for a name
+    in a non-Latin script), or a name is longer than 100 characters (and shortened), a
+    short hash of the name is appended, so that different names give different files.
 
     Parameters
     ----------

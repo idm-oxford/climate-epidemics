@@ -25,16 +25,23 @@ def _run_async(coroutine):
 
 @pytest.fixture
 def dialog():
-    """Return a local files dialog that records what it hands over."""
+    """Return a local files dialog that records the data opened, as the app would."""
     received = []
 
-    def on_open(opener, name, source, done):
-        received.append((opener, name, source))
+    def on_open(opener, name, done):
+        try:
+            dataset, source = opener()
+        except Exception as exc:
+            done(exc)
+            return
+        received.append((dataset, name, source))
         done(None)
 
     result = local_files.LocalFiles(on_open)
     result.received = received
-    return result
+    yield result
+    for dataset, _name, _source in received:
+        dataset.close()
 
 
 @pytest.fixture
@@ -276,14 +283,12 @@ def test_local_files_choose_folder(dialog, folder):
     assert not dialog._choose_files_button.disabled
     assert not dialog.modal.open
     assert dialog._status.value == ""
-    [(opener, name, source)] = dialog.received
+    [(dataset, name, source)] = dialog.received
     assert name == "london"
     assert source == local_files.NetcdfSource(
         (str(path / "precipitation.nc"), str(path / "temperature.nc"))
     )
-    dataset = opener()
     xrt.assert_allclose(dataset.compute(), ds)
-    dataset.close()
     assert sorted(child.name for child in path.iterdir()) == [
         "README.txt",
         "precipitation.nc",
@@ -303,7 +308,7 @@ def test_local_files_choose_files(dialog, folder):
 
     with patch.object(local_files, "choose_paths", return_value=files):
         _run_async(dialog._choose_files())
-    [(_opener, name, _source)] = dialog.received
+    [(_dataset, name, _source)] = dialog.received
     assert name == "temperature.nc and precipitation.nc"
 
 
@@ -340,14 +345,14 @@ def test_local_files_typed_path(dialog, folder, monkeypatch):
     dialog._open_typed()
     assert not dialog.modal.open
     assert dialog._status.value == ""
-    [(_opener, name, _source)] = dialog.received
+    [(_dataset, name, _source)] = dialog.received
     assert name == "london"
 
 
 def test_local_files_refused():
     """Test that files the app cannot take now are explained in the dialog."""
 
-    def refuse(_opener, _name, _source, _done):
+    def refuse(_opener, _name, _done):
         raise ValueError("Wait for the current operation to finish and try again.")
 
     dialog = local_files.LocalFiles(refuse, busy=False)
@@ -473,7 +478,7 @@ def test_csv_source_values_explained(tmp_path, text, match):
 def test_local_files_open_failure(tmp_path):
     """Test that data the app cannot use are explained in the dialog, kept open."""
 
-    def on_open(_opener, _name, _source, done):
+    def on_open(_opener, _name, done):
         done(ValueError("Climate data must have a nonempty time coordinate."))
 
     dialog = local_files.LocalFiles(on_open)
@@ -505,11 +510,21 @@ def test_local_files_open_csv(dialog, tmp_path):
     assert dialog._status.value == "Open a CSV file on its own."
     assert not dialog.received
     dialog._open([path])
-    [(opener, name, source)] = dialog.received
+    [(dataset, name, source)] = dialog.received
     assert name == "series.csv"
     assert source == local_files.CsvSource(
         str(path), source.columns, {"format": "ISO8601"}
     )
-    assert opener().temperature.values.tolist() == [1.0]
+    assert dataset.temperature.values.tolist() == [1.0]
+    # The file is checked when it is opened, in the background.
+    dialog.modal.show()
     dialog._open([tmp_path / "missing.csv"])
+    assert dialog.modal.open
+    assert dialog._status.value.startswith("Could not open the data:")
     assert "missing.csv" in dialog._status.value
+    bad = _write_csv(tmp_path / "bad.csv", "date,precipitation\n2000-01-01,1\n")
+    dialog._open([bad])
+    assert dialog._status.value == (
+        "Could not open the data: bad.csv needs a temperature column."
+    )
+    assert len(dialog.received) == 1

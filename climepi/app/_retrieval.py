@@ -21,17 +21,17 @@ from climepi.app._components import (
     CONTROL_HELP,
     format_latitude,
     format_longitude,
-    format_point,
     LOCKED_FIELD_CSS,
     MODAL_CSS,
     Checklist,
     PlaceFinder,
     StatusMessage,
     find_place,
+    name_point,
 )
 from climepi.app._downloads import DataExport, ExportData, RetrievedData
 from climepi.app._local_files import FolderField
-from climepi.app._notebook import ClimateSource, RetrievedSource
+from climepi.app._notebook import RetrievedSource
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
 from climepi.climdata._isimip import SubsetPendingError
@@ -161,11 +161,9 @@ class _SubsetRequest:
     def area(self) -> str:
         """Describe the place, point or box requested."""
         subset = self.subset
-        if self.place:
-            return self.place
-        lats, lons = subset.get("lats"), subset.get("lons")
-        if lats and lons and lats[0] is not None and lons[0] is not None:
-            return format_point(lats[0], lons[0])
+        locations = subset.get("locations")
+        if locations:
+            return locations[0]
         parts = []
         lat_range, lon_range = subset.get("lat_range"), subset.get("lon_range")
         if lat_range is not None:
@@ -264,9 +262,6 @@ def _prepare_download(
     # netCDF and h5py use the same HDF5 library, so silence them through h5py.
     h5py._errors.silence_errors()
     subset = request.subset.copy()
-    if request.place:
-        # Name the location after the place, as climepi's sel_geo would.
-        subset["locations"] = [request.place]
     data_source = cast(_base.ClimateDataSource, request.source.data_source)
     # Check the folder before contacting any server. The file names do not depend on
     # the coordinates found for a place.
@@ -397,9 +392,10 @@ class ClimateDownload:
 
     Parameters
     ----------
-    on_loaded : callable
-        Uses retrieved data in the app, given the dataset opened, its name, where it
-        came from and its files.
+    on_open : callable
+        Starts opening retrieved data in the background to use them in the app, given
+        their files and a function to call with the error, or None, once the app uses
+        the data or refuses them.
     allow_folders : bool, optional
         Whether data may be saved to folders on the computer running the app.
     on_export : callable, optional
@@ -409,16 +405,18 @@ class ClimateDownload:
 
     def __init__(
         self,
-        on_loaded: Callable[[xr.Dataset, str, ClimateSource, RetrievedData], None],
+        on_open: Callable[[RetrievedData, Callable[[Exception | None], None]], None],
         *,
         allow_folders: bool = False,
         on_export: ExportData | None = None,
     ) -> None:
-        self._on_loaded = on_loaded
+        self._on_open = on_open
         self._sources = _base._data_getter_classes()
         self._result: RetrievedData | None = None
         self._progress: _RetrievalProgress | None = None
         self._working = False
+        # Whether the retrieved data are being opened for use in the app.
+        self._opening = False
         self._closed = False
         self._source = pn.widgets.Select(
             label="Data source",
@@ -754,15 +752,19 @@ class ClimateDownload:
             if north - south < 180:
                 subset["lat_range"] = (south, north)
         else:
-            subset["locations"] = ["Point"]
             if self._geometry.value == "point":
-                # Validate in the order the fields are shown.
-                subset["lats"] = [self._coordinate_value(self._latitude)]
-                subset["lons"] = [self._coordinate_value(self._longitude)]
+                # Validate in the order the fields are shown. The point is named by
+                # its coordinates, which name the files saved for it.
+                latitude = self._coordinate_value(self._latitude)
+                longitude = self._coordinate_value(self._longitude)
+                subset["locations"] = [name_point(latitude, longitude)]
+                subset["lats"], subset["lons"] = [latitude], [longitude]
             else:
                 place = (self._place.value or "").strip()
                 if not place:
                     raise ValueError("Enter a place name.")
+                # Name the location after the place, as climepi's sel_geo would.
+                subset["locations"] = [place]
         folder = self._folder.folder() if self._save_to.value == "folder" else None
         return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
@@ -802,7 +804,7 @@ class ClimateDownload:
 
     async def _retrieve(self, _event=None) -> None:
         # Retrieve the data requested in a worker thread, showing its progress.
-        if self._working or self._closed or self._exporting:
+        if self._working or self._closed or self._exporting or self._opening:
             return
         self._clear_result()
         try:
@@ -906,26 +908,43 @@ class ClimateDownload:
             self._show_progress(self._progress)
 
     def _use_result(self, _event=None) -> None:
-        # Use the retrieved data in the app, explaining if they cannot be used.
+        # Start opening the retrieved data in the app, keeping the selection (and so the
+        # files) meanwhile, and explain if they cannot be used.
         result = self._result
-        if result is None or self._working or self._closed or self._exporting:
+        if (
+            result is None
+            or self._working
+            or self._closed
+            or self._exporting
+            or self._opening
+        ):
             return
-        dataset = None
+        self._set_opening(True)
+        self._set_status("Opening the data...", "info")
         try:
-            dataset = result.open_dataset()
-            self._on_loaded(dataset, result.name, result.source, result)
+            self._on_open(result, self._opened)
         except ValueError as exc:
             # A busy session, or data the app cannot plot; the message says which.
-            if dataset is not None:
-                dataset.close()
-            self._set_status(f"Could not use these data in the app: {exc}", "warning")
+            self._opened(exc)
         except Exception:
-            if dataset is not None:
-                dataset.close()
             _LOG.exception("Could not load retrieved climate data into the app")
+            self._set_opening(False)
             self._set_status("Could not load these data into the app.", "danger")
-        else:
-            self.modal.hide()
+
+    def _opened(self, error: Exception | None) -> None:
+        # Close the dialog once the app uses the data, or explain why it cannot.
+        self._set_opening(False)
+        if error is not None:
+            self._set_status(f"Could not use these data in the app: {error}", "warning")
+            return
+        self._set_status("", "neutral")
+        self.modal.hide()
+
+    def _set_opening(self, opening: bool) -> None:
+        # Keep the selection while the data are opened in the app.
+        self._opening = opening
+        self._lock(opening)
+        self._export_button.disabled = opening
 
     @property
     def _exporting(self) -> bool:
@@ -940,8 +959,12 @@ class ClimateDownload:
 
     def _lock_result(self, event) -> None:
         # Keep the selection, and the files, while the files are moved.
+        self._lock(event.new)
+
+    def _lock(self, locked: bool) -> None:
+        # Lock or unlock the selection, and the buttons acting on it.
         for widget in (*self._inputs, self._prepare, self._use):
-            widget.disabled = event.new
+            widget.disabled = locked
 
     def close(self) -> None:
         """Stop any retrieval, and release the session's files once unused."""

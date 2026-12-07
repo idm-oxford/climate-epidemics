@@ -12,6 +12,10 @@ locally is contained in the ``app`` subpackage:
 
     app.run_app(enable_climate_download=True, enable_local_files=True)
 
+With ``enable_local_files``, app users can open files from any folder on the computer
+running the app, so the app only accepts connections from that computer (it listens on
+``localhost``, unless another ``address`` is passed to :func:`~climepi.app.run_app`).
+
 The app lists example datasets and models by short names, given by the ``"name"``
 entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
 use their keys. For example, the example datasets include **ERA5 London, 2020 (daily)**

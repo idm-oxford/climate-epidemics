@@ -50,6 +50,10 @@ _EXAMPLE_DATA = "Example dataset"
 _RETRIEVED_DATA = "Retrieved"
 _LOCAL_DATA = "Local"
 _YEARLY_PORTION = "Suitable portion of each year"
+# Units of temperature in kelvin, written lowercase without spaces or underscores. The
+# app does not convert units, so models refuse temperature in kelvin rather than reading
+# it as °C.
+_KELVIN_UNITS = {"k", "kelvin", "kelvins", "degk", "degreek", "degreesk"}
 _SUITABILITY = "Suitability values"
 
 
@@ -350,44 +354,52 @@ class Controller(param.Parameterized):
             own = self._own_climate[self.clim_data_option]
             self._set_climate_dataset(own.dataset, name=own.name, source=own.source)
             return
+        example_name = self.clim_example_name
+        base_dir = self._clim_dataset_example_base_dir
         self._load_in_background(
-            partial(
-                _load_clim_data_func,
-                self.clim_example_name,
-                self._clim_dataset_example_base_dir,
+            lambda: (
+                _load_clim_data_func(example_name, base_dir),
+                ExampleSource(example_name),
             ),
-            name=example_label(climdata.EXAMPLES, self.clim_example_name),
-            source=ExampleSource(self.clim_example_name),
+            name=example_label(climdata.EXAMPLES, example_name),
         )
 
     def _load_in_background(
         self,
-        open_dataset: Callable[[], xr.Dataset],
+        open_dataset: Callable[[], tuple[xr.Dataset, ClimateSource]],
         *,
         name: str,
-        source: ClimateSource,
         keep_as: str | None = None,
+        files: RetrievedData | None = None,
         done: Callable[[Exception | None], None] | None = None,
     ) -> None:
-        # Open climate data on a worker thread, then use it unless the selection
-        # changed meanwhile. Local data are kept under their option. If given, done is
-        # called with the error, or None, once the data are used or refused.
+        # Open climate data, and find where they came from, on a worker thread, then
+        # use them unless the selection changed meanwhile. Retrieved and local data are
+        # kept as a climate data option of the kind given by keep_as (with their files,
+        # if retrieved). If given, done is called with the error, or None, once the
+        # data are used or refused.
         revision = self._clim_revision
         self.clim_data_status = "Loading data..."
 
-        def apply(ds_clim: xr.Dataset) -> None:
+        def apply(result: tuple[xr.Dataset, ClimateSource]) -> None:
+            ds_clim, source = result
             if self._clim_revision != revision:
                 ds_clim.close()
                 if done is not None:
                     done(ValueError("The climate data selection changed. Try again."))
                 return
+            option, label = None, name
+            if keep_as is not None:
+                option, label = self._own_option(keep_as, name, source)
             try:
-                self._set_climate_dataset(ds_clim, name=name, source=source)
+                self._set_climate_dataset(ds_clim, name=label, source=source)
             except Exception:
                 ds_clim.close()
                 raise
-            if keep_as is not None:
-                self._keep_own_climate(keep_as, _OwnClimate(ds_clim, name, source))
+            if option is not None:
+                self._keep_own_climate(
+                    option, _OwnClimate(ds_clim, label, source, files)
+                )
             if done is not None:
                 done(None)
 
@@ -397,7 +409,10 @@ class Controller(param.Parameterized):
             if done is not None:
                 done(exc)
 
-        self._task.run(open_dataset, apply, fail, discard=xr.Dataset.close)
+        def discard(result: tuple[xr.Dataset, ClimateSource]) -> None:
+            result[0].close()
+
+        self._task.run(open_dataset, apply, fail, discard=discard)
 
     def _set_climate_dataset(
         self, ds_clim: xr.Dataset, *, name: str, source: ClimateSource
@@ -426,18 +441,18 @@ class Controller(param.Parameterized):
         self._update_notebook_download()
 
     def _use_retrieved_climate(
-        self,
-        dataset: xr.Dataset,
-        name: str,
-        source: ClimateSource,
-        files: RetrievedData | None = None,
+        self, files: RetrievedData, done: Callable[[Exception | None], None]
     ) -> None:
-        # Use data retrieved online, offering them as a climate data option.
+        # Open data retrieved online in the background, offering them as a climate data
+        # option, and report the outcome to the dialog.
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
-        self._set_climate_dataset(dataset, name=name, source=source)
-        self._keep_own_climate(
-            f"{_RETRIEVED_DATA}: {name}", _OwnClimate(dataset, name, source, files)
+        self._load_in_background(
+            lambda: (files.open_dataset(), files.source),
+            name=files.name,
+            keep_as=_RETRIEVED_DATA,
+            files=files,
+            done=done,
         )
 
     def _export_retrieved(
@@ -504,9 +519,8 @@ class Controller(param.Parameterized):
 
     def _load_local_climate(
         self,
-        open_dataset: Callable[[], xr.Dataset],
+        open_dataset: Callable[[], tuple[xr.Dataset, ClimateSource]],
         name: str,
-        source: ClimateSource,
         done: Callable[[Exception | None], None],
     ) -> None:
         # Open local files in the background, offering them as a climate data option,
@@ -514,12 +528,22 @@ class Controller(param.Parameterized):
         if self._task.busy:
             raise ValueError("Wait for the current operation to finish and try again.")
         self._load_in_background(
-            open_dataset,
-            name=name,
-            source=source,
-            keep_as=f"{_LOCAL_DATA}: {name}",
-            done=done,
+            open_dataset, name=name, keep_as=_LOCAL_DATA, done=done
         )
+
+    def _own_option(
+        self, kind: str, name: str, source: ClimateSource
+    ) -> tuple[str, str]:
+        # Choose the climate data option, and the name, of retrieved or local data:
+        # those of earlier data from the same source, which they replace, or else ones
+        # not yet used, numbered if need be (e.g. "Local: data.nc (2)").
+        label, number = name, 1
+        while (
+            own := self._own_climate.get(f"{kind}: {label}")
+        ) is not None and own.source != source:
+            number += 1
+            label = f"{name} ({number})"
+        return f"{kind}: {label}", label
 
     def _keep_own_climate(self, option: str, own: _OwnClimate) -> None:
         # Offer the dataset in use as a climate data option, replacing an earlier one.
@@ -598,6 +622,13 @@ class Controller(param.Parameterized):
             self.epi_model_status = (
                 "Need temperature data: the climate data have no variable named "
                 "temperature (in °C)"
+            )
+            return
+        units = str(ds_clim["temperature"].attrs.get("units", ""))
+        if units.lower().replace(" ", "").replace("_", "") in _KELVIN_UNITS:
+            self.epi_model_status = (
+                "Need to convert temperature to °C: the climate data's temperature is "
+                f"in {units}"
             )
             return
         revision = self._epi_revision

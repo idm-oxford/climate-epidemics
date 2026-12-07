@@ -36,6 +36,15 @@ def _export_now(files, folder, done):
     done(None)
 
 
+def _receive(received):
+    # Open retrieved data as the app would, recording the dataset and its files.
+    def on_open(files, done):
+        received.append((files.open_dataset(), files))
+        done(None)
+
+    return on_open
+
+
 @pytest.fixture
 def dialog():
     """Create and release a local climate download dialog."""
@@ -117,7 +126,7 @@ def test_climate_geometry_validation(dialog):
         dialog._request()
     dialog._longitude.value = -1.25
     dialog._latitude.value = 51.75
-    assert dialog._request().subset["locations"] == ["Point"]
+    assert dialog._request().subset["locations"] == ["51.75° N, 1.25° W"]
     assert dialog._request().subset["lons"] == [-1.25]
 
     dialog._geometry.value = "box"
@@ -196,9 +205,7 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     dialog._place.value = location
     dialog._realizations.value = [3, 1]
     received = []
-    dialog._on_loaded = lambda dataset, label, source, files: received.append(
-        (dataset, label, source, files)
-    )
+    dialog._on_open = _receive(received)
 
     async def retrieve():
         task = asyncio.create_task(dialog._retrieve())
@@ -239,7 +246,8 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     assert dialog._export_button.visible
 
     dialog._use_result()
-    dataset, label, source, files = received[0]
+    dataset, files = received[0]
+    label, source = files.name, files.source
     assert files is result
     # The source records the retrieval, to repeat it in a notebook.
     assert source == retrieval.RetrievedSource("lens2", "monthly", requested)
@@ -284,12 +292,13 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
     assert dialog._result is not None
     directory = dialog._result.paths[0].parent
 
-    def reject(dataset, label, source, files):
+    def reject(files, done):
         raise RuntimeError("other job active")
 
-    dialog._on_loaded = reject
+    dialog._on_open = reject
     dialog._use_result()
     assert "Could not load these data" in dialog._status.value
+    assert not dialog._use.disabled
     dialog.close()
     assert not directory.exists()
 
@@ -425,8 +434,9 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
     )
     assert result.paths == [tmp_path / file_name for file_name in file_names]
     received = []
-    dialog._on_loaded = lambda dataset, name, source, files: received.append(dataset)
+    dialog._on_open = _receive(received)
     dialog._use_result()
+    [(dataset, _files)] = received
     with patch.object(
         retrieval._base.LENS2DataGetter, "_find_remote_data", autospec=True
     ) as find:
@@ -434,8 +444,8 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
         with climdata.get_climate_data(
             "lens2", "monthly", subset=source.subset, save_dir=source.save_dir
         ) as expected:
-            xrt.assert_identical(received[0].compute(), expected.compute())
-        received[0].close()
+            xrt.assert_identical(dataset.compute(), expected.compute())
+        dataset.close()
         dialog._longitude.value = 2
         dialog._longitude.value = 1
         _run_async(dialog._retrieve())
@@ -658,10 +668,10 @@ def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     assert dialog._result is not None
     directory = dialog._result.paths[0].parent
 
-    def busy(dataset, label, source, files):
+    def busy(files, done):
         raise ValueError("Wait for the current operation to finish and try again.")
 
-    dialog._on_loaded = busy
+    dialog._on_open = busy
     dialog._use_result()
     assert dialog._status.value == (
         "Could not use these data in the app: "
@@ -669,6 +679,40 @@ def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     )
     dialog.close()
     assert not directory.exists()
+
+
+def test_use_result_in_background(dialog, monkeypatch):
+    """
+    Test using retrieved data, which the app opens in the background.
+
+    The selection, and so the files, are kept until the app uses or refuses the data,
+    and the dialog closes once they are used.
+    """
+    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    dialog._longitude.value, dialog._latitude.value = 1, 52
+    _run_async(dialog._retrieve())
+    pending = []
+    dialog._on_open = lambda files, done: pending.append(done)
+    locked = (dialog._prepare, dialog._use, dialog._longitude, dialog._export_button)
+    dialog.modal.show()
+    dialog._use_result()
+    assert dialog._status.value == "Opening the data..."
+    assert all(widget.disabled for widget in locked)
+    # Nothing else starts meanwhile.
+    dialog._use_result()
+    _run_async(dialog._retrieve())
+    assert len(pending) == 1
+    pending.pop()(ValueError("Climate data must have a nonempty time coordinate."))
+    assert dialog._status.value == (
+        "Could not use these data in the app: Climate data must have a nonempty time "
+        "coordinate."
+    )
+    assert dialog.modal.open
+    assert not any(widget.disabled for widget in locked)
+    dialog._use_result()
+    pending.pop()(None)
+    assert not dialog.modal.open
+    assert dialog._status.value == ""
 
 
 def test_request_validation(dialog):
@@ -842,10 +886,35 @@ def test_stale_message_replaced(dialog):
     assert dialog._status.value == "Enter a place name."
 
 
+def test_points_named_by_coordinates(dialog):
+    """
+    Test that points requested by their coordinates are named by them.
+
+    The names are not rounded, since they name the files saved, so that points close
+    together are not saved to the same files.
+    """
+    dialog._latitude.value = 51.75
+    file_names = []
+    for longitude in (-1.25, -1.2549):
+        dialog._longitude.value = longitude
+        request = dialog._request()
+        file_names.append(
+            climdata.get_climate_data_file_names(
+                request.source.data_source, request.frequency, request.subset
+            )
+        )
+    assert request.area == "51.75° N, 1.2549° W"
+    assert set(file_names[0]).isdisjoint(file_names[1])
+    assert all("_51.75_N,_1.2549_W_" in name for name in file_names[1])
+
+
 @pytest.mark.parametrize(
     "subset,area",
     [
-        ({"lats": [-33.9], "lons": [151.2]}, "33.90° S, 151.20° E"),
+        (
+            {"locations": ["33.9° S, 151.2° E"], "lats": [-33.9], "lons": [151.2]},
+            "33.9° S, 151.2° E",
+        ),
         (
             {"lat_range": (49, 58), "lon_range": (170, -170)},
             "49.00° N to 58.00° N, 170.00° E to 170.00° W",
@@ -895,7 +964,7 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
 
     dialog._export._export = export
     received = []
-    dialog._on_loaded = lambda *args: received.append(args)
+    dialog._on_open = _receive(received)
     dialog._export._folder.value = str(tmp_path)
     dialog._export._button.clicks += 1
     assert locked == [[True, True, True]]
@@ -910,8 +979,8 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
     assert not directory.exists()
     assert result.source.save_dir == str(tmp_path)
     dialog._use_result()
-    dataset, _name, source, files = received[0]
-    assert files is result and source.save_dir == str(tmp_path)
+    dataset, files = received[0]
+    assert files is result and files.source.save_dir == str(tmp_path)
     dataset.close()
     # A new selection does not offer the exported data.
     dialog._longitude.value = 2

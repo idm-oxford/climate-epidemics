@@ -68,13 +68,16 @@ def run_app(
         Enable opening NetCDF files, or CSV time series, saved on the machine running
         the app as climate data, and saving retrieved data to its folders. App users can
         browse that machine's folders, so only enable this when running the app for
-        yourself. The command-line launcher enables this option automatically.
+        yourself. Unless an ``address`` is passed (see :func:`panel.serve()`), the app
+        then listens on ``localhost`` only, so that only that machine can open it. The
+        command-line launcher enables this option automatically.
     enable_custom_clim_dataset: bool, optional
-        Deprecated: use ``enable_local_files``, which lets app users open files from
-        any folder. ``True`` enables ``enable_local_files``.
+        No longer supported, and an error is raised if it is passed. It allowed loading
+        NetCDF files from one directory; use ``enable_local_files``, which lets app
+        users open files from any folder, instead.
     custom_clim_data_dir: str or pathlib.Path, optional
-        Deprecated and ignored: with ``enable_local_files``, app users choose files
-        from any folder.
+        No longer supported, and an error is raised if it is passed (see
+        ``enable_custom_clim_dataset``).
     **kwargs
         Additional keyword arguments to pass to :func:`panel.serve()`.
 
@@ -84,15 +87,16 @@ def run_app(
         The server or thread running the app (return value of :func:`panel.serve()`).
     """
     if enable_custom_clim_dataset is not None or custom_clim_data_dir is not None:
-        warnings.warn(
-            "'enable_custom_clim_dataset' and 'custom_clim_data_dir' are deprecated "
-            "and will be removed in a future version. Use 'enable_local_files=True', "
-            "which lets app users open files from any folder on the computer running "
-            "the app.",
-            FutureWarning,
-            stacklevel=2,
+        # The replacement opens files from any folder, so callers must choose it.
+        raise ValueError(
+            "'enable_custom_clim_dataset' and 'custom_clim_data_dir' are no longer "
+            "supported. Pass 'enable_local_files=True' instead, which lets app users "
+            "open files from any folder on the computer running the app."
         )
-        enable_local_files = enable_local_files or bool(enable_custom_clim_dataset)
+    if enable_local_files:
+        # App users can open any file on this computer, so serve the app to this
+        # computer only, unless told otherwise.
+        kwargs.setdefault("address", "localhost")
     logger = get_logger(name="setup")
     logger.info("Setting up the app")
     _quiet_known_messages()

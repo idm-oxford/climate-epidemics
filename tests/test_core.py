@@ -362,8 +362,11 @@ def test_temporal_group_average_drop_incomplete_error(method):
     """Test that an error is raised if leaving out incomplete periods leaves none."""
     ds = generate_dataset(frequency="daily")  # 28 January to 8 February 2000
     period = {"yearly_average": "year", "monthly_average": "month"}[method]
-    with pytest.raises(ValueError, match=f"The data do not fully cover any {period}"):
+    with pytest.raises(
+        _core._IncompletePeriodsError, match=f"The data do not fully cover any {period}"
+    ) as error:
         getattr(ds.climepi, method)(drop_incomplete=True)
+    assert error.value.period == period
 
 
 class TestYearlyPortionSuitable:
@@ -966,6 +969,23 @@ def test_plot_map_centers_longitudes():
         result.temperature.values,
         ds.temperature.sel(lon=[356.25, 358.125, 0, 1.875]).values,
     )
+
+
+def test_plot_map_single_latitude():
+    """
+    Test the plot_map method for a grid with a single latitude.
+
+    The grid's latitude is kept, while other singleton dimensions are dropped.
+    """
+    ds = generate_dataset(
+        data_var="temperature", extra_dims={"realization": [0]}, lon_0_360=False
+    ).isel(time=[0], lat=[1])
+    result = ds.climepi.plot_map(rasterize=False, project=False).QuadMesh.I.data
+    assert result.temperature.dims == ("lat", "lon")
+    npt.assert_equal(
+        result.temperature.values, ds.temperature.squeeze(["time", "realization"])
+    )
+    hv.render(ds.climepi.plot_map())
 
 
 @pytest.mark.parametrize(

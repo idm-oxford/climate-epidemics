@@ -9,6 +9,7 @@ from unittest.mock import patch
 import param
 import pytest
 
+from climepi._core import _IncompletePeriodsError
 from climepi.app import _components as app_components
 
 
@@ -91,6 +92,18 @@ def test_status_message_tone():
 def test_format_point(latitude, longitude, expected):
     """Test writing coordinates in degrees north/south and east/west."""
     assert app_components.format_point(latitude, longitude) == expected
+
+
+@pytest.mark.parametrize(
+    "latitude,longitude,expected",
+    [
+        (51.7519, -1.2578, "51.7519° N, 1.2578° W"),
+        (-33.9, 151.0, "33.9° S, 151.0° E"),
+    ],
+)
+def test_name_point(latitude, longitude, expected):
+    """Test naming a point by its coordinates, without rounding them."""
+    assert app_components.name_point(latitude, longitude) == expected
 
 
 def _type_place(finder, name):
@@ -258,15 +271,12 @@ def test_incomplete_periods_note_many():
 
 def test_explain_incomplete():
     """Test that errors leaving out every period suggest what to do in the app."""
-    error = ValueError(
-        "The data do not fully cover any year, so no years are left after leaving "
-        "out incomplete years. Pass drop_incomplete=False to average over the time "
-        "steps in each year."
-    )
+    error = _IncompletePeriodsError("year")
     explained = app_components.explain_incomplete(error)
     assert str(explained) == (
         "The data do not fully cover any year. Choose a finer temporal resolution, "
         "or data covering whole years."
     )
-    other = ValueError("Something else")
+    # Other errors are passed on, even if they mention the same option.
+    other = ValueError("Pass drop_incomplete=False, so that...")
     assert app_components.explain_incomplete(other) is other

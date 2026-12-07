@@ -269,6 +269,12 @@ class CsvSource:
         return [name for name in self.columns.values() if name != "time"]
 
 
+def _open_csv(path: Path) -> tuple[xr.Dataset, CsvSource]:
+    # Find the columns and date format of a CSV time series, then read it.
+    source = CsvSource.from_file(path)
+    return source.open(), source
+
+
 def _date_options(dates: pd.Series, name: str) -> dict[str, Any]:
     # Find how to read a CSV file's dates: ISO dates (e.g. 2001-02-28, or 2001 for a
     # year), or other dates (e.g. 28/02/2001) in whichever order of day and month
@@ -487,6 +493,19 @@ def _data_name(paths: Sequence[Path]) -> str:
     return f"{names[0]} and {len(names) - 1} more"
 
 
+# Starts opening climate data in the background to use them in the app, given a
+# function opening them (and giving where they came from), their name, and a function to
+# call with the error, or None, once the app uses the data or refuses them.
+OpenData = Callable[
+    [
+        Callable[[], tuple[xr.Dataset, ClimateSource]],
+        str,
+        Callable[[Exception | None], None],
+    ],
+    None,
+]
+
+
 class LocalFiles(param.Parameterized):
     """Build the local app's dialog for opening NetCDF files where they are saved."""
 
@@ -494,15 +513,7 @@ class LocalFiles(param.Parameterized):
 
     def __init__(
         self,
-        on_open: Callable[
-            [
-                Callable[[], xr.Dataset],
-                str,
-                ClimateSource,
-                Callable[[Exception | None], None],
-            ],
-            None,
-        ],
+        on_open: OpenData,
         *,
         busy: Any = False,
         **params: Any,
@@ -625,20 +636,22 @@ class LocalFiles(param.Parameterized):
         self._open([Path(text).expanduser().absolute()])
 
     def _open(self, paths: list[Path]) -> None:
-        # Check the chosen files, then hand them to the app to open in the background.
+        # Check the chosen files, then hand them to the app to open in the background,
+        # where a CSV file's dates are also read.
         try:
             if any(path.suffix.lower() == _CSV_SUFFIX for path in paths):
                 if len(paths) > 1:
                     raise ValueError("Open a CSV file on its own.")
-                csv = CsvSource.from_file(paths[0])
                 self._set_status("Opening the file...", "info")
-                self._on_open(csv.open, paths[0].name, csv, self._opened)
+                self._on_open(partial(_open_csv, paths[0]), paths[0].name, self._opened)
             else:
                 files = _netcdf_files(paths)
                 source = NetcdfSource(tuple(str(file) for file in files))
                 self._set_status("Opening the files...", "info")
                 self._on_open(
-                    partial(open_netcdf, files), _data_name(paths), source, self._opened
+                    lambda: (open_netcdf(files), source),
+                    _data_name(paths),
+                    self._opened,
                 )
         except (OSError, ValueError) as exc:
             self._set_status(str(exc), "warning")

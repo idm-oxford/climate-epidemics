@@ -1,5 +1,6 @@
 """Unit tests for the _plotting module of the app subpackage."""
 
+import asyncio
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -20,7 +21,6 @@ import climepi  # noqa
 import climepi.app._plotting as app_plotting
 from climepi.app._background import SessionTask
 from climepi.app._code import Format, Variable
-from climepi.app._components import format_point
 from climepi.testing.fixtures import generate_dataset
 
 dask.config.set(scheduler="synchronous")  # enforce synchronous scheduler
@@ -67,11 +67,12 @@ def unrasterized_maps():
 
 
 def _settings(**overrides):
-    # Plot settings, with defaults for a yearly time series at a named location.
+    # Plot settings, with defaults for a yearly time series at a named location (within
+    # the grid of generate_dataset, which covers longitudes near 0).
     return {
         "plot_type": "time series",
         "data_var": "temperature",
-        "location_string": "SCG",
+        "location_string": "Lords",
         "location_selection": "all",
         "temporal_scope": "yearly",
         "year_range": (2000, 2005),
@@ -141,6 +142,32 @@ def _plot(ds, display=None, **settings):
     plotter = app_plotting._Plotter(ds, _settings(**settings))
     output = app_plotting._get_view_func(plotter, _display(**(display or {})))
     return plotter, output
+
+
+@pytest.mark.parametrize("plot_type", ["time series", "variance decomposition"])
+def test_plot_dates_missing_from_standard_calendar(plot_type):
+    """
+    Test plots over time of data with dates that the standard calendar lacks.
+
+    Daily data in a 360-day calendar (with 29 February 2001 and 30 February) are
+    refused with a suggestion, rather than failing once drawn, and their monthly
+    averages are plotted.
+    """
+    time = xr.date_range(
+        "2001-01-01", periods=720, freq="D", calendar="360_day", use_cftime=True
+    )
+    ds = xr.Dataset(
+        {"temperature": (("time", "realization"), np.ones((720, 3)))},
+        coords={"time": time, "realization": [0, 1, 2]},
+    )
+    # As in data opened from a file, which xcdat reads the calendar from.
+    ds.time.encoding.update(calendar="360_day", units="days since 2001-01-01")
+    with pytest.raises(ValueError, match="in a 360_day calendar, have dates"):
+        _plot(ds, plot_type=plot_type, temporal_scope="daily", year_range=(2001, 2002))
+    _, output = _plot(
+        ds, plot_type=plot_type, temporal_scope="monthly", year_range=(2001, 2002)
+    )
+    pn.Row(output.view).get_root()
 
 
 def _shown(output):
@@ -255,7 +282,7 @@ class TestPlotter:
         plotter.prepare()
         assert [step.code() for step in plotter.steps] == [
             '[["temperature", "lat_bnds", "lon_bnds", "time_bnds"]]',
-            '.climepi.sel_geo("SCG", lon=151.2247, lat=-33.8915)',
+            '.climepi.sel_geo("Lords", lon=-0.1728, lat=51.5294)',
             '.sel(time=slice("2000", "2000"))',
             ".sel(realization=1)",
             ".climepi.yearly_average(drop_incomplete=True)",
@@ -263,7 +290,7 @@ class TestPlotter:
         ]
         expected = (
             ds[["temperature", "lat_bnds", "lon_bnds", "time_bnds"]]
-            .climepi.sel_geo("SCG", lon=151.2247, lat=-33.8915)
+            .climepi.sel_geo("Lords", lon=-0.1728, lat=51.5294)
             .sel(time="2000", realization=1)
             .climepi.yearly_average()
         )
@@ -371,7 +398,8 @@ class TestPlotter:
             generate_dataset(frequency="monthly"), year_range=(2000, 2001)
         )
         assert output.view[1].object == (
-            "Location found: SCG<br>Left out 2001, which the data do not fully cover."
+            "Location found: Lords<br>Grid cell plotted: 88.75° N, 0.00° E<br>"
+            "Left out 2001, which the data do not fully cover."
         )
         # Data covering no whole month or year are explained.
         days = generate_dataset(frequency="daily").isel(lat=[0], lon=[0])
@@ -500,11 +528,43 @@ class TestPlotter:
             _plot(ds, plot_type="map")
 
     def test_render_shows_address(self):
-        """Test that the address found for a typed location is shown."""
+        """Test that the address found, and the grid cell plotted, are shown."""
         _, output = _plot(generate_dataset(), year_range=(2000, 2002))
-        assert output.view[1].object == "Location found: SCG"
+        assert output.view[1].object == (
+            "Location found: Lords<br>Grid cell plotted: 88.75° N, 0.00° E"
+        )
         _, output = _plot(generate_dataset().isel(lat=[0], lon=[0]))
         assert not output.view.select(pn.pane.HTML)
+
+    @pytest.mark.parametrize(
+        "south,place,inside",
+        [
+            (50, "Lords", True),
+            (50, "SCG", False),  # outside the latitudes
+            (-30, "Gabba", False),  # inside the latitudes, outside the longitudes
+        ],
+    )
+    def test_place_outside_grid(self, south, place, inside):
+        """
+        Test that a place outside the area of the data is refused.
+
+        On a regional grid (with longitudes near 0, from 0 to 360), the nearest cell to
+        a place outside it would be at the grid's edge.
+        """
+        ds = generate_dataset()
+        ds = ds.assign_coords(
+            lat=np.arange(south, south + 4), lon=[0, 1.875, 356.25, 358.125]
+        ).drop_vars("lat_bnds")
+        if inside:
+            _, output = _plot(ds, location_string=place)
+            assert output.view[1].object == (
+                "Location found: Lords<br>Grid cell plotted: 52.00° N, 0.00° E"
+            )
+        else:
+            with pytest.raises(
+                ValueError, match=f"place found \\({place}\\) is outside"
+            ):
+                _plot(ds, location_string=place)
 
     @pytest.mark.parametrize("frequency", ["daily", "yearly"])
     def test_time_series_with_one_timestamp(self, frequency):
@@ -520,6 +580,37 @@ class TestPlotter:
         assert plot_options["xlim"][0] < plot_options["xlim"][1]
         assert plot_options["ylim"] == (0, None)
         _check_code(ds, plotter, output)
+
+    @pytest.mark.parametrize("scenarios,legend", [(2, True), (12, False)])
+    def test_time_series_with_one_timestamp_ensemble(self, scenarios, legend):
+        """
+        Test a single timestamp of an ensemble, with realizations pooled.
+
+        Each realization is a point, with a color for each scenario plotted separately
+        (and a legend if there are few), rather than a realization chosen with a widget.
+        """
+        ds = _yearly({"scenario": scenarios, "realization": 3}).climepi.sel_geo("SCG")
+        plotter, output = _plot(
+            ds,
+            location_string="",
+            year_range=(2000, 2000),
+            scenario_mode=SEPARATE,
+        )
+        plot = _shown(output)
+        assert isinstance(plot, hv.NdOverlay) and len(plot) == scenarios
+        assert all(
+            isinstance(points, hv.Scatter) and len(points) == 3 for points in plot
+        )
+        assert plot.opts.get("plot").kwargs.get("show_legend", True) == legend
+        assert not output.view.select(pn.widgets.Widget)
+        _check_code(ds, plotter, output)
+        # With nothing plotted separately, the realizations are points of one color.
+        plotter, output = _plot(
+            ds.isel(scenario=0), location_string="", year_range=(2000, 2000)
+        )
+        plot = _shown(output)
+        assert isinstance(plot, hv.Scatter) and len(plot) == 3
+        _check_code(ds.isel(scenario=0), plotter, output)
 
     @pytest.mark.parametrize(
         "extra_dims,settings,labels",
@@ -852,11 +943,9 @@ class TestPlotter:
         ds = generate_dataset(random=False).isel(lat=[0], lon=[0])
         _, output = _plot(ds, year_range=(2000, 2002))
         assert output.record.recipe.post[0].kwargs["title"] == "90.00° S, 0.00° E"
-        point = ds.climepi.sel_geo("SCG").assign_coords(location="Point")
+        point = ds.climepi.sel_geo("SCG").assign_coords(location="51.75° N, 1.25° W")
         _, output = _plot(point, location_string="", year_range=(2000, 2002))
-        assert output.record.recipe.post[0].kwargs["title"] == format_point(
-            point.lat.item(), point.lon.item()
-        )
+        assert output.record.recipe.post[0].kwargs["title"] == "51.75° N, 1.25° W"
         with pytest.raises(ValueError, match="y-axis minimum below the maximum"):
             _plot(point, display={"y_min": 2, "y_max": 1}, location_string="")
 
@@ -969,6 +1058,20 @@ class TestPlotController:
         assert len(plot_controller.view) == 0
         assert plot_controller.plot_record is None
         assert plot_controller.colormap == app_plotting._AUTOMATIC
+
+    @pytest.mark.parametrize("single,maps", [("lat", True), ("lon", False)])
+    def test_maps_of_single_rows(self, single, maps):
+        """
+        Test that maps are offered for a grid with a single latitude, and not longitude.
+
+        HoloViews cannot draw a grid with a single longitude.
+        """
+        ds = generate_dataset(data_var="temperature").isel({single: [1]})
+        plot_controller = app_plotting._PlotController(ds)
+        assert ("map" in plot_controller.param.plot_type.objects) == maps
+        if maps:
+            plot_controller.param.trigger("plot_initiator")
+            assert plot_controller.plot_status == "Plot generated"
 
     @pytest.mark.parametrize(
         "temporal,spatial,dims",
@@ -1156,7 +1259,12 @@ class TestPlotController:
         assert kwargs["clim"] == (-1, 2)
 
     def test_data_download(self):
-        """Test downloading the data of the plot shown, as CSV or NetCDF for maps."""
+        """
+        Test downloading the data of the plot shown, as CSV or NetCDF for maps.
+
+        The file is saved on a worker thread, and a download started as the plot is
+        replaced gets the data of the plot that was shown.
+        """
         ds = _yearly({"realization": 2}).climepi.sel_geo("SCG")
         plot_controller = app_plotting._PlotController(ds)
         assert not plot_controller.data_download.visible
@@ -1164,8 +1272,11 @@ class TestPlotController:
         download = plot_controller.data_download
         assert download.visible
         assert download.filename == "climepi_plot_data.csv"
-        table = pd.read_csv(download.callback(), index_col=["realization", "time"])
         data = plot_controller._plotter._ds
+        plot_controller._clear_view()  # as when the plot is generated again
+        table = pd.read_csv(
+            asyncio.run(download.callback()), index_col=["realization", "time"]
+        )
         assert "time_bnds" not in table
         npt.assert_allclose(
             table["temperature"].to_numpy(),
@@ -1176,7 +1287,8 @@ class TestPlotController:
         assert not download.visible
         plot_controller.param.trigger("plot_initiator")
         assert download.filename == "climepi_plot_data.nc"
-        with xr.open_dataset(download.callback(), engine="h5netcdf") as saved:
+        file = asyncio.run(download.callback())
+        with xr.open_dataset(file, engine="h5netcdf") as saved:
             xrt.assert_allclose(
                 saved.temperature, plot_controller._plotter._ds.temperature
             )

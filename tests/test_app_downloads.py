@@ -81,6 +81,28 @@ def test_open_dataset_failure_releases_files():
     assert not path.exists()
 
 
+def test_open_dataset_keeps_files_retired_meanwhile():
+    """
+    Test that files retired while they are opened are kept until the data are closed.
+
+    The app opens retrieved data on a worker thread, while the dialog may retire them.
+    """
+    result = _retrieved()
+    directory = Path(result.paths[0].parent)
+    open_netcdf = downloads.open_netcdf
+
+    def retire_then_open(paths, on_close=None):
+        result.retire()
+        return open_netcdf(paths, on_close=on_close)
+
+    with patch.object(downloads, "open_netcdf", side_effect=retire_then_open):
+        dataset = result.open_dataset()
+    assert directory.exists()
+    assert dataset.temperature.values.tolist() == [0.0, 1.0]
+    dataset.close()
+    assert not directory.exists()
+
+
 def test_export_moves_files_and_keeps_them(tmp_path):
     """
     Test the export method of the RetrievedData class.

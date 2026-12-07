@@ -54,8 +54,14 @@ class RetrievedData:
 
     def open_dataset(self) -> xr.Dataset:
         """Open the files lazily, keeping them until the dataset is closed."""
-        dataset = open_netcdf(self.paths, on_close=self.release)
+        # Count the dataset before opening the files, which may run on a worker thread,
+        # so that they are kept if they are retired meanwhile.
         self._update(users=1)
+        try:
+            dataset = open_netcdf(self.paths, on_close=self.release)
+        except BaseException:
+            self.release()
+            raise
         subset = self.source.subset
         order = {
             "scenario": subset.get("scenarios"),
