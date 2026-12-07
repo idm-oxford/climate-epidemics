@@ -14,10 +14,33 @@ parser.add_argument(
     "scheduler, a Dask local cluster must be started from a separate terminal by "
     "running ``python -m climepi.app.cluster`` before starting the app.",
 )
+parser.add_argument(
+    "--local-files",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Let app users open NetCDF and CSV files on this computer, and save "
+    "retrieved data to its folders (on unless --no-local-files is given).",
+)
+parser.add_argument(
+    "--climate-download",
+    action=argparse.BooleanOptionalAction,
+    default=True,
+    help="Let app users retrieve climate data online (on unless "
+    "--no-climate-download is given).",
+)
+parser.add_argument(
+    "--password",
+    action="store_true",
+    default=False,
+    help="Ask for a password, made at random and shown when the app starts. Use this "
+    "on a shared computer, where other users could otherwise open the app and your "
+    "files.",
+)
 
 args = parser.parse_args()
 run_app(
     dask_distributed=args.dask_distributed,
-    enable_climate_download=True,
-    enable_local_files=True,
+    enable_climate_download=args.climate_download,
+    enable_local_files=args.local_files,
+    password=args.password,
 )

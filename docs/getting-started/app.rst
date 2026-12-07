@@ -12,12 +12,13 @@ locally is contained in the ``app`` subpackage:
 
     app.run_app(enable_climate_download=True, enable_local_files=True)
 
-With ``enable_local_files``, app users can open files from any folder on the computer
-running the app, so the app only accepts connections from that computer (it listens on
-``localhost``, unless another ``address`` is passed to :func:`~climepi.app.run_app`).
-Other people signed in to that computer can still connect, and open your files with your
-permissions, so do not enable it on a shared computer such as an HPC login node. The
-command-line launcher below always enables it.
+With ``enable_local_files``, app users can open NetCDF and CSV files that you can read
+on the computer running the app, and save data to folders that you can write, so the app
+only accepts connections from that computer (it listens on ``localhost``, unless another
+``address`` is passed to :func:`~climepi.app.run_app`). Other people signed in to that
+computer can still connect, so on a shared computer, such as an HPC login node, also pass
+``password=True``. The app then asks for a password, made at random each time it starts
+and shown in its output.
 
 The app lists example datasets and models by short names, given by the ``"name"``
 entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
@@ -32,6 +33,10 @@ application can also be run from the command line:
 .. code-block:: console
 
     (<ENV_NAME>) $ python -m climepi.app
+
+This enables retrieval and local files; add ``--no-climate-download`` or
+``--no-local-files`` to turn them off, or ``--password`` to ask for a password on a
+shared computer.
 
 In the local app, select **Retrieve online data** to request data from any source
 supported by :func:`~climepi.climdata.get_climate_data`. Choose the frequency, years

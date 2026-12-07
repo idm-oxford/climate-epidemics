@@ -1,6 +1,7 @@
 """Unit tests for the _server module of the app subpackage."""
 
 import re
+import runpy
 import signal
 import socket
 import sys
@@ -380,15 +381,92 @@ def test_run_app_removed_options_default(mock_serve):
     ],
 )
 @patch("climepi.app._server.pn.serve", autospec=True)
-def test_run_app_address(mock_serve, options, address):
+def test_run_app_address(mock_serve, options, address, capsys):
     """
     Test the address the app listens on.
 
-    With local files, the app listens on localhost only, unless an address is given.
+    With local files, the app listens on localhost only, unless an address is given,
+    and suggests a password for shared computers.
     """
     server = app_server.run_app(start=False, **options)
     assert mock_serve.call_args.kwargs.get("address") == address
+    out = capsys.readouterr().out
+    assert ("Local files are enabled" in out) == bool(options)
+    assert ("On a shared computer, run the app with a password" in out) == bool(options)
     server.stop()
+
+
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_password(mock_serve, capsys):
+    """
+    Test the password option of run_app.
+
+    A new password and cookie secret are made each time the app starts, and the
+    password is shown, unless the caller chooses one.
+    """
+    passwords = []
+    for _ in range(2):
+        server = app_server.run_app(start=False, enable_local_files=True, password=True)
+        kwargs = mock_serve.call_args.kwargs
+        assert len(kwargs["basic_auth"]) >= 12 and len(kwargs["cookie_secret"]) >= 32
+        passwords.append(kwargs["basic_auth"])
+        out = capsys.readouterr().out
+        assert f"any user name and the password {kwargs['basic_auth']}\n" in out
+        assert "Local files are enabled" in out and "On a shared computer" not in out
+        server.stop()
+    assert passwords[0] != passwords[1]
+
+    server = app_server.run_app(start=False, password=True, basic_auth="chosen")
+    assert mock_serve.call_args.kwargs["basic_auth"] == "chosen"
+    assert "cookie_secret" not in mock_serve.call_args.kwargs
+    assert "password" not in capsys.readouterr().out
+    server.stop()
+
+
+def test_run_app_password_login(port, page, capsys):
+    """Test that the app opens only with the password shown when it starts."""
+    with _run_threaded_app(page, port=port, password=True):
+        _wait_for_server_startup(port)
+        password = re.search(r"the password (\S+)", capsys.readouterr().out).group(1)
+        page.goto(f"http://localhost:{port}/climepi_app")
+        for attempt in ("wrong", password):
+            page.get_by_label("Username").fill("anyone")
+            page.get_by_label("Password").fill(attempt)
+            page.get_by_role("button", name="Log in").click()
+            if attempt == "wrong":
+                expect(page.get_by_text("Invalid username or password")).to_be_visible()
+        expect(page.get_by_role("button", name="Load data")).to_be_visible()
+
+
+@pytest.mark.parametrize(
+    "argv,options",
+    [
+        ([], (False, True, True, False)),
+        (
+            [
+                "--dask-distributed",
+                "--no-climate-download",
+                "--no-local-files",
+                "--password",
+            ],
+            (True, False, False, True),
+        ),
+    ],
+)
+@patch("climepi.app._server.run_app", autospec=True)
+def test_main(mock_run_app, argv, options):
+    """
+    Test the command-line launcher.
+
+    Retrieval and local files are enabled unless turned off, and no password is asked
+    for unless requested.
+    """
+    with patch.object(sys, "argv", ["climepi.app", *argv]):
+        runpy.run_module("climepi.app", run_name="__main__")
+    names = ("dask_distributed", "enable_climate_download", "enable_local_files")
+    mock_run_app.assert_called_once_with(
+        **dict(zip((*names, "password"), options, strict=True))
+    )
 
 
 def test_cleanup_session_failure(capsys):

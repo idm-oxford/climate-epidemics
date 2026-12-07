@@ -2,6 +2,7 @@
 
 import logging
 import os
+import secrets
 import signal
 import sys
 import traceback
@@ -28,6 +29,7 @@ def run_app(
     dask_distributed: bool = False,
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
+    password: bool = False,
     enable_custom_clim_dataset: bool | None = None,
     custom_clim_data_dir: str | os.PathLike | None = None,
     **kwargs: Any,
@@ -63,16 +65,22 @@ def run_app(
         temporary folder or (if ``enable_local_files`` is also ``True``) a folder on the
         machine running the app, to which data in the temporary folder can also be
         exported. Intended for local use. The command-line launcher enables this option
-        automatically.
+        unless ``--no-climate-download`` is given.
     enable_local_files: bool
         Enable opening NetCDF files, or CSV time series, saved on the machine running
         the app as climate data, and saving retrieved data to its folders. App users can
-        browse that machine's folders, so only enable this when running the app for
-        yourself. Unless an ``address`` is passed (see :func:`panel.serve()`), the app
-        then listens on ``localhost`` only, so that only that machine can open it.
-        Other users of a shared machine (e.g. an HPC login node) can still open it,
-        with your permissions to files, so do not enable this there. The command-line
-        launcher enables this option automatically.
+        then open any such file that you can read, and save data to any folder that you
+        can write, so only enable this when running the app for yourself. Unless an
+        ``address`` is passed (see :func:`panel.serve()`), the app then listens on
+        ``localhost`` only, so that only that machine can open it. Other users of a
+        shared machine (e.g. an HPC login node) can still open it, so also pass
+        ``password=True`` there. The command-line launcher enables this option unless
+        ``--no-local-files`` is given.
+    password: bool
+        Ask for a password before opening the app, made at random each time the app
+        starts and shown in its output. Use this on a shared machine with
+        ``enable_local_files`` or ``enable_climate_download``. Default is ``False``. To
+        choose the password, pass ``basic_auth`` instead (see :func:`panel.serve()`).
     enable_custom_clim_dataset: bool, optional
         No longer supported, and an error is raised if it is True. It allowed loading
         NetCDF files from one directory; use ``enable_local_files``, which lets app
@@ -100,8 +108,26 @@ def run_app(
         # App users can open any file on this computer, so serve the app to this
         # computer only, unless told otherwise.
         kwargs.setdefault("address", "localhost")
+    generated_password = None
+    if password and "basic_auth" not in kwargs:
+        # A new password and cookie secret each time, so that only people shown this
+        # run's output can sign in.
+        generated_password = kwargs["basic_auth"] = secrets.token_urlsafe(9)
+        kwargs.setdefault("cookie_secret", secrets.token_urlsafe(32))
     logger = get_logger(name="setup")
     logger.info("Setting up the app")
+    if enable_local_files:
+        logger.info(
+            "Local files are enabled: app users can open NetCDF and CSV files that you "
+            "can read, and save data to folders that you can write"
+        )
+        if "basic_auth" not in kwargs and "oauth_provider" not in kwargs:
+            logger.info(
+                "On a shared computer, run the app with a password (password=True, or "
+                "--password on the command line)"
+            )
+    if generated_password is not None:
+        logger.info(f"Sign in with any user name and the password {generated_password}")
     _quiet_known_messages()
 
     _setup_dask(dask_distributed=dask_distributed)
