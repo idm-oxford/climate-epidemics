@@ -122,17 +122,39 @@ def test_dialog_command_macos(folders):
 
 
 @pytest.mark.parametrize(
-    "folders,dialog_class", [(False, "OpenFileDialog"), (True, "FolderBrowserDialog")]
+    "folders,pwsh,dialog_class,selection",
+    [
+        (False, "pwsh.exe", "OpenFileDialog", "FileNames"),
+        (True, "pwsh.exe", "FolderBrowserDialog", "SelectedPath"),
+        (True, None, "FolderBrowserDialog", "SelectedPath"),
+    ],
 )
-def test_dialog_command_windows(folders, dialog_class):
+def test_dialog_command_windows(folders, pwsh, dialog_class, selection):
     """Test the PowerShell dialog that lists chosen paths on Windows."""
-    with patch.object(local_files.sys, "platform", "win32"):
+    with (
+        patch.object(local_files.sys, "platform", "win32"),
+        patch.object(local_files.shutil, "which", return_value=pwsh),
+    ):
         command = local_files._dialog_command(folders)
-    assert command[:4] == ["powershell", "-NoProfile", "-STA", "-EncodedCommand"]
+    expected_shell = pwsh if folders and pwsh else "powershell"
+    assert command[:4] == [expected_shell, "-NoProfile", "-STA", "-EncodedCommand"]
     script = base64.b64decode(command[4]).decode("utf-16-le")
     assert "[Text.Encoding]::UTF8" in script
     assert f"System.Windows.Forms.{dialog_class}" in script
-    assert "ShowDialog($owner)" in script
+    assert "ShowInTaskbar = $true" in script
+    assert script.index("$owner.Show()") < script.index("ShowDialog($owner)")
+    assert f"$dialog.{selection}" in script
+    assert "$owner.Dispose()" in script
+
+
+@pytest.mark.parametrize(
+    "platform,expected",
+    [("win32", "climepi file picker on the Windows taskbar"), ("darwin", "behind")],
+)
+def test_dialog_prompt(platform, expected):
+    """Test that the prompt points to the taskbar entry on Windows only."""
+    with patch.object(local_files.sys, "platform", platform):
+        assert expected in local_files._dialog_prompt()
 
 
 def test_dialog_command_linux():
@@ -161,6 +183,7 @@ def test_choose_paths():
     """Test that the paths printed by the file dialog are returned."""
     with patch.object(local_files.subprocess, "run", autospec=True) as mock_run:
         mock_run.return_value.stdout = "/data/a.nc\n/my data/b.nc\n\n"
+        mock_run.return_value.returncode = 0
         paths = local_files.choose_paths(True)
     assert paths == [Path("/data/a.nc"), Path("/my data/b.nc")]
     mock_run.assert_called_once_with(
@@ -172,6 +195,20 @@ def test_choose_paths():
     )
 
 
+def test_windows_picker_cancellation_and_failure():
+    """Test that canceling returns no paths and a failed picker raises an error."""
+    with (
+        patch.object(local_files.sys, "platform", "win32"),
+        patch.object(local_files.subprocess, "run", autospec=True) as mock_run,
+    ):
+        mock_run.return_value.stdout = ""
+        mock_run.return_value.returncode = 0
+        assert local_files.choose_paths(False) == []
+        mock_run.return_value.returncode = 1
+        with pytest.raises(OSError, match="Windows file dialog exited with code 1"):
+            local_files.choose_paths(False)
+
+
 def test_folder_field_choose(tmp_path):
     """Test choosing a folder in the system's dialog, or explaining if none shows."""
     field = local_files.FolderField(label="Folder")
@@ -179,17 +216,19 @@ def test_folder_field_choose(tmp_path):
 
     def choose(folders):
         # Only one folder dialog is shown at a time.
-        during.append((folders, field._button.disabled))
+        during.append((folders, field._button.disabled, field._message.visible))
         return [tmp_path]
 
     with patch.object(local_files, "choose_paths", side_effect=choose):
         _run_async(field._choose())
-    assert during == [(True, True)]
+    assert during == [(True, True, True)]
     assert not field._button.disabled
+    assert not field._message.visible
     assert field.value == field._input.value == str(tmp_path)
     with patch.object(local_files, "choose_paths", return_value=[]):
         _run_async(field._choose())
     assert field.value == str(tmp_path)
+    assert not field._message.visible
     field.disabled = True
     assert field._input.disabled
     with patch.object(local_files, "choose_paths", side_effect=FileNotFoundError):

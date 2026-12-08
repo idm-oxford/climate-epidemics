@@ -71,7 +71,9 @@ selection later.
 
 Select **Open local files** to open your own NetCDF files, such as data saved earlier
 with **Retrieve online data**. **Choose files** and **Choose folder** show your computer's
-file dialog, or you can enter the path of a file or folder instead. A folder contributes
+file dialog, or you can enter the path of a file or folder instead. On Windows, if the
+dialog opens behind the browser, select **climepi file picker** on the taskbar (with
+PowerShell 7 installed, the folder dialog has the Explorer style). A folder contributes
 the NetCDF files directly inside it, and several files are combined into one dataset by
 their coordinates, for example one file per variable or period. The data need a time
 coordinate, and latitude and longitude coordinates (named ``lat`` and ``lon``, with at

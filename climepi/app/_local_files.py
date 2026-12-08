@@ -44,11 +44,18 @@ _CSV_VARIABLES = {
 _LOCAL_NOTE = "The data are read from the files on the computer that ran the app."
 _FILES_TITLE = "Choose NetCDF files, or a CSV file"
 _FOLDERS_TITLE = "Choose folders of NetCDF files"
-# Windows dialogs are created in PowerShell, kept in front of the browser.
+# Show a taskbar entry for the dialog even if Windows keeps the browser active.
 _WINDOWS_DIALOG_START = """
+$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
-$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+$owner = New-Object System.Windows.Forms.Form -Property @{
+    Text = 'climepi file picker'
+    ShowInTaskbar = $true
+    TopMost = $true
+    Opacity = 0
+    StartPosition = 'CenterScreen'
+}
 """
 _WINDOWS_FILES_DIALOG = f"""
 $dialog = New-Object System.Windows.Forms.OpenFileDialog -Property @{{
@@ -56,13 +63,21 @@ $dialog = New-Object System.Windows.Forms.OpenFileDialog -Property @{{
     Title = '{_FILES_TITLE}'
     Filter = 'Climate data (*.nc, *.nc4, *.csv)|*.nc;*.nc4;*.csv|All files (*.*)|*.*'
 }}
-if ($dialog.ShowDialog($owner) -eq 'OK') {{ $dialog.FileNames }}
 """
 _WINDOWS_FOLDER_DIALOG = """
 $dialog = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{
     Description = 'Choose a folder of NetCDF files'
 }
-if ($dialog.ShowDialog($owner) -eq 'OK') { $dialog.SelectedPath }
+"""
+_WINDOWS_DIALOG_SHOW = """
+try {
+    $owner.Show()
+    $owner.Activate()
+    if ($dialog.ShowDialog($owner) -eq 'OK') { $dialog.%s }
+} finally {
+    $dialog.Dispose()
+    $owner.Dispose()
+}
 """
 
 
@@ -345,11 +360,13 @@ def _dialog_command(folders: bool) -> list[str]:
         ]
         return ["osascript", *(arg for line in script for arg in ("-e", line))]
     if sys.platform == "win32":
-        script = _WINDOWS_DIALOG_START + (
-            _WINDOWS_FOLDER_DIALOG if folders else _WINDOWS_FILES_DIALOG
-        )
+        # PowerShell 7 uses the Explorer-style folder picker on modern .NET.
+        shell = shutil.which("pwsh") if folders else None
+        dialog = _WINDOWS_FOLDER_DIALOG if folders else _WINDOWS_FILES_DIALOG
+        selected = "SelectedPath" if folders else "FileNames"
+        script = _WINDOWS_DIALOG_START + dialog + (_WINDOWS_DIALOG_SHOW % selected)
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        return ["powershell", "-NoProfile", "-STA", "-EncodedCommand", encoded]
+        return [shell or "powershell", "-NoProfile", "-STA", "-EncodedCommand", encoded]
     command = [
         shutil.which("zenity") or "zenity",
         "--file-selection",
@@ -379,6 +396,11 @@ def choose_paths(folders: bool) -> list[Path]:
     -------
     list of pathlib.Path
         The paths chosen (none if the dialog was canceled).
+
+    Raises
+    ------
+    OSError
+        If the dialog cannot be shown.
     """
     result = subprocess.run(
         _dialog_command(folders),
@@ -387,7 +409,21 @@ def choose_paths(folders: bool) -> list[Path]:
         errors="replace",
         check=False,
     )
+    # Canceling exits with an error code on macOS and Linux, but not on Windows,
+    # where an error code means that PowerShell could not show the dialog.
+    if sys.platform == "win32" and result.returncode:
+        raise OSError(f"The Windows file dialog exited with code {result.returncode}.")
     return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def _dialog_prompt() -> str:
+    # Point to the taskbar entry if the browser stays in front of the dialog.
+    if sys.platform == "win32":
+        return (
+            "Choose in the file dialog. If it opens behind the browser, select "
+            "climepi file picker on the Windows taskbar."
+        )
+    return "Choose in the file dialog, which may open behind this window."
 
 
 class FolderField(CompositeWidget):
@@ -436,6 +472,7 @@ class FolderField(CompositeWidget):
     async def _choose(self, _event: Any = None) -> None:
         # Fill in a folder chosen in the system's dialog, showing one dialog at a time.
         self._button.disabled = True
+        self._message.param.update(object=_dialog_prompt(), visible=True)
         try:
             folders = await asyncio.to_thread(choose_paths, True)
         except OSError:
@@ -447,6 +484,7 @@ class FolderField(CompositeWidget):
             return
         finally:
             self._button.disabled = self.disabled
+        self._message.visible = False
         if folders:
             self.value = str(folders[0])
 
@@ -650,9 +688,7 @@ class LocalFiles(param.Parameterized):
         # The dialog belongs to the app's process, which runs on this computer, so
         # it gives the files' paths where a browser would give only their contents.
         self.choosing = True
-        self._set_status(
-            "Choose in the file dialog, which may open behind this window.", "info"
-        )
+        self._set_status(_dialog_prompt(), "info")
         try:
             paths = await asyncio.to_thread(choose_paths, folders)
         except OSError:
