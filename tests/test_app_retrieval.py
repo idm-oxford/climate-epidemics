@@ -580,6 +580,8 @@ def test_save_to_folder_needs_local_files():
     dialog = retrieval.ClimateDownload(lambda *_: None)
     assert not dialog._save_to.visible
     assert dialog._save_to.value == "temporary"
+    assert dialog._folder is None
+    assert not dialog._folder_fields.objects
     assert dialog._export is None
     intro = dialog.modal[0][1].object
     assert intro.endswith(

@@ -1,26 +1,18 @@
 """Unit tests for opening climate data files saved on the app's machine."""
 
 import re
-import asyncio
-import base64
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import numpy.testing as npt
+import panel as pn
 import pytest
 import xarray as xr
 import xarray.testing as xrt
 
 from climepi.app import _local_files as local_files
 from climepi.testing.fixtures import generate_dataset
-
-
-def _run_async(coroutine):
-    # Playwright keeps its own loop running in the main thread.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, coroutine).result()
 
 
 @pytest.fixture
@@ -104,105 +96,70 @@ def test_open_netcdf_failure_closes_files(tmp_path):
     path.unlink()  # possible on Windows only once the file is closed
 
 
-@pytest.mark.parametrize("folders", [False, True])
-def test_dialog_command_macos(folders):
-    """Test the AppleScript dialog that lists chosen paths on macOS."""
-    with patch.object(local_files.sys, "platform", "darwin"):
-        command = local_files._dialog_command(folders)
-    assert command[0] == "osascript"
-    assert command[1::2] == ["-e"] * (len(command) // 2)
-    script = command[2::2]
-    assert script[0] == "activate"
-    assert script[1].startswith(
-        "set chosen to choose folder" if folders else "set chosen to choose file"
-    )
-    assert script[1].endswith("with multiple selections allowed")
-    assert ('of type {"nc", "nc4", "csv"}' in script[1]) is not folders
-    assert script[-1] == "return chosenPaths"
-
-
-@pytest.mark.parametrize(
-    "folders,dialog_class", [(False, "OpenFileDialog"), (True, "FolderBrowserDialog")]
-)
-def test_dialog_command_windows(folders, dialog_class):
-    """Test the PowerShell dialog that lists chosen paths on Windows."""
-    with patch.object(local_files.sys, "platform", "win32"):
-        command = local_files._dialog_command(folders)
-    assert command[:4] == ["powershell", "-NoProfile", "-STA", "-EncodedCommand"]
-    script = base64.b64decode(command[4]).decode("utf-16-le")
-    assert "[Text.Encoding]::UTF8" in script
-    assert f"System.Windows.Forms.{dialog_class}" in script
-    assert "ShowDialog($owner)" in script
-
-
-def test_dialog_command_linux():
-    """Test the zenity dialog that lists chosen paths on other systems."""
-    with (
-        patch.object(local_files.sys, "platform", "linux"),
-        patch.object(local_files.shutil, "which", return_value="/usr/bin/zenity"),
-    ):
-        files = local_files._dialog_command(False)
-        folders = local_files._dialog_command(True)
-    with (
-        patch.object(local_files.sys, "platform", "linux"),
-        patch.object(local_files.shutil, "which", return_value=None),
-    ):
-        missing = local_files._dialog_command(False)
-    start = ["/usr/bin/zenity", "--file-selection", "--multiple", "--separator=\n"]
-    assert files[:4] == start
-    assert "--file-filter=Climate data | *.nc *.nc4 *.csv" in files
-    assert "--directory" not in files
-    assert folders[:4] == start
-    assert "--directory" in folders
-    assert missing[0] == "zenity"
-
-
-def test_choose_paths():
-    """Test that the paths printed by the file dialog are returned."""
-    with patch.object(local_files.subprocess, "run", autospec=True) as mock_run:
-        mock_run.return_value.stdout = "/data/a.nc\n/my data/b.nc\n\n"
-        paths = local_files.choose_paths(True)
-    assert paths == [Path("/data/a.nc"), Path("/my data/b.nc")]
-    mock_run.assert_called_once_with(
-        local_files._dialog_command(True),
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-
-
 def test_folder_field_choose(tmp_path):
-    """Test choosing a folder in the system's dialog, or explaining if none shows."""
+    """Browse to a folder, fill in its path, and honor a busy parent form."""
     field = local_files.FolderField(label="Folder")
-    during = []
-
-    def choose(folders):
-        # Only one folder dialog is shown at a time.
-        during.append((folders, field._button.disabled))
-        return [tmp_path]
-
-    with patch.object(local_files, "choose_paths", side_effect=choose):
-        _run_async(field._choose())
-    assert during == [(True, True)]
-    assert not field._button.disabled
-    assert field.value == field._input.value == str(tmp_path)
-    with patch.object(local_files, "choose_paths", return_value=[]):
-        _run_async(field._choose())
-    assert field.value == str(tmp_path)
+    browser = field._browser
+    browser._start = tmp_path
+    assert not browser.view.visible
+    assert browser._selector is None
+    browser.show()
+    assert browser._selector.directory == str(tmp_path)
+    assert (
+        browser._selector.only_files
+    )  # folders can be entered without selecting files
+    assert not browser._confirm.disabled
     field.disabled = True
-    assert field._input.disabled
-    with patch.object(local_files, "choose_paths", side_effect=FileNotFoundError):
-        _run_async(field._choose())
-    # A locked field stays locked.
-    assert field._button.disabled
-    assert field._message.visible
-    assert field._message.object.startswith("The app could not show a folder dialog")
+    assert field._input.disabled and field._button.disabled
+    assert browser._selector.disabled and browser._confirm.disabled
+    browser._choose()
+    assert not field.value
     field.disabled = False
-    assert not field._input.disabled and not field._button.disabled
-    field._input.value = "elsewhere"
-    assert field.value == "elsewhere"
-    assert not field._message.visible
+    browser._choose()
+    assert field.value == field._input.value == str(tmp_path)
+    assert not browser.view.visible
+
+
+def test_path_browser_switches_drives(tmp_path):
+    """Create a new root-scoped selector when switching drives."""
+    with (
+        patch.object(local_files.sys, "platform", "win32"),
+        patch.object(
+            local_files.os, "listdrives", return_value=[str(tmp_path)], create=True
+        ),
+    ):
+        browser = local_files._PathBrowser(lambda _: None)
+    assert browser._drive.visible
+    with patch.object(browser, "_list_directory") as list_directory:
+        browser._drive.value = str(tmp_path)
+    list_directory.assert_called_once_with(tmp_path)
+
+
+def test_path_browser_classic_selector(tmp_path, monkeypatch):
+    """Use the classic widget when Material UI's FileSelector is unavailable."""
+    monkeypatch.setattr(pn, "ui", object(), raising=False)
+    browser = local_files._PathBrowser(lambda _: None)
+    browser._start = tmp_path
+    browser.show()
+    assert isinstance(browser._selector, pn.widgets.FileSelector)
+
+
+def test_path_browser_unavailable_directory(tmp_path):
+    """Offer path entry when the selector cannot open a location."""
+    browser = local_files._PathBrowser(lambda _: None)
+    browser._start = tmp_path
+    with patch.object(pn.ui, "FileSelector", side_effect=OSError):
+        browser.show()
+    assert browser._selector is None
+    assert browser._message.visible
+    assert (
+        browser._message.value == "Could not open this location. Enter a path instead."
+    )
+    assert browser._confirm.disabled
+    browser._choose()
+    browser.show()
+    assert browser._selector is not None
+    assert not browser._message.visible
 
 
 def test_folder_field_path(tmp_path, monkeypatch):
@@ -269,20 +226,14 @@ def test_data_name(paths, expected):
 
 
 def test_local_files_choose_folder(dialog, folder):
-    """Test that a folder chosen in the file dialog is opened where it is."""
+    """Open a folder selected in Panel where it is saved."""
     path, ds = folder
-    during = []
-
-    def choose(folders):
-        during.append((folders, dialog.choosing, dialog._choose_files_button.disabled))
-        return [path]
-
     dialog.modal.show()
-    with patch.object(local_files, "choose_paths", side_effect=choose):
-        _run_async(dialog._choose_folders())
-    assert during == [(True, True, True)]
-    assert not dialog.choosing
-    assert not dialog._choose_files_button.disabled
+    dialog._browser._start = path.parent
+    dialog._browser.show()
+    dialog._browser._selector.value = [str(path)]
+    dialog._browser._choose()
+    assert not dialog._browser.view.visible
     assert not dialog.modal.open
     assert dialog._status.value == ""
     [(dataset, name, source)] = dialog.received
@@ -299,32 +250,24 @@ def test_local_files_choose_folder(dialog, folder):
 
 
 def test_local_files_choose_files(dialog, folder):
-    """Test that files chosen in the file dialog are opened, or nothing if none."""
+    """Open selected files and clear the selection if the browser is dismissed."""
     path, _ds = folder
-    files = [path / "temperature.nc", path / "precipitation.nc"]
-    with patch.object(local_files, "choose_paths", return_value=[]) as mock_choose:
-        _run_async(dialog._choose_files())
-    mock_choose.assert_called_once_with(False)
-    assert dialog._status.value == ""
+    files = [str(path / "temperature.nc"), str(path / "precipitation.nc")]
+    browser = dialog._browser
+    browser._start = path
+    browser.show()
+    assert browser._confirm.disabled
+    browser._choose()
     assert not dialog.received
-
-    with patch.object(local_files, "choose_paths", return_value=files):
-        _run_async(dialog._choose_files())
+    browser._selector.value = files
+    browser.hide()
+    assert not browser._selector.value
+    browser.show()
+    browser._selector.value = files
+    assert not browser._confirm.disabled
+    browser._choose()
     [(_dataset, name, _source)] = dialog.received
     assert name == "temperature.nc and precipitation.nc"
-
-
-def test_local_files_no_dialog(dialog):
-    """Test that the dialog suggests entering a path if no file dialog shows."""
-    with patch.object(
-        local_files, "choose_paths", side_effect=FileNotFoundError("zenity")
-    ):
-        _run_async(dialog._choose_files())
-    assert not dialog.choosing
-    assert dialog._status.value == (
-        "The app could not show a file dialog on this computer. Enter a path instead."
-    )
-    assert dialog._status.tone == "warning"
 
 
 def test_local_files_typed_path(dialog, folder, monkeypatch):

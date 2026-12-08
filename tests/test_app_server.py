@@ -556,23 +556,25 @@ def test_open_local_files(port, page, tmp_path):
     ds[["precipitation", *bounds]].to_netcdf(folder / "precipitation.nc")
     (folder / "README.txt").write_text("Not climate data")
     with (
-        # The system's file dialog cannot be driven from the browser.
-        patch(
-            "climepi.app._local_files.choose_paths", return_value=[folder]
-        ) as mock_choose_paths,
+        patch("climepi.app._local_files.Path.home", return_value=tmp_path),
         _run_threaded_app(page, port=port, enable_local_files=True),
     ):
         _wait_for_server_startup(port)
         page.goto(f"http://localhost:{port}/climepi_app")
         page.get_by_role("button", name="Open local files").click()
-        page.get_by_role("button", name="Choose folder").click()
+        page.get_by_role("button", name="Browse files and folders").click()
+        page.get_by_role("dialog").get_by_role("checkbox").check()
+        page.get_by_role("button", name="Open selected data").click()
         expect(
             page.get_by_role("status").filter(has_text="Data loaded: london")
         ).to_be_visible()
-        mock_choose_paths.assert_called_once_with(True)
-        expect(page.get_by_label("Climate data option")).to_have_value("Local: london")
-        expect(page.get_by_role("button", name="Choose folder")).to_be_hidden()
+        climate_option = page.get_by_role("combobox", name="Climate data option")
+        expect(climate_option).to_be_visible()
+        expect(
+            page.get_by_role("button", name="Browse files and folders")
+        ).to_be_hidden()
         controller = next(iter(pn.state.cache["controllers"].values()))
+        assert controller.clim_data_option == "Local: london"
         assert set(controller._ds_clim.data_vars) >= {"temperature", "precipitation"}
     assert sorted(path.name for path in folder.iterdir()) == [
         "README.txt",

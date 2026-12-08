@@ -1,18 +1,14 @@
 """Opening climate data files saved on the machine running a local app session."""
 
-import asyncio
-import base64
 import contextlib
 import os
-import shutil
-import subprocess
 import sys
 import warnings
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import pandas as pd
 import panel as pn
@@ -22,13 +18,17 @@ from panel.widgets.base import CompositeWidget
 
 from climepi.app._code import Call, Expression, assignment, literal_code
 from climepi.app._components import (
-    CONTROL_HELP,
     LOCKED_FIELD_CSS,
     MODAL_CSS,
     StatusMessage,
 )
 from climepi.app._notebook import ClimateSource
 from climepi.climdata._utils import _drop_string_width_encodings
+
+if TYPE_CHECKING:
+    from panel_material_ui.widgets.file_selector import (
+        FileSelector as MaterialFileSelector,
+    )
 
 # How NetCDF classic and NetCDF-4 (HDF5) files begin.
 _NETCDF_SIGNATURES = (b"CDF", b"\x89HDF\r\n\x1a\n")
@@ -42,28 +42,6 @@ _CSV_VARIABLES = {
     "precipitation": {"long_name": "Precipitation", "units": "mm/day"},
 }
 _LOCAL_NOTE = "The data are read from the files on the computer that ran the app."
-_FILES_TITLE = "Choose NetCDF files, or a CSV file"
-_FOLDERS_TITLE = "Choose folders of NetCDF files"
-# Windows dialogs are created in PowerShell, kept in front of the browser.
-_WINDOWS_DIALOG_START = """
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
-Add-Type -AssemblyName System.Windows.Forms
-$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
-"""
-_WINDOWS_FILES_DIALOG = f"""
-$dialog = New-Object System.Windows.Forms.OpenFileDialog -Property @{{
-    Multiselect = $true
-    Title = '{_FILES_TITLE}'
-    Filter = 'Climate data (*.nc, *.nc4, *.csv)|*.nc;*.nc4;*.csv|All files (*.*)|*.*'
-}}
-if ($dialog.ShowDialog($owner) -eq 'OK') {{ $dialog.FileNames }}
-"""
-_WINDOWS_FOLDER_DIALOG = """
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{
-    Description = 'Choose a folder of NetCDF files'
-}
-if ($dialog.ShowDialog($owner) -eq 'OK') { $dialog.SelectedPath }
-"""
 
 
 def open_netcdf(
@@ -324,74 +302,129 @@ def _date_readings(dates: pd.Series) -> list[tuple[dict[str, Any], pd.Series]]:
     return readings
 
 
-def _dialog_command(folders: bool) -> list[str]:
-    # Return a command showing the system's dialog for choosing files or folders,
-    # which prints each chosen path on its own line.
-    if sys.platform == "darwin":
-        choose = (
-            f'choose folder with prompt "{_FOLDERS_TITLE}"'
-            if folders
-            else f'choose file with prompt "{_FILES_TITLE}" '
-            'of type {"nc", "nc4", "csv"}'
+type _FileSelector = pn.widgets.FileSelector | MaterialFileSelector
+
+
+class _PathBrowser:
+    """Choose existing paths on the computer running the local app."""
+
+    def __init__(
+        self, on_choose: Callable[[list[Path]], None], *, folders_only: bool = False
+    ) -> None:
+        self._on_choose = on_choose
+        self._folders_only = folders_only
+        self._start = Path.home()
+        roots = os.listdrives() if sys.platform == "win32" else []
+        roots = sorted(set(roots) | {self._start.anchor})
+        self._drive = pn.widgets.Select(
+            label="Drive",
+            options=roots,
+            value=self._start.anchor,
+            visible=len(roots) > 1,
         )
-        script = [
-            "activate",
-            f"set chosen to {choose} with multiple selections allowed",
-            'set chosenPaths to ""',
-            "repeat with chosenItem in chosen",
-            "set chosenPaths to chosenPaths & POSIX path of chosenItem & linefeed",
-            "end repeat",
-            "return chosenPaths",
-        ]
-        return ["osascript", *(arg for line in script for arg in ("-e", line))]
-    if sys.platform == "win32":
-        script = _WINDOWS_DIALOG_START + (
-            _WINDOWS_FOLDER_DIALOG if folders else _WINDOWS_FILES_DIALOG
+        self._drive.param.watch(self._switch_drive, "value")
+        self._selector: _FileSelector | None = None
+        self._listing = pn.Column(margin=0, sizing_mode="stretch_width")
+        self._message = StatusMessage(visible=False, sizing_mode="stretch_width")
+        self._confirm = pn.widgets.Button(
+            label="Use this folder" if folders_only else "Open selected data",
+            color="primary",
+            disabled=True,
+            on_click=self._choose,
         )
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        return ["powershell", "-NoProfile", "-STA", "-EncodedCommand", encoded]
-    command = [
-        shutil.which("zenity") or "zenity",
-        "--file-selection",
-        "--multiple",
-        "--separator=\n",
-    ]
-    if folders:
-        return [*command, "--directory", f"--title={_FOLDERS_TITLE}"]
-    return [
-        *command,
-        f"--title={_FILES_TITLE}",
-        "--file-filter=Climate data | *.nc *.nc4 *.csv",
-        "--file-filter=All files | *",
-    ]
+        cancel = pn.widgets.Button(
+            label="Hide browser", variant="outline", on_click=lambda _: self.hide()
+        )
+        self.view = pn.Column(
+            self._drive,
+            self._listing,
+            self._message,
+            pn.Row(self._confirm, cancel),
+            visible=False,
+            sizing_mode="stretch_width",
+        )
 
+    def show(self) -> None:
+        """Show the browser and read its initial directory on demand."""
+        self.view.visible = True
+        if self._selector is None:
+            drive = self._drive.value
+            directory = self._start if drive == self._start.anchor else Path(drive)
+            self._list_directory(directory)
 
-def choose_paths(folders: bool) -> list[Path]:
-    """
-    Show the system's dialog for choosing files or folders, and wait for a choice.
+    def hide(self) -> None:
+        """Hide the browser and clear the selection."""
+        self.view.visible = False
+        if self._selector is not None:
+            self._selector.value = []
 
-    Parameters
-    ----------
-    folders : bool
-        Whether to choose folders rather than files.
+    def set_disabled(self, disabled: bool) -> None:
+        """Lock the picker while its parent operation is busy."""
+        self._drive.disabled = disabled
+        if self._selector is not None:
+            self._selector.disabled = disabled
+        self._update_confirmation()
 
-    Returns
-    -------
-    list of pathlib.Path
-        The paths chosen (none if the dialog was canceled).
-    """
-    result = subprocess.run(
-        _dialog_command(folders),
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+    def _switch_drive(self, event: param.parameterized.Event) -> None:
+        # Start in the selected drive's root because a widget is scoped to one root.
+        self._list_directory(Path(event.new))
+
+    def _list_directory(self, directory: Path) -> None:
+        # Panel 1.9 has the classic selector. Later versions offer a Material UI.
+        factory: type[_FileSelector]
+        try:
+            factory = pn.ui.FileSelector
+        except (AttributeError, ImportError):
+            factory = pn.widgets.FileSelector
+        try:
+            selector = factory(
+                directory=directory,
+                root_directory=directory.anchor,
+                label="Browse folders" if self._folders_only else "Browse data",
+                file_pattern="" if self._folders_only else "*",
+                only_files=self._folders_only,
+                disabled=self._drive.disabled,
+                sizing_mode="stretch_width",
+            )
+        except (OSError, ValueError):
+            self._selector = None
+            self._listing.clear()
+            self._message.param.update(
+                value="Could not open this location. Enter a path instead.",
+                tone="warning",
+                visible=True,
+            )
+        else:
+            self._selector = selector
+            selector.param.watch(self._update_confirmation, "value")
+            self._listing[:] = [selector]
+            self._message.visible = False
+        self._update_confirmation()
+
+    def _update_confirmation(self, _event: Any = None) -> None:
+        # Folder destinations use the directory shown; data need a selection.
+        selector = self._selector
+        self._confirm.disabled = (
+            self._drive.disabled
+            or selector is None
+            or (not self._folders_only and not selector.value)
+        )
+
+    def _choose(self, _event: Any = None) -> None:
+        # Pass the selected paths to the existing local-file or destination control.
+        selector = self._selector
+        if selector is None or self._confirm.disabled:
+            return
+        if self._folders_only:
+            paths = [Path(selector.directory)]
+        else:
+            paths = [Path(path) for path in cast(list[str], selector.value)]
+        self.hide()
+        self._on_choose(paths)
 
 
 class FolderField(CompositeWidget):
-    """Enter a folder's path on this computer, or choose it in the system's dialog."""
+    """Enter a folder path or browse folders on this computer."""
 
     value = param.String(default="", doc="The path entered.")
 
@@ -407,48 +440,30 @@ class FolderField(CompositeWidget):
             stylesheets=[LOCKED_FIELD_CSS],
         )
         self._input.link(self, value="value", bidirectional=True)
+        self._browser = _PathBrowser(self._choose_folder, folders_only=True)
         self._button = pn.widgets.Button(
-            label="Choose folder",
+            label="Browse folders",
             icon="folder",
             color="primary",
             variant="outline",
             align="end",
-            on_click=self._choose,
-        )
-        self._message = pn.pane.Markdown(
-            "", visible=False, margin=(0, 5), styles=CONTROL_HELP
+            on_click=lambda _: self._browser.show(),
         )
         self._composite[:] = [
             pn.Row(self._input, self._button, margin=0, sizing_mode="stretch_width"),
-            self._message,
+            self._browser.view,
         ]
+        self._update_disabled()
 
     @param.depends("disabled", watch=True)
     def _update_disabled(self) -> None:
-        # Disable the path and the button together.
+        # Disable the path, button and any open picker together.
         self._input.disabled = self._button.disabled = self.disabled
+        self._browser.set_disabled(self.disabled)
 
-    @param.depends("value", watch=True)
-    def _clear_message(self) -> None:
-        # A message about the dialog is out of date once a path is entered.
-        self._message.visible = False
-
-    async def _choose(self, _event: Any = None) -> None:
-        # Fill in a folder chosen in the system's dialog, showing one dialog at a time.
-        self._button.disabled = True
-        try:
-            folders = await asyncio.to_thread(choose_paths, True)
-        except OSError:
-            self._message.param.update(
-                object="The app could not show a folder dialog on this computer. "
-                "Enter a path instead.",
-                visible=True,
-            )
-            return
-        finally:
-            self._button.disabled = self.disabled
-        if folders:
-            self.value = str(folders[0])
+    def _choose_folder(self, folders: list[Path]) -> None:
+        # A folder picker confirms the directory currently being browsed.
+        self.value = str(folders[0])
 
     def path(self) -> Path:
         """
@@ -552,8 +567,6 @@ OpenData = Callable[
 class LocalFiles(param.Parameterized):
     """Build the local app's dialog for opening NetCDF files where they are saved."""
 
-    choosing = param.Boolean(default=False, doc="Whether a file dialog is open.")
-
     def __init__(
         self,
         on_open: OpenData,
@@ -563,27 +576,20 @@ class LocalFiles(param.Parameterized):
     ) -> None:
         super().__init__(**params)
         self._on_open = on_open
-        unavailable = pn.bind(
-            lambda busy, choosing: busy or choosing, busy, self.param.choosing
-        )
-        self._choose_files_button = pn.widgets.Button(
-            label="Choose files",
-            icon="file",
+        self._browser = _PathBrowser(self._open)
+        self._browse_button = pn.widgets.Button(
+            label="Browse files and folders",
+            icon="folder-open",
             color="primary",
             variant="outline",
             margin=(5, 5, 5, 10),
-            disabled=unavailable,
-            on_click=self._choose_files,
+            disabled=busy,
+            on_click=lambda _: self._browser.show(),
         )
-        self._choose_folder_button = pn.widgets.Button(
-            label="Choose folder",
-            icon="folder",
-            color="primary",
-            variant="outline",
-            margin=5,
-            disabled=unavailable,
-            on_click=self._choose_folders,
+        self._browse_button.param.watch(
+            lambda event: self._browser.set_disabled(event.new), "disabled"
         )
+        self._browser.set_disabled(self._browse_button.disabled)
         self._path = pn.widgets.TextInput(
             placeholder="Or enter the path of a file or folder",
             sizing_mode="stretch_width",
@@ -593,7 +599,7 @@ class LocalFiles(param.Parameterized):
             label="Open",
             color="primary",
             variant="outline",
-            disabled=unavailable,
+            disabled=busy,
             on_click=self._open_typed,
         )
         self._status = StatusMessage(
@@ -616,9 +622,8 @@ class LocalFiles(param.Parameterized):
                 "The app reads the files where they are, so nothing is copied or "
                 "changed. Files saved with **Retrieve online data** can be opened here."
             ),
-            pn.FlexBox(
-                self._choose_files_button, self._choose_folder_button, gap="0.75rem"
-            ),
+            self._browse_button,
+            self._browser.view,
             pn.Row(self._path, self._open_path, sizing_mode="stretch_width"),
             self._status,
             sizing_mode="stretch_width",
@@ -637,37 +642,6 @@ class LocalFiles(param.Parameterized):
     def _set_status(self, message: str, tone: str) -> None:
         # Show a message in the dialog, in a tone given by its kind.
         self._status.param.update(value=message, tone=tone)
-
-    async def _choose_files(self, _event: Any = None) -> None:
-        # Open NetCDF files chosen in the system's file dialog.
-        await self._choose(folders=False)
-
-    async def _choose_folders(self, _event: Any = None) -> None:
-        # Open the NetCDF files in folders chosen in the system's file dialog.
-        await self._choose(folders=True)
-
-    async def _choose(self, *, folders: bool) -> None:
-        # The dialog belongs to the app's process, which runs on this computer, so
-        # it gives the files' paths where a browser would give only their contents.
-        self.choosing = True
-        self._set_status(
-            "Choose in the file dialog, which may open behind this window.", "info"
-        )
-        try:
-            paths = await asyncio.to_thread(choose_paths, folders)
-        except OSError:
-            self._set_status(
-                "The app could not show a file dialog on this computer. Enter a "
-                "path instead.",
-                "warning",
-            )
-            return
-        finally:
-            self.choosing = False
-        if paths:
-            self._open(paths)
-        else:
-            self._set_status("", "neutral")
 
     def _open_typed(self, _event: Any = None) -> None:
         # Open the file or folder at the path entered, as copied from a file manager.
@@ -703,4 +677,5 @@ class LocalFiles(param.Parameterized):
             self._set_status(f"Could not open the data: {error}", "warning")
             return
         self._set_status("", "neutral")
+        self._browser.hide()
         self.modal.hide()

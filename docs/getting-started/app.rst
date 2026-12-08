@@ -57,8 +57,9 @@ downloaded from the app (see below) opens them rather than retrieving them again
 Retrieving a selection whose files are already saved in the chosen folder opens them
 without retrieving them again, and the app asks before saving files in a folder that
 holds other files. To keep data retrieved to the temporary folder, select **Export
-data**, enter or choose a folder, and select **Move data to folder**. The files are
-moved there, and the app and the notebook then use them there. The app does not replace
+data**, enter a path or use **Browse folders** and **Use this folder**, and select
+**Move data to folder**. The app moves the files there, and the notebook opens them
+from that folder. The app does not replace
 files of the same names: choose another folder, or move those files first. If the app
 runs without ``enable_local_files``, it keeps retrieved data for the session only, and
 the notebook retrieves them again. Selections larger than 2 GB from LENS2, ARISE-SAI
@@ -70,9 +71,11 @@ app links to the ISIMIP job so that you can check its progress and retrieve the 
 selection later.
 
 Select **Open local files** to open your own NetCDF files, such as data saved earlier
-with **Retrieve online data**. **Choose files** and **Choose folder** show your computer's
-file dialog, or you can enter the path of a file or folder instead. A folder contributes
-the NetCDF files directly inside it, and several files are combined into one dataset by
+with **Retrieve online data**. Select **Browse files and folders** to browse the
+computer running the app, select files or folders, and choose **Open selected data**.
+On Windows, use **Drive** to switch disks. You can also enter a path directly.
+A folder contributes the NetCDF files directly inside it, and several files are
+combined into one dataset by
 their coordinates, for example one file per variable or period. The data need a time
 coordinate, and latitude and longitude coordinates (named ``lat`` and ``lon``, with at
 least two values each) for maps.

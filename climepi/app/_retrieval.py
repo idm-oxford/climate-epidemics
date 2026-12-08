@@ -462,18 +462,24 @@ class ClimateDownload:
             visible=allow_folders,
             sizing_mode="stretch_width",
         )
-        self._folder = FolderField(label="Folder", sizing_mode="stretch_width")
-        self._folder_fields = pn.Column(
-            self._folder,
-            pn.pane.Markdown(
-                "Files already saved in the folder for the same selection are opened "
-                "rather than retrieved again.",
-                margin=(0, 5),
-                styles=CONTROL_HELP,
-            ),
-            margin=0,
-            sizing_mode="stretch_width",
+        self._folder = (
+            FolderField(label="Folder", sizing_mode="stretch_width")
+            if allow_folders
+            else None
         )
+        self._folder_fields = pn.Column(margin=0, sizing_mode="stretch_width")
+        if self._folder is not None:
+            self._folder_fields.extend(
+                [
+                    self._folder,
+                    pn.pane.Markdown(
+                        "Files already saved in the folder for the same selection "
+                        "are opened rather than retrieved again.",
+                        margin=(0, 5),
+                        styles=CONTROL_HELP,
+                    ),
+                ]
+            )
         self._point_fields = _row(self._latitude, self._longitude)
         self._place_fields = pn.Column(
             self._place,
@@ -515,7 +521,7 @@ class ClimateDownload:
             self._south,
             self._north,
             self._save_to,
-            self._folder,
+            *((self._folder,) if self._folder is not None else ()),
         )
         self._source_info = pn.pane.Markdown(
             margin=(0, 5), styles=CONTROL_HELP, sizing_mode="stretch_width"
@@ -704,7 +710,9 @@ class ClimateDownload:
 
     def _update_save_to(self, *_events: param.parameterized.Event) -> None:
         # Show the folder fields when saving to a folder.
-        self._folder_fields.visible = self._save_to.value == "folder"
+        self._folder_fields.visible = (
+            self._folder is not None and self._save_to.value == "folder"
+        )
 
     def _update_geometry(self, *_events: param.parameterized.Event) -> None:
         # Show the fields for the kind of area selected.
@@ -780,7 +788,11 @@ class ClimateDownload:
                 subset["locations"] = [place]
         # The folder is checked in the background, as slow drives would otherwise hold
         # up every session.
-        folder = self._folder.path() if self._save_to.value == "folder" else None
+        folder = (
+            self._folder.path()
+            if self._folder is not None and self._save_to.value == "folder"
+            else None
+        )
         return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
     def _set_status(self, message: str, kind: str) -> None:

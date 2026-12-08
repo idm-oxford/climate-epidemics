@@ -310,9 +310,9 @@ class TestController:
             climate_section.index(controller.local_files.button)
         )
         # Files cannot be chosen while another operation uses the data.
-        assert not controller.local_files._choose_files_button.disabled
+        assert not controller.local_files._browse_button.disabled
         controller._task.busy = True
-        assert controller.local_files._choose_files_button.disabled
+        assert controller.local_files._browse_button.disabled
         controller._task.busy = False
         controller.close()
 
