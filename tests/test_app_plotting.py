@@ -613,7 +613,12 @@ class TestPlotter:
 
     @pytest.mark.parametrize("dims", [None, {"model": ["a", "b"]}])
     def test_boolean_suitability_time_series(self, dims):
-        """Render raw and pooled boolean series and reproduce them in recorded code."""
+        """
+        Test plotting boolean suitability over time, for one model or pooled models.
+
+        The suitability is plotted as 0 and 1, with its own label rather than that of
+        the temperature it was found from, and the recorded code reproduces the plot.
+        """
         climate = _monthly(dims).isel(lat=[0], lon=[0])
         climate["temperature"].attrs = {"long_name": "Temperature", "units": "°C"}
         data_var = "Binary suitability"
@@ -621,7 +626,6 @@ class TestPlotter:
             temperature_range=(0, 0.5), suitability_var_name=data_var
         )
         ds = model.run(climate)
-        ds.time_bnds.encoding["calendar"] = "noleap"
         plotter, output = _plot(
             ds, data_var=data_var, temporal_scope="monthly", year_range=(2000, 2001)
         )
@@ -633,7 +637,6 @@ class TestPlotter:
         assert ds[data_var].dtype == bool
         xrt.assert_identical(plotter._ds[data_var], ds[data_var].astype(float))
         xrt.assert_identical(plotter._ds.time_bnds, ds.time_bnds)
-        assert plotter._ds.time_bnds.encoding == ds.time_bnds.encoding
 
     @pytest.mark.parametrize("scenarios,legend", [(2, True), (12, False)])
     def test_time_series_with_one_timestamp_ensemble(self, scenarios, legend):

@@ -187,7 +187,8 @@ class SuitabilityModel(EpiModel):
             da_suitability = self._run_main_temp_precip_table(ds_clim)
         ds_epi = xr.Dataset(attrs=ds_clim.attrs)
         ds_epi[suitability_var_name] = da_suitability
-        # Range comparisons can inherit temperature attributes from xarray.
+        # Set the attributes afresh, as comparing temperatures with a range can keep
+        # the temperature's attributes (e.g. its units).
         table_attrs = (
             self.suitability_table[suitability_var_name].attrs
             if self.suitability_table is not None

@@ -177,7 +177,8 @@ class Call:
         Whether to call the method. If False, the attribute at the path is taken
         instead (e.g. "time.dt.year"), without arguments. Default is True.
     item : str, optional
-        Key to index on the receiver before following the method path.
+        Key of an item to take from the object first (e.g. a data variable of a
+        dataset), written as indexing before the method path.
     """
 
     method: str
