@@ -176,6 +176,9 @@ class Call:
     call : bool, optional
         Whether to call the method. If False, the attribute at the path is taken
         instead (e.g. "time.dt.year"), without arguments. Default is True.
+    item : str, optional
+        Key of an item to take from the object first (e.g. a data variable of a
+        dataset), written as indexing before the method path.
     """
 
     method: str
@@ -183,6 +186,7 @@ class Call:
     kwargs: Mapping[str, Any] = field(default_factory=dict)
     display_kwargs: Mapping[str, Any] = field(default_factory=dict)
     call: bool = True
+    item: str | None = None
 
     def __post_init__(self) -> None:
         # Store arguments as code-compatible values, and fail early for others.
@@ -193,7 +197,7 @@ class Call:
 
     def apply(self, obj: Any) -> Any:
         """Call the method on an object, and return the result."""
-        method = obj
+        method = obj if self.item is None else obj[self.item]
         for name in self.method.split("."):
             method = getattr(method, name)
         if not self.call:
@@ -214,6 +218,7 @@ class Call:
             _bind(dict(self.kwargs), values),
             self.display_kwargs,
             self.call,
+            self.item,
         )
 
     def code(self, receiver: str = "") -> str:
@@ -230,12 +235,17 @@ class Call:
         str
             Code for the call, e.g. ``.sel(time=slice("2000", "2010"))``.
         """
+        index = self._index_code()
         if not self.call:
-            return f".{self.method}"
+            return f"{index}.{self.method}"
         arguments = self._arguments(receiver)
         if self.method == "__getitem__":
-            return "[" + ", ".join(arguments) + "]"
-        return f".{self.method}(" + ", ".join(arguments) + ")"
+            return f"{index}[" + ", ".join(arguments) + "]"
+        return f"{index}.{self.method}(" + ", ".join(arguments) + ")"
+
+    def _index_code(self) -> str:
+        # Write the optional indexing before the method path.
+        return "" if self.item is None else f"[{literal_code(self.item)}]"
 
     def _arguments(self, receiver: str) -> list[str]:
         # Code for each argument, positional then keyword.
@@ -257,6 +267,7 @@ def _statement(
     if len(line) <= _LINE_LENGTH or not arguments or calls[-1].method == "__getitem__":
         return line
     head = receiver + "".join(call.code(receiver) for call in calls[:-1])
+    head += calls[-1]._index_code()
     body = "".join(f"{indent}{_INDENT}{argument},\n" for argument in arguments)
     return f"{indent}{target} {operator} {head}.{calls[-1].method}(\n{body}{indent})"
 

@@ -325,6 +325,12 @@ class _Plotter:
         self._select_years()
         for dim in _ENSEMBLE_DIMS:
             self._select_values(dim)
+        if self._ds[data_var].dtype == bool:
+            # Plot booleans (e.g. whether each day is suitable) as 0 and 1, since plot
+            # ranges, interpolated quantiles and differences need numbers.
+            self._call(
+                "assign", {data_var: Call("astype", ("float64",), item=data_var)}
+            )
         self._average_in_time()
         if self.plot_type != "map":
             _check_standard_dates(self._ds.time)
