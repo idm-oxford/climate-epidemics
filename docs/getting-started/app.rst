@@ -76,6 +76,10 @@ the NetCDF files directly inside it, and several files are combined into one dat
 their coordinates, for example one file per variable or period. The data need a time
 coordinate, and latitude and longitude coordinates (named ``lat`` and ``lon``, with at
 least two values each) for maps.
+
+On Windows, select **climepi file picker** on the taskbar if the dialog opens behind
+the browser. The folder picker uses the Explorer style when PowerShell 7 is on the PATH.
+
 Running a model needs a ``temperature`` variable in °C (and ``precipitation`` in mm/day
 for models that use it). Other names and units, such as ``tas`` in K, are not yet
 converted (see `issue #87 <https://github.com/idm-oxford/climate-epidemics/issues/87>`_).
