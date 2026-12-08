@@ -15,10 +15,12 @@ import panel as pn
 import pytest
 import xarray as xr
 import xarray.testing as xrt
+from bokeh.models import LinearAxis
 from geopy.location import Location
 
 import climepi  # noqa
 import climepi.app._plotting as app_plotting
+from climepi import epimod
 from climepi.app._background import SessionTask
 from climepi.app._code import Format, Variable
 from climepi.testing.fixtures import generate_dataset
@@ -338,12 +340,14 @@ class TestPlotter:
         with pytest.raises(ValueError, match="Enter a location"):
             plotter.prepare()
 
-    @pytest.mark.parametrize("frequency", ["yearly", "monthly"])
-    def test_difference_between_years(self, frequency):
+    @pytest.mark.parametrize(
+        "frequency,dtype", [("yearly", float), ("monthly", float), ("yearly", bool)]
+    )
+    def test_difference_between_years(self, frequency, dtype):
         """Test mapping the difference between two years, averaging if needed."""
         dims = {"realization": 3}
         ds = (
-            generate_dataset(extra_dims=dims)
+            generate_dataset(extra_dims=dims, dtype=dtype)
             if frequency == "yearly"
             else _monthly(dims)
         )
@@ -354,14 +358,13 @@ class TestPlotter:
             year_range=(2000, 2001),
         )
         yearly = ds.climepi.yearly_average() if frequency == "monthly" else ds
-        expected = yearly.sel(time="2001").squeeze("time", drop=True) - yearly.sel(
-            time="2000"
-        ).squeeze("time", drop=True)
+        temperature = yearly.temperature.astype(float)
+        expected = temperature.sel(time="2001").squeeze(
+            "time", drop=True
+        ) - temperature.sel(time="2000").squeeze("time", drop=True)
         npt.assert_allclose(
             plotter._ds.temperature,
-            expected.temperature.mean("realization").transpose(
-                *plotter._ds.temperature.dims
-            ),
+            expected.mean("realization").transpose(*plotter._ds.temperature.dims),
         )
         methods = [step.method for step in plotter.steps]
         assert ("climepi.yearly_average" in methods) == (frequency == "monthly")
@@ -607,6 +610,30 @@ class TestPlotter:
         assert plot_options["xlim"][0] < plot_options["xlim"][1]
         assert plot_options["ylim"] == (0, None)
         _check_code(ds, plotter, output)
+
+    @pytest.mark.parametrize("dims", [None, {"model": ["a", "b"]}])
+    def test_boolean_suitability_time_series(self, dims):
+        """Render raw and pooled boolean series and reproduce them in recorded code."""
+        climate = _monthly(dims).isel(lat=[0], lon=[0])
+        climate["temperature"].attrs = {"long_name": "Temperature", "units": "°C"}
+        data_var = "Binary suitability"
+        model = epimod.SuitabilityModel(
+            temperature_range=(0, 0.5), suitability_var_name=data_var
+        )
+        ds = model.run(climate)
+        ds.time_bnds.encoding["calendar"] = "noleap"
+        plotter, output = _plot(
+            ds, data_var=data_var, temporal_scope="monthly", year_range=(2000, 2001)
+        )
+        _check_code(ds, plotter, output)
+        root = output.view.get_root()
+        assert "Suitability" in {
+            axis.axis_label for axis in root.select({"type": LinearAxis})
+        }
+        assert ds[data_var].dtype == bool
+        xrt.assert_identical(plotter._ds[data_var], ds[data_var].astype(float))
+        xrt.assert_identical(plotter._ds.time_bnds, ds.time_bnds)
+        assert plotter._ds.time_bnds.encoding == ds.time_bnds.encoding
 
     @pytest.mark.parametrize("scenarios,legend", [(2, True), (12, False)])
     def test_time_series_with_one_timestamp_ensemble(self, scenarios, legend):

@@ -325,6 +325,11 @@ class _Plotter:
         self._select_years()
         for dim in _ENSEMBLE_DIMS:
             self._select_values(dim)
+        if self._ds[data_var].dtype == bool:
+            # Plot ranges, interpolated quantiles and differences need numeric data.
+            self._call(
+                "assign", {data_var: Call("astype", ("float64",), item=data_var)}
+            )
         self._average_in_time()
         if self.plot_type != "map":
             _check_standard_dates(self._ds.time)
