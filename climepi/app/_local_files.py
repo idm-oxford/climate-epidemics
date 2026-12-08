@@ -396,6 +396,11 @@ def choose_paths(folders: bool) -> list[Path]:
     -------
     list of pathlib.Path
         The paths chosen (none if the dialog was canceled).
+
+    Raises
+    ------
+    OSError
+        If the dialog cannot be shown.
     """
     result = subprocess.run(
         _dialog_command(folders),
@@ -404,6 +409,8 @@ def choose_paths(folders: bool) -> list[Path]:
         errors="replace",
         check=False,
     )
+    # Canceling exits with an error code on macOS and Linux, but not on Windows,
+    # where an error code means that PowerShell could not show the dialog.
     if sys.platform == "win32" and result.returncode:
         raise OSError(f"The Windows file dialog exited with code {result.returncode}.")
     return [Path(line) for line in result.stdout.splitlines() if line.strip()]

@@ -136,7 +136,6 @@ def test_dialog_command_windows(folders, pwsh, dialog_class, selection):
         patch.object(local_files.shutil, "which", return_value=pwsh),
     ):
         command = local_files._dialog_command(folders)
-        assert "climepi file picker" in local_files._dialog_prompt()
     expected_shell = pwsh if folders and pwsh else "powershell"
     assert command[:4] == [expected_shell, "-NoProfile", "-STA", "-EncodedCommand"]
     script = base64.b64decode(command[4]).decode("utf-16-le")
@@ -146,6 +145,16 @@ def test_dialog_command_windows(folders, pwsh, dialog_class, selection):
     assert script.index("$owner.Show()") < script.index("ShowDialog($owner)")
     assert f"$dialog.{selection}" in script
     assert "$owner.Dispose()" in script
+
+
+@pytest.mark.parametrize(
+    "platform,expected",
+    [("win32", "climepi file picker on the Windows taskbar"), ("darwin", "behind")],
+)
+def test_dialog_prompt(platform, expected):
+    """Test that the prompt points to the taskbar entry on Windows only."""
+    with patch.object(local_files.sys, "platform", platform):
+        assert expected in local_files._dialog_prompt()
 
 
 def test_dialog_command_linux():
