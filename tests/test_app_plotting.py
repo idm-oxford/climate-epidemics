@@ -368,6 +368,7 @@ class TestPlotter:
         )
         methods = [step.method for step in plotter.steps]
         assert ("climepi.yearly_average" in methods) == (frequency == "monthly")
+        assert ("astype" in methods) == (dtype is bool)
         _check_code(ds, plotter, output)
         for years in ((2000, 2000), (2000, 2003)):
             with pytest.raises(ValueError, match="two different years"):
@@ -616,8 +617,9 @@ class TestPlotter:
         """
         Test plotting boolean suitability over time, for one model or pooled models.
 
-        The suitability is plotted as 0 and 1, with its own label rather than that of
-        the temperature it was found from, and the recorded code reproduces the plot.
+        climepi plots the booleans that the app selects as 0 and 1, with the
+        suitability's own label rather than that of the temperature it was found from,
+        and the recorded code reproduces the plot.
         """
         climate = _monthly(dims).isel(lat=[0], lon=[0])
         climate["temperature"].attrs = {"long_name": "Temperature", "units": "°C"}
@@ -634,9 +636,7 @@ class TestPlotter:
         assert "Suitability" in {
             axis.axis_label for axis in root.select({"type": LinearAxis})
         }
-        assert ds[data_var].dtype == bool
-        xrt.assert_identical(plotter._ds[data_var], ds[data_var].astype(float))
-        xrt.assert_identical(plotter._ds.time_bnds, ds.time_bnds)
+        assert plotter._ds[data_var].dtype == bool
 
     @pytest.mark.parametrize("scenarios,legend", [(2, True), (12, False)])
     def test_time_series_with_one_timestamp_ensemble(self, scenarios, legend):

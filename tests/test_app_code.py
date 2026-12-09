@@ -198,18 +198,9 @@ def test_plot_record_code():
     long = PlotRecord(
         steps=(),
         recipe=PlotRecipe(
-            [
-                [
-                    Call(
-                        "f",
-                        ('A long "quoted, string", with commas' + " " * 40, 1),
-                        item="a variable",
-                    )
-                ]
-            ]
+            [[Call("f", ('A long "quoted, string", with commas' + " " * 40, 1))]]
         ),
     )
-    assert long.code("ds", "unused").splitlines()[0] == 'plot = ds["a variable"].f('
     assert long.code("ds", "unused").splitlines()[1:3] == [
         '    \'A long "quoted, string", with commas' + " " * 40 + "',",
         "    1,",

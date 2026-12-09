@@ -464,6 +464,8 @@ class ClimEpiDatasetAccessor:
         """
         Compute a range of ensemble statistics for a data variable.
 
+        Boolean data (e.g. whether each day is suitable) are treated as 0 and 1.
+
         Parameters
         ----------
         data_var : Hashable or list of Hashable, optional
@@ -501,7 +503,7 @@ class ClimEpiDatasetAccessor:
         # Process the data variable argument
         data_var_list = self._process_data_var_argument(data_var, as_list=True)
         # Drop bounds for now (re-add at end)
-        ds_raw = self._obj[data_var_list]
+        ds_raw = _bool_as_float(self._obj[data_var_list])
         internal_variability_method = _resolve_internal_variability_method(
             self._obj, internal_variability_method, deg=deg
         )
@@ -542,6 +544,7 @@ class ClimEpiDatasetAccessor:
 
         Partitions the variance of a data variable at each time point into contributions
         from internal variability, model uncertainty and scenario uncertainty.
+        Boolean data (e.g. whether each day is suitable) are treated as 0 and 1.
 
         Parameters
         ----------
@@ -659,7 +662,8 @@ class ClimEpiDatasetAccessor:
 
         Partitions the uncertainty interval of a data variable at each time point into
         contributions from internal variability, model uncertainty and scenario
-        uncertainty.
+        uncertainty. Boolean data (e.g. whether each day is suitable) are treated as 0
+        and 1.
 
         Parameters
         ----------
@@ -695,7 +699,8 @@ class ClimEpiDatasetAccessor:
         internal_variability_method = _resolve_internal_variability_method(
             self._obj, internal_variability_method, deg=deg
         )
-        ds_raw = self._obj[data_var_list].squeeze()  # drops bounds for now
+        # Drop bounds for now
+        ds_raw = _bool_as_float(self._obj[data_var_list].squeeze())
         # Make "scenario", "model" and "realization" dimensions of the data variable if
         # they are not present or are (singleton) non-dimension coordinates (reduces
         # number of cases to handle; note this partially reverses the effect of the
@@ -833,6 +838,7 @@ class ClimEpiDatasetAccessor:
         and 2100 are not joined across the years between. A gap is a time step more
         than 1.5 times the median time step (so gaps are only found among three or
         more times), and a time point with missing values is inserted at its midpoint.
+        Boolean data (e.g. whether each day is suitable) are plotted as 0 and 1.
 
         Parameters
         ----------
@@ -850,7 +856,7 @@ class ClimEpiDatasetAccessor:
         import hvplot.xarray  # noqa  (registers DataArray.hvplot accessor)
 
         data_var = self._process_data_var_argument(data_var)
-        da_plot = self._obj[data_var]
+        da_plot = _bool_as_float(self._obj[data_var])
         singleton_dims = [
             dim for dim, size in da_plot.sizes.items() if dim != "time" and size == 1
         ]
@@ -1301,6 +1307,20 @@ def _insert_time_gaps(obj: _T_Xarray) -> _T_Xarray:
     gap_starts = time_values[gap_ends - 1]
     midpoints = gap_starts + (time_values[gap_ends] - gap_starts) / 2
     return obj.reindex(time=np.sort(np.concatenate([time_values, midpoints])))
+
+
+def _bool_as_float(obj: _T_Xarray) -> _T_Xarray:
+    # Convert boolean data (e.g. whether each day is suitable) to 0 and 1, since
+    # interpolated quantiles and plot ranges need numbers.
+    if isinstance(obj, xr.DataArray):
+        return obj.astype(float) if obj.dtype == bool else obj
+    return obj.assign(
+        {
+            name: obj[name].astype(float)
+            for name in obj.data_vars
+            if obj[name].dtype == bool
+        }
+    )
 
 
 def _plot_areas(ds: xr.Dataset, **kwargs: Any) -> param.Parameterized:

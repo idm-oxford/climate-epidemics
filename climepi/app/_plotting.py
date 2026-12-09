@@ -325,12 +325,6 @@ class _Plotter:
         self._select_years()
         for dim in _ENSEMBLE_DIMS:
             self._select_values(dim)
-        if self._ds[data_var].dtype == bool:
-            # Plot booleans (e.g. whether each day is suitable) as 0 and 1, since plot
-            # ranges, interpolated quantiles and differences need numbers.
-            self._call(
-                "assign", {data_var: Call("astype", ("float64",), item=data_var)}
-            )
         self._average_in_time()
         if self.plot_type != "map":
             _check_standard_dates(self._ds.time)
@@ -469,6 +463,10 @@ class _Plotter:
                     )
             if "time_bnds" in self._ds:
                 self._call("drop_vars", "time_bnds")
+            if self._ds[self._settings["data_var"]].dtype == bool:
+                # Subtract booleans (e.g. whether each year is suitable) as 0 and 1.
+                # The other variables left are latitude and longitude bounds.
+                self._call("astype", "float64")
             self._call("diff", "time")
             self._call("squeeze", "time", drop=True)
         elif temporal_scope != base:

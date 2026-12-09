@@ -938,6 +938,30 @@ def test_plot_time_series_single_time():
     hvt.assert_element_equal(result, expected)
 
 
+@pytest.mark.parametrize("dim", ["realization", "model", "scenario"])
+def test_boolean_data(dim):
+    """
+    Test that ensemble statistics and time series plots treat booleans as 0 and 1.
+
+    Interpolated quantiles (over realizations, or models or scenarios directly) and
+    plot ranges fail for booleans.
+    """
+    ds = generate_dataset(extra_dims={dim: 3}, dtype=bool).isel(lat=0, lon=0)
+    ds_float = ds.assign(temperature=ds.temperature.astype(float))
+    for method in [
+        "ensemble_stats",
+        "variance_decomposition",
+        "uncertainty_interval_decomposition",
+    ]:
+        xrt.assert_identical(
+            getattr(ds.climepi, method)(internal_variability_method="direct"),
+            getattr(ds_float.climepi, method)(internal_variability_method="direct"),
+        )
+    result = ds.climepi.plot_time_series(by=dim)
+    assert result.dimension_values("temperature").dtype == float
+    hvt.assert_element_equal(result, ds_float.climepi.plot_time_series(by=dim))
+
+
 def test_plot_map():
     """
     Test the plot_map method of the ClimEpiDatasetAccessor class.
