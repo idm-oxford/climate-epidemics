@@ -3,6 +3,7 @@
 import re
 import asyncio
 import base64
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -124,19 +125,40 @@ def test_dialog_command_macos(folders):
 @pytest.mark.parametrize(
     "folders,pwsh,dialog_class,selection",
     [
-        (False, "pwsh.exe", "OpenFileDialog", "FileNames"),
-        (True, "pwsh.exe", "FolderBrowserDialog", "SelectedPath"),
-        (True, None, "FolderBrowserDialog", "SelectedPath"),
+        (False, True, "OpenFileDialog", "FileNames"),
+        (True, True, "FolderBrowserDialog", "SelectedPath"),
+        (True, False, "FolderBrowserDialog", "SelectedPath"),
     ],
 )
-def test_dialog_command_windows(folders, pwsh, dialog_class, selection):
-    """Test the PowerShell dialog that lists chosen paths on Windows."""
-    with (
-        patch.object(local_files.sys, "platform", "win32"),
-        patch.object(local_files.shutil, "which", return_value=pwsh),
-    ):
+def test_dialog_command_windows(
+    folders, pwsh, dialog_class, selection, tmp_path, monkeypatch
+):
+    """
+    Test the PowerShell dialog that lists chosen paths on Windows.
+
+    PowerShell is run by its full path, and PowerShell 7 (for folders) is only found
+    in absolute folders on PATH, so that a program saved in the current folder, which
+    Windows would otherwise search first, is not run.
+    """
+    installed = tmp_path / "PowerShell 7"
+    installed.mkdir()
+    if pwsh:
+        (installed / "pwsh.exe").touch()
+    # Programs saved in the current folder, and a folder within it, on PATH.
+    (tmp_path / "data").mkdir()
+    for folder in (tmp_path, tmp_path / "data"):
+        (folder / "pwsh.exe").touch()
+    monkeypatch.chdir(tmp_path)
+    path = os.pathsep.join([".", "data", f'"{installed}"'])
+    monkeypatch.setenv("PATH", path)
+    monkeypatch.setenv("SystemRoot", "D:\\Windows")
+    with patch.object(local_files.sys, "platform", "win32"):
         command = local_files._dialog_command(folders)
-    expected_shell = pwsh if folders and pwsh else "powershell"
+    expected_shell = (
+        str(installed / "pwsh.exe")
+        if folders and pwsh
+        else "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    )
     assert command[:4] == [expected_shell, "-NoProfile", "-STA", "-EncodedCommand"]
     script = base64.b64decode(command[4]).decode("utf-16-le")
     assert "[Text.Encoding]::UTF8" in script

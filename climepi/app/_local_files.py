@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+import ntpath
 import os
 import shutil
 import subprocess
@@ -360,13 +361,12 @@ def _dialog_command(folders: bool) -> list[str]:
         ]
         return ["osascript", *(arg for line in script for arg in ("-e", line))]
     if sys.platform == "win32":
-        # PowerShell 7 uses the Explorer-style folder picker on modern .NET.
-        shell = shutil.which("pwsh") if folders else None
         dialog = _WINDOWS_FOLDER_DIALOG if folders else _WINDOWS_FILES_DIALOG
         selected = "SelectedPath" if folders else "FileNames"
         script = _WINDOWS_DIALOG_START + dialog + (_WINDOWS_DIALOG_SHOW % selected)
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        return [shell or "powershell", "-NoProfile", "-STA", "-EncodedCommand", encoded]
+        shell = _windows_powershell(folders)
+        return [shell, "-NoProfile", "-STA", "-EncodedCommand", encoded]
     command = [
         shutil.which("zenity") or "zenity",
         "--file-selection",
@@ -381,6 +381,22 @@ def _dialog_command(folders: bool) -> list[str]:
         "--file-filter=Climate data | *.nc *.nc4 *.csv",
         "--file-filter=All files | *",
     ]
+
+
+def _windows_powershell(folders: bool) -> str:
+    # Return the full path of PowerShell, since Windows would otherwise look for it in
+    # the current folder first, where a program of the same name may have been saved.
+    # For folders, PowerShell 7 is used if it is in a folder on PATH, since it shows
+    # the Explorer-style folder dialog on modern .NET.
+    if folders:
+        for entry in os.environ.get("PATH", "").split(os.pathsep):
+            folder = Path(entry.strip('"'))
+            if folder.is_absolute() and (folder / "pwsh.exe").is_file():
+                return str(folder / "pwsh.exe")
+    system_root = os.environ.get("SystemRoot", "C:\\Windows")
+    return ntpath.join(
+        system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
 
 
 def choose_paths(folders: bool) -> list[Path]:
