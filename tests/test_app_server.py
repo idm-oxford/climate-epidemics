@@ -417,26 +417,51 @@ def test_run_app_removed_options_default(mock_serve):
 
 
 @pytest.mark.parametrize(
-    "options,address",
+    "options,address,warns",
     [
-        ({}, None),
-        ({"enable_local_files": True}, "localhost"),
-        ({"enable_local_files": True, "address": "0.0.0.0"}, "0.0.0.0"),
+        ({}, None, False),
+        ({"enable_local_files": True}, "localhost", False),
+        ({"enable_local_files": True, "address": "0.0.0.0"}, "0.0.0.0", False),
+        ({"enable_climate_download": True}, "localhost", False),
+        ({"enable_climate_download": True, "address": "::1"}, "::1", False),
+        ({"enable_climate_download": True, "address": "0.0.0.0"}, "0.0.0.0", True),
     ],
 )
 @patch("climepi.app._server.pn.serve", autospec=True)
-def test_run_app_address(mock_serve, options, address, capsys):
+def test_run_app_address(mock_serve, options, address, warns, capsys):
     """
     Test the address the app listens on.
 
-    With local files, the app listens on localhost only, unless an address is given,
-    and suggests a password for shared computers.
+    With local files or retrieval, the app listens on localhost only, unless an address
+    is given. Local files bring a suggestion of a password for shared computers, and
+    retrieval on another address a warning.
     """
     server = app_server.run_app(start=False, **options)
     assert mock_serve.call_args.kwargs.get("address") == address
     out = capsys.readouterr().out
-    assert ("Local files are enabled" in out) == bool(options)
-    assert ("On a shared computer, run the app with a password" in out) == bool(options)
+    local_files = options.get("enable_local_files", False)
+    assert ("Local files are enabled" in out) == local_files
+    assert ("On a shared computer, run the app with a password" in out) == local_files
+    assert ("WARNING | setup | Online data retrieval is enabled" in out) == warns
+    server.stop()
+
+
+@patch("climepi.app._server.pn.serve", autospec=True)
+@patch("climepi.app._server.Client", autospec=True)
+@pytest.mark.parametrize("password", [False, True])
+def test_run_app_dask_password(mock_client, mock_serve, password, capsys):
+    """
+    Test the warning about the Dask cluster on a shared computer.
+
+    The cluster does not ask for the app's password, so a warning is logged when the
+    distributed scheduler is used with one.
+    """
+    server = app_server.run_app(start=False, dask_distributed=True, password=password)
+    out = capsys.readouterr().out
+    assert ("WARNING | setup | Other users of this computer can connect" in out) == (
+        password
+    )
+    mock_client.return_value.futures = []
     server.stop()
 
 
@@ -502,14 +527,14 @@ def test_main(mock_run_app, argv, options):
     """
     Test the command-line launcher.
 
-    Retrieval and local files are enabled unless turned off, and no password is asked
-    for unless requested.
+    Retrieval and local files are enabled unless turned off, no password is asked for
+    unless requested, and the app listens on localhost only.
     """
     with patch.object(sys, "argv", ["climepi.app", *argv]):
         runpy.run_module("climepi.app", run_name="__main__")
     names = ("dask_distributed", "enable_climate_download", "enable_local_files")
     mock_run_app.assert_called_once_with(
-        **dict(zip((*names, "password"), options, strict=True))
+        **dict(zip((*names, "password"), options, strict=True)), address="localhost"
     )
 
 

@@ -4,7 +4,10 @@ import argparse
 
 from climepi.app._server import run_app
 
-parser = argparse.ArgumentParser(description="Run the climepi app locally.")
+parser = argparse.ArgumentParser(
+    description="Run the climepi app locally. The app listens on localhost only, so "
+    "only this computer can open it."
+)
 parser.add_argument(
     "--dask-distributed",
     action="store_true",
@@ -12,7 +15,9 @@ parser.add_argument(
     help="Use the Dask distributed scheduler. If not specified, the Dask "
     "single-machine scheduler using threads will be used. To use the distributed "
     "scheduler, a Dask local cluster must be started from a separate terminal by "
-    "running ``python -m climepi.app.cluster`` before starting the app.",
+    "running ``python -m climepi.app.cluster`` before starting the app. Other users "
+    "of this computer can connect to that cluster without the app's password, so do "
+    "not use this on a shared computer.",
 )
 parser.add_argument(
     "--local-files",
@@ -43,4 +48,5 @@ run_app(
     enable_climate_download=args.climate_download,
     enable_local_files=args.local_files,
     password=args.password,
+    address="localhost",
 )

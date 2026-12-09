@@ -13,12 +13,16 @@ locally is contained in the ``app`` subpackage:
     app.run_app(enable_climate_download=True, enable_local_files=True)
 
 With ``enable_local_files``, app users can open NetCDF and CSV files that you can read
-on the computer running the app, and save data to folders that you can write, so the app
-only accepts connections from that computer (it listens on ``localhost``, unless another
-``address`` is passed to :func:`~climepi.app.run_app`). Other people signed in to that
-computer can still connect, so on a shared computer, such as an HPC login node, also pass
-``password=True``. The app then asks for a password, made at random each time it starts
-and shown in its output.
+on the computer running the app, and save data to folders that you can write. With
+``enable_climate_download``, they can download large amounts of data to that computer.
+With either option, the app only accepts connections from that computer (it listens on
+``localhost``, unless another ``address`` is passed to :func:`~climepi.app.run_app`).
+Other people signed in to that computer can still connect, so on a shared computer, such
+as an HPC login node, also pass ``password=True``. The app then asks for a password, made
+at random each time it starts and shown in its output. Retrieval has few limits on the
+size of downloads, so do not enable it in an app served to others (see `issue 102
+<https://github.com/idm-oxford/climate-epidemics/issues/102>`_); the app logs a warning
+if retrieval is enabled and another ``address`` is passed.
 
 The app lists example datasets and models by short names, given by the ``"name"``
 entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
@@ -36,7 +40,7 @@ application can also be run from the command line:
 
 This enables retrieval and local files; add ``--no-climate-download`` or
 ``--no-local-files`` to turn them off, or ``--password`` to ask for a password on a
-shared computer.
+shared computer. The app it starts listens on ``localhost`` only.
 
 In the local app, select **Retrieve online data** to request data from any source
 supported by :func:`~climepi.climdata.get_climate_data`. Choose the frequency, years
@@ -134,6 +138,12 @@ Then, from a separate terminal, initiate the application with the command
 .. code-block:: console
 
     (<ENV_NAME>) $ python -m climepi.app --dask-distributed
+
+The Dask cluster does not ask for the app's password, and other people signed in to the
+computer can connect to it and run code as you, so do not use the distributed scheduler
+on a shared computer (see `issue 101
+<https://github.com/idm-oxford/climate-epidemics/issues/101>`_). The app logs a warning
+if it is combined with a password.
 
 We welcome requests to improve the application or provide more advanced configuration
 options (see :doc:`/development/contributing`).

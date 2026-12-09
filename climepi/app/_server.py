@@ -58,14 +58,21 @@ def run_app(
         ``False``, the Dask single-machine scheduler using threads will be used. To
         use the distributed scheduler, a Dask local cluster must be started from a
         separate terminal by running ``python -m climepi.app.cluster`` before starting
-        the app.
+        the app. Other users of the machine can connect to that cluster, and run code
+        as you, without the app's password, so do not use it on a shared machine (see
+        https://github.com/idm-oxford/climate-epidemics/issues/101).
     enable_climate_download: bool
         Enable retrieving climate data from the sources supported by
         :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
         temporary folder or (if ``enable_local_files`` is also ``True``) a folder on the
         machine running the app, to which data in the temporary folder can also be
-        exported. Intended for local use. The command-line launcher enables this option
-        unless ``--no-climate-download`` is given.
+        exported. Intended for local use: app users can download large amounts of data
+        to the machine, so do not enable this in an app served to others (see
+        https://github.com/idm-oxford/climate-epidemics/issues/102). Unless an
+        ``address`` is passed (see :func:`panel.serve()`), the app then listens on
+        ``localhost`` only, and a warning is logged if another address is passed. The
+        command-line launcher enables this option unless ``--no-climate-download`` is
+        given.
     enable_local_files: bool
         Enable opening NetCDF files, or CSV time series, saved on the machine running
         the app as climate data, and saving retrieved data to its folders. App users can
@@ -104,9 +111,9 @@ def run_app(
             "supported. Pass 'enable_local_files=True' instead, which lets app users "
             "open files from any folder on the computer running the app."
         )
-    if enable_local_files:
-        # App users can open any file on this computer, so serve the app to this
-        # computer only, unless told otherwise.
+    if enable_local_files or enable_climate_download:
+        # App users can open any file on this computer, or download data to it, so
+        # serve the app to this computer only, unless told otherwise.
         kwargs.setdefault("address", "localhost")
     generated_password = None
     if password and "basic_auth" not in kwargs:
@@ -128,6 +135,20 @@ def run_app(
             )
     if generated_password is not None:
         logger.info(f"Sign in with any user name and the password {generated_password}")
+    if enable_climate_download and kwargs["address"] not in _LOCAL_ADDRESSES:
+        logger.warning(
+            "Online data retrieval is enabled, and the app does not listen on "
+            "localhost only. App users can download large amounts of data to this "
+            "computer, so do not enable retrieval in an app served to others (see "
+            "https://github.com/idm-oxford/climate-epidemics/issues/102)"
+        )
+    if dask_distributed and "basic_auth" in kwargs:
+        logger.warning(
+            "Other users of this computer can connect to the Dask cluster, and run "
+            "code as you, without the app's password, so do not use the Dask "
+            "distributed scheduler on a shared computer (see "
+            "https://github.com/idm-oxford/climate-epidemics/issues/101)"
+        )
     _quiet_known_messages()
 
     _setup_dask(dask_distributed=dask_distributed)
@@ -161,6 +182,9 @@ def run_app(
         server.io_loop.start()
     return server
 
+
+# Addresses on which the app accepts connections from this computer only.
+_LOCAL_ADDRESSES = ("localhost", "127.0.0.1", "::1")
 
 # Library messages that need no action in the app: Bokeh draws dates in the standard
 # calendar, and Panel lays out each plot in two steps.
