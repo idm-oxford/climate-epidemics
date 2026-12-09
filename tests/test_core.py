@@ -1085,6 +1085,32 @@ class TestInsertTimeGaps:
         result = _core._insert_time_gaps(da)
         xrt.assert_identical(result, da)
 
+    @pytest.mark.parametrize(
+        "time_inds,gap_after",
+        [
+            ([0, 1, 2, 3, 14], None),  # a point after the last gap
+            ([0, 6, 7, 8, 9], None),  # a point before the first gap
+            ([0, 1, 7, 13, 14], None),  # a point between two gaps
+            ([0, 1, 2, 8, 9, 14], 2),  # a gap leaving two points or more on each side
+        ],
+    )
+    def test_insert_time_gaps_lone_point(self, time_inds, gap_after):
+        """
+        Test that a time point that a gap would leave on its own is not cut off.
+
+        Lines and areas cannot show a single point, so it is joined to its neighbors.
+        """
+        da = generate_dataset(frequency="monthly")["temperature"].isel(time=time_inds)
+        result = _core._insert_time_gaps(da)
+        if gap_after is None:
+            xrt.assert_identical(result, da)
+        else:
+            assert result.sizes["time"] == da.sizes["time"] + 1
+            assert result.isel(time=gap_after + 1).isnull().all()
+        npt.assert_array_equal(
+            _core._find_time_gaps(da), [] if gap_after is None else [gap_after + 1]
+        )
+
     @pytest.mark.parametrize("time_inds", [0, [0], [0, 14], [2, 1, 0, 14]])
     def test_insert_time_gaps_unchanged(self, time_inds):
         """

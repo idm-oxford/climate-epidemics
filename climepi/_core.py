@@ -838,7 +838,8 @@ class ClimEpiDatasetAccessor:
         and 2100 are not joined across the years between. A gap is a time step more
         than 1.5 times the median time step (so gaps are only found among three or
         more times), and a time point with missing values is inserted at its midpoint.
-        Boolean data (e.g. whether each day is suitable) are plotted as 0 and 1.
+        A time point that a gap would leave on its own is joined to its neighbors
+        instead, since a line cannot show a single point. Boolean data (e.g. whether each day is suitable) are plotted as 0 and 1.
 
         Parameters
         ----------
@@ -954,7 +955,9 @@ class ClimEpiDatasetAccessor:
         and 2100 are not joined across the years between. A gap is a time step more
         than 1.5 times the median time step (so gaps are only found among three or
         more times). If there are gaps, the areas for each part of the data between
-        gaps are drawn separately and overlaid.
+        gaps are drawn separately and overlaid. A time point that a gap would leave on
+        its own is joined to its neighbors instead, since an area cannot show a single
+        point.
 
         Parameters
         ----------
@@ -1052,7 +1055,9 @@ class ClimEpiDatasetAccessor:
         gap is a time step more than 1.5 times the median time step (so gaps are only
         found among three or more times). If there are gaps, each area is drawn
         separately for each part of the data between gaps, and a time point with
-        missing values is inserted in the baseline at the midpoint of each gap.
+        missing values is inserted in the baseline at the midpoint of each gap. A time
+        point that a gap would leave on its own is joined to its neighbors instead,
+        since a line or area cannot show a single point.
 
         Parameters
         ----------
@@ -1288,13 +1293,20 @@ def _find_time_gaps(obj: xr.Dataset | xr.DataArray) -> np.ndarray:
     # Find gaps in time, i.e. time steps more than _TIME_GAP_FACTOR times the median
     # time step, returning the index of the time point that ends each gap. No gaps are
     # found in data with fewer than three times, or with times that do not strictly
-    # increase.
+    # increase. A gap that would leave a time point on its own (between two gaps, or a
+    # gap and either end) is not counted, so the point is joined to its neighbors
+    # rather than left out, as a line or area cannot show a single point.
     if "time" not in obj.indexes or obj.sizes["time"] < 3:
         return np.array([], dtype=int)
     time_deltas = np.diff(obj["time"].values).astype("timedelta64[ns]")
     if (time_deltas <= np.timedelta64(0, "ns")).any():
         return np.array([], dtype=int)
-    return np.flatnonzero(time_deltas > _TIME_GAP_FACTOR * np.median(time_deltas)) + 1
+    gap_ends = (
+        np.flatnonzero(time_deltas > _TIME_GAP_FACTOR * np.median(time_deltas)) + 1
+    )
+    # Number of time points in each part of the data between gaps.
+    lengths = np.diff([0, *gap_ends, obj.sizes["time"]])
+    return gap_ends[(lengths[:-1] > 1) & (lengths[1:] > 1)]
 
 
 def _insert_time_gaps(obj: _T_Xarray) -> _T_Xarray:
