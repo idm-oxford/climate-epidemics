@@ -184,7 +184,8 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     provider_started = threading.Event()
     finish_provider = threading.Event()
     captured = {}
-    location = "../../Oxford, United Kingdom"
+    # A name that is not a safe file name, or safe to show as HTML.
+    location = "../../<b>Oxford</b>, United Kingdom"
 
     def find(getter):
         captured.update(getter._subset)
@@ -253,7 +254,11 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     assert source == retrieval.RetrievedSource("lens2", "monthly", requested)
     assert source.save_dir is None
     try:
-        assert label == "LENS2 · ../../Oxford, United Kingdom · 2020–2024 · monthly"
+        assert label == f"LENS2 · {location} · 2020–2024 · monthly"
+        assert dialog._filename.object == (
+            "LENS2 · ../../&lt;b&gt;Oxford&lt;/b&gt;, United Kingdom · 2020–2024 · "
+            "monthly"
+        )
         dialog.close()
         assert directory.is_dir()
         assert dataset.location.item() == location

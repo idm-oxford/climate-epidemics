@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import html
 import logging
 import shutil
 import time
@@ -868,7 +869,8 @@ class ClimateDownload:
                 notes.append(f"Location found: {result.address}.")
             if result.large:
                 notes.append("Plots of data this large may be slow.")
-            self._filename.object = result.name
+            # Show the name, which includes the place typed, as text.
+            self._filename.object = html.escape(result.name)
             self._actions.visible = True
             self._set_status(" ".join(notes), "success")
         except _RetrievalCanceled:

@@ -24,18 +24,18 @@ def _run_async(coroutine):
         return executor.submit(asyncio.run, coroutine).result()
 
 
-def _retrieved(names=("a.nc", "b.nc"), source=_SOURCE):
+def _retrieved(names=("a.nc", "b.nc"), source=_SOURCE, name="subset"):
     # Retrieved data in a temporary directory, one file per realization.
     directory = TemporaryDirectory()
     paths = []
-    for realization, name in enumerate(names):
-        path = Path(directory.name) / name
+    for realization, file_name in enumerate(names):
+        path = Path(directory.name) / file_name
         xr.Dataset(
             {"temperature": ("realization", [float(realization)])},
             coords={"realization": [realization]},
         ).to_netcdf(path)
         paths.append(path)
-    return downloads.RetrievedData(paths, "subset", source, directory=directory)
+    return downloads.RetrievedData(paths, name, source, directory=directory)
 
 
 def test_open_dataset_in_requested_order():
@@ -327,14 +327,15 @@ def test_notebook_download(tmp_path):
     assert download.download.filename == "climepi_session.ipynb"
     download._show()  # nothing to export
     assert not download.modal.open
-    result = _retrieved()
+    # The name, which includes a place typed, is shown as text.
+    result = _retrieved(name="<b>subset</b>")
     download.update(result)
     assert download.button.visible and not download.download.visible
     download._show()
     assert download.modal.open
     assert download._message.object == (
-        "The climate data in use (subset) are in a temporary folder, removed when the "
-        "session ends. Unless you export them to a folder first, the notebook "
+        "The climate data in use (&lt;b&gt;subset&lt;/b&gt;) are in a temporary "
+        "folder, removed when the session ends. Unless you export them to a folder first, the notebook "
         "downloads them again when it runs."
     )
     assert download._notebook.label == "Download notebook anyway"

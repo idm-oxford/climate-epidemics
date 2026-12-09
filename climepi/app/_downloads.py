@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import html
 import io
 import shutil
 from collections.abc import Callable, Iterator, Sequence
@@ -414,9 +415,9 @@ class NotebookDownload:
             self.modal.show()
             return
         self._message.object = (
-            f"The climate data in use ({files.name}) are in a temporary folder, "
-            "removed when the session ends. Unless you export them to a folder first, "
-            "the notebook downloads them again when it runs."
+            f"The climate data in use ({html.escape(files.name)}) are in a temporary "
+            "folder, removed when the session ends. Unless you export them to a folder "
+            "first, the notebook downloads them again when it runs."
         )
         self._open_export.visible = True
         self._notebook.param.update(label="Download notebook anyway", variant="outline")
