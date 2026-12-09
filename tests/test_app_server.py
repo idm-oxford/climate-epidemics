@@ -17,6 +17,7 @@ import panel as pn
 import pytest
 from playwright.sync_api import expect
 
+import climepi.app._components as app_components
 import climepi.app._controller as app_controller
 import climepi.app._plotting as app_plotting
 import climepi.app._server as app_server
@@ -277,6 +278,49 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
         "Session closed (its temporary files are removed once unused)" in captured.out
     )
     assert "Stopping app" in captured.out
+
+
+@pytest.mark.parametrize("prefix", ["", "/climepi"])
+def test_drag_select_served_with_app(port, page, prefix):
+    """
+    Test selecting chips by dragging a rectangle, with DragSelect served by Panel.
+
+    The page loads nothing from other sites, including when served under a prefix.
+    """
+    made = []
+
+    def chips_page():
+        chips = app_components.DragCheckboxes(labels=[f"chip {i}" for i in range(6)])
+        made.append(chips)
+        return chips
+
+    urls = []
+    page.on("request", lambda request: urls.append(request.url))
+    server = pn.serve(
+        {"/chips": chips_page}, port=port, prefix=prefix, threaded=True, show=False
+    )
+    try:
+        _wait_for_server_startup(port)
+        with page.expect_response(re.compile("dragselect/ds.esm.min.js")) as loaded:
+            page.goto(f"http://localhost:{port}{prefix}/chips")
+        assert loaded.value.ok
+        page.wait_for_load_state("networkidle")
+        first = page.get_by_text("chip 0", exact=True).bounding_box()
+        last = page.get_by_text("chip 3", exact=True).bounding_box()
+        page.mouse.move(first["x"] + 5, first["y"] + 5)
+        page.mouse.down()
+        page.mouse.move(last["x"] + 20, last["y"] + 5, steps=10)
+        page.mouse.up()
+        for _ in range(50):
+            if made[-1].selected == [0, 1, 2, 3]:
+                break
+            page.wait_for_timeout(100)
+        assert made[-1].selected == [0, 1, 2, 3]
+    finally:
+        server.stop()
+        _wait_for_server_shutdown(server)
+    site = f"http://localhost:{port}/"
+    assert [url for url in urls if not url.startswith((site, "blob:" + site))] == []
 
 
 @patch("climepi.app._server.pn.serve", autospec=True)

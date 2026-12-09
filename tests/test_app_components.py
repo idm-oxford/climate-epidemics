@@ -1,10 +1,11 @@
 """Unit tests for the _components module of the app subpackage."""
 
 import asyncio
-import re
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import param
 import pytest
@@ -188,11 +189,34 @@ def test_place_finder_disabled():
     assert not finder._input.disabled and not finder._button.disabled
 
 
-def test_drag_checkboxes_pins_drag_select():
-    """Test that the DragCheckboxes class loads one exact version of DragSelect."""
-    versions = re.findall(r"/dragselect@([^/\"]+)/", app_components.DragCheckboxes._esm)
-    assert len(versions) == 1
-    assert re.fullmatch(r"\d+\.\d+\.\d+", versions[0])
+def test_drag_checkboxes_ships_drag_select():
+    """
+    Test that the DragCheckboxes class loads DragSelect shipped with climepi.
+
+    The file is DragSelect 3.2.2 as released (see _vendor/dragselect/README.md), and
+    is loaded from Panel's route for the component's resources, relative to the page
+    of each session, rather than from another site.
+    """
+    path = Path(app_components.__file__).parent / app_components._DRAG_SELECT
+    assert hashlib.sha384(path.read_bytes()).hexdigest() == (
+        "ab7b8afd8d1140370a007120742e19d63be6d63f7d6493331"
+        "1cdb2c4ea121db09ebc230f0d217bdd4544ec058e9878ac"
+    )
+    assert "://" not in app_components.DragCheckboxes._esm
+    resource = "DragCheckboxes/_resources/js_modules/_vendor/dragselect/ds.esm.min.js"
+    checkboxes = app_components.DragCheckboxes()
+    assert checkboxes.drag_select_url == (
+        f"components/climepi.app._components/{resource}"
+    )
+    # As in a session whose page is one level below the server's root.
+    with patch.object(
+        type(app_components.pn.state), "rel_path", new_callable=PropertyMock
+    ) as rel_path:
+        rel_path.return_value = ".."
+        checkboxes = app_components.DragCheckboxes()
+    assert checkboxes.drag_select_url == (
+        f"../components/climepi.app._components/{resource}"
+    )
 
 
 def test_checklist():

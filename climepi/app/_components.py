@@ -5,18 +5,22 @@ import html
 import logging
 import re
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 import panel as pn
 import param
 from panel.custom import JSComponent
+from panel.io.resources import component_resource_path
 from panel.widgets.base import CompositeWidget
 
 from climepi._core import _IncompletePeriodsError
 from climepi._geocoding import geocode
 
 _LOGGER = logging.getLogger(__name__)
+# DragSelect, shipped with the app so that pages load no code from elsewhere (see
+# _vendor/dragselect/README.md), as a path relative to this module.
+_DRAG_SELECT = "_vendor/dragselect/ds.esm.min.js"
 # Notes on incomplete periods left out name this many of them.
 _MAX_LISTED_PERIODS = 5
 
@@ -503,8 +507,8 @@ class DragCheckboxes(JSComponent):
     the drag. A click, a tap, or Space or Enter on a focused chip toggles one chip.
 
     The rectangle is drawn, and the list scrolled when dragging past its edges, by
-    DragSelect (https://dragselect.com, GPL-3.0), loaded from a CDN. If it cannot be
-    loaded, e.g. offline, clicks still toggle chips one at a time.
+    DragSelect (https://dragselect.com, GPL-3.0), which is shipped with climepi and
+    served by Panel. If it cannot be loaded, clicks still toggle chips one at a time.
     """
 
     labels = param.List(default=[], doc="The label of each chip.")
@@ -513,11 +517,16 @@ class DragCheckboxes(JSComponent):
     inline = param.Boolean(
         default=False, doc="Whether to lay the chips out in a grid, not a column."
     )
+    drag_select_url = param.String(
+        default="", doc="The URL of DragSelect, relative to the page."
+    )
+
+    # Panel serves the files listed here for the component, and no others.
+    _resources: ClassVar[dict[str, dict[str, str]]] = {
+        "js_modules": {"dragselect": _DRAG_SELECT}
+    }
 
     _esm = """
-    const DRAG_SELECT =
-      "https://cdn.jsdelivr.net/npm/dragselect@3.2.2/dist/ds.esm.min.js";
-
     // DragSelect instances by view, so a view rendered again stops its old one.
     const instances = new WeakMap();
 
@@ -635,7 +644,8 @@ class DragCheckboxes(JSComponent):
         instances.set(view, stop);
       }
       model.on("remove", stop);
-      import(DRAG_SELECT).then(({ default: DragSelect }) => {
+      const url = new URL(model.drag_select_url, document.baseURI);
+      import(url.href).then(({ default: DragSelect }) => {
         if (removed) { return; }
         ds = new DragSelect({
           area: list,
@@ -751,6 +761,17 @@ class DragCheckboxes(JSComponent):
         }
         """
     ]
+
+    def __init__(self, **params: Any) -> None:
+        # Find DragSelect's URL from the page served in this session, which may be
+        # under a prefix.
+        params.setdefault(
+            "drag_select_url",
+            component_resource_path(
+                DragCheckboxes, "_resources/js_modules", _DRAG_SELECT
+            ),
+        )
+        super().__init__(**params)
 
 
 class Checklist(CompositeWidget):
