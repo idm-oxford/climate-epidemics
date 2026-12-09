@@ -504,8 +504,13 @@ def test_save_to_folder_with_other_files(dialog, monkeypatch, tmp_path, answer):
         assert names == ["notes.txt"]
 
 
-def test_check_folder_question_for_one_file(tmp_path):
-    """Test the question asked before saving one file alongside other files."""
+def test_check_folder_questions(tmp_path):
+    """
+    Test the questions asked before saving files in a folder.
+
+    The app asks before saving one file alongside other files, and before replacing
+    some of a selection's files (which may have been edited) by retrieving it again.
+    """
     asked = []
     (tmp_path / "other.nc").touch()
     progress = SimpleNamespace(confirm=asked.append)
@@ -517,6 +522,11 @@ def test_check_folder_question_for_one_file(tmp_path):
     (tmp_path / "data.nc").touch()
     assert retrieval._check_folder(tmp_path, ["data.nc"], progress)
     assert len(asked) == 1
+    assert not retrieval._check_folder(tmp_path, ["data.nc", "more.nc"], progress)
+    assert asked[1:] == [
+        f"{tmp_path} already contains 1 of the 2 files of this selection. Retrieve "
+        "the selection again, replacing them?"
+    ]
 
 
 def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path):
@@ -570,16 +580,23 @@ def test_save_folder_validation(dialog, monkeypatch, tmp_path, folder, message):
     assert len(threads) == (folder != "  ")
 
 
-def test_save_to_folder_needs_local_files():
+def test_save_to_folder_needs_local_files(tmp_path):
     """
-    Test that saving to a folder is only offered with local files enabled.
+    Test that saving to a folder is only possible with local files enabled.
 
-    Data are then kept for the session only, and cannot be exported, so the notebook
-    retrieves them again.
+    The folder fields are left out of the page, and a folder set in them anyway (as a
+    browser could) is ignored. Data are then kept for the session only, and cannot be
+    exported, so the notebook retrieves them again.
     """
     dialog = retrieval.ClimateDownload(lambda *_: None)
-    assert not dialog._save_to.visible
-    assert dialog._save_to.value == "temporary"
+    page = dialog.modal.select()
+    assert dialog._save_to not in page
+    assert dialog._folder not in page
+    dialog._save_to.value = "folder"
+    dialog._folder.value = str(tmp_path)
+    dialog._longitude.value = -1.25
+    dialog._latitude.value = 51.75
+    assert dialog._request().folder is None
     assert dialog._export is None
     intro = dialog.modal[0][1].object
     assert intro.endswith(
@@ -589,6 +606,7 @@ def test_save_to_folder_needs_local_files():
     dialog.close()
     # Without an export, data saved to folders are still opened by the notebook.
     dialog = retrieval.ClimateDownload(lambda *_: None, allow_folders=True)
+    assert dialog._save_to in dialog.modal.select()
     assert dialog.modal[0][1].object.endswith("without retrieving them again.")
     dialog.close()
 

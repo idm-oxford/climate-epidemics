@@ -55,13 +55,14 @@ keep the data in a temporary folder, removed when the session ends, or to save t
 folder on your computer, where they are kept and used in place, and where the notebook
 downloaded from the app (see below) opens them rather than retrieving them again.
 Retrieving a selection whose files are already saved in the chosen folder opens them
-without retrieving them again, and the app asks before saving files in a folder that
-holds other files. To keep data retrieved to the temporary folder, select **Export
-data**, enter or choose a folder, and select **Move data to folder**. The files are
-moved there, and the app and the notebook then use them there. The app does not replace
-files of the same names: choose another folder, or move those files first. If the app
-runs without ``enable_local_files``, it keeps retrieved data for the session only, and
-the notebook retrieves them again. Selections larger than 2 GB from LENS2, ARISE-SAI
+without retrieving them again. The app asks before replacing some of a selection's files
+by retrieving it again, and before saving files in a folder that holds other files. To
+keep data retrieved to the temporary folder, select **Export data**, enter or choose a
+folder, and select **Move data to folder**. The files are moved there, and the app and
+the notebook then use them there. The app does not replace files of the same names:
+choose another folder, or move those files first. If the app runs without
+``enable_local_files``, it keeps retrieved data for the session only, and the notebook
+retrieves them again. Selections larger than 2 GB from LENS2, ARISE-SAI
 and ERA5 wait for you to select **Continue** before they are downloaded, and selections
 larger than the free disk space are refused. Select **Use dataset in app** to plot the
 data and run a model. Some requests can take several minutes and GLENS may need to

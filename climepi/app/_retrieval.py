@@ -1,6 +1,7 @@
 """Climate data retrieval for local app sessions."""
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import time
@@ -264,8 +265,10 @@ def _prepare_download(
     # worker thread.
     # HDF5 prints errors that it handles, such as netCDF checking whether a file it
     # creates exists, except in threads where they are silenced, as in the main one.
-    # netCDF and h5py use the same HDF5 library, so silence them through h5py.
-    h5py._errors.silence_errors()
+    # netCDF and h5py use the same HDF5 library, so silence them through h5py, whose
+    # function for this is private, so that retrieval goes on if it is removed.
+    with contextlib.suppress(AttributeError):
+        h5py._errors.silence_errors()
     subset = request.subset.copy()
     data_source = cast(_base.ClimateDataSource, request.source.data_source)
     # Check the folder before contacting any server. The file names do not depend on
@@ -352,9 +355,17 @@ def _check_folder(
     folder: Path, file_names: list[str], progress: _RetrievalProgress
 ) -> bool:
     # Return whether a folder has every file of a selection. Otherwise, ask before
-    # saving them alongside other files, ignoring hidden ones.
-    if all((folder / file_name).exists() for file_name in file_names):
+    # replacing those of its files that it has (which may have been edited), or else
+    # before saving them alongside other files, ignoring hidden ones.
+    existing = [name for name in file_names if (folder / name).exists()]
+    if len(existing) == len(file_names):
         return True
+    if existing:
+        progress.confirm(
+            f"{folder} already contains {len(existing)} of the {len(file_names)} "
+            "files of this selection. Retrieve the selection again, replacing them?"
+        )
+        return False
     others = {path.name for path in folder.iterdir()} - set(file_names)
     if any(not name.startswith(".") for name in others):
         files = "file" if len(file_names) == 1 else f"{len(file_names)} files"
@@ -421,6 +432,7 @@ class ClimateDownload:
         on_export: ExportData | None = None,
     ) -> None:
         self._on_open = on_open
+        self._allow_folders = allow_folders
         self._sources = _base._data_getter_classes()
         self._result: RetrievedData | None = None
         self._progress: _RetrievalProgress | None = None
@@ -455,12 +467,8 @@ class ClimateDownload:
         self._east = self._coordinate("East longitude (°)", 180)
         self._south = self._coordinate("South latitude (°)", 90)
         self._north = self._coordinate("North latitude (°)", 90)
-        # Only users of their own computer may save to its folders.
         self._save_to = pn.widgets.Select(
-            label="Save to",
-            options=_SAVE_PLACES,
-            visible=allow_folders,
-            sizing_mode="stretch_width",
+            label="Save to", options=_SAVE_PLACES, sizing_mode="stretch_width"
         )
         self._folder = FolderField(label="Folder", sizing_mode="stretch_width")
         self._folder_fields = pn.Column(
@@ -620,8 +628,9 @@ class ClimateDownload:
             self._point_fields,
             self._place_fields,
             self._box_fields,
-            self._save_to,
-            self._folder_fields,
+            # Only users of their own computer may save to its folders. Leave the
+            # fields out of the page otherwise, since a browser can set hidden ones.
+            *((self._save_to, self._folder_fields) if allow_folders else ()),
             pn.Column(
                 pn.FlexBox(self._prepare, self._continue, self._cancel, gap="0.75rem"),
                 self._progress_bar,
@@ -780,7 +789,8 @@ class ClimateDownload:
                 subset["locations"] = [place]
         # The folder is checked in the background, as slow drives would otherwise hold
         # up every session.
-        folder = self._folder.path() if self._save_to.value == "folder" else None
+        saving_to_folder = self._allow_folders and self._save_to.value == "folder"
+        folder = self._folder.path() if saving_to_folder else None
         return _SubsetRequest(source, self._frequency.value, subset, place, folder)
 
     def _set_status(self, message: str, kind: str) -> None:
