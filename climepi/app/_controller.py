@@ -207,6 +207,13 @@ class Controller(param.Parameterized):
             self.param.epi_model_option.precedence = 1
         self._update_epi_example_doc()
         self._clim_dataset_example_base_dir = clim_dataset_example_base_dir
+        # Notebooks load examples from the app's folder only if they run on the same
+        # computer, as with local files, since the folders of a server are elsewhere.
+        self._notebook_example_dir = (
+            str(clim_dataset_example_base_dir)
+            if enable_local_files and clim_dataset_example_base_dir is not None
+            else None
+        )
         self._ds_clim: xr.Dataset | None = None
         # Retrieved or local datasets, by climate data option.
         self._own_climate: dict[str, _OwnClimate] = {}
@@ -359,7 +366,7 @@ class Controller(param.Parameterized):
         self._load_in_background(
             lambda: (
                 _load_clim_data_func(example_name, base_dir),
-                ExampleSource(example_name),
+                ExampleSource(example_name, self._notebook_example_dir),
             ),
             name=example_label(climdata.EXAMPLES, example_name),
         )

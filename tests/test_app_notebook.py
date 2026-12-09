@@ -36,6 +36,10 @@ def test_example_source():
         'ds = climdata.get_example_dataset("isimip_cities_daily")'
     )
     assert source.modules == ("climdata",)
+    source = notebook.ExampleSource("isimip_cities_daily", base_dir="some/dir")
+    assert source.code("ds") == (
+        'ds = climdata.get_example_dataset("isimip_cities_daily", base_dir="some/dir")'
+    )
 
 
 @pytest.mark.parametrize(

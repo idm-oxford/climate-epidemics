@@ -106,6 +106,29 @@ def test_load_clim_data_func(mock_get_example_dataset):
     assert mock_get_example_dataset.call_count == 2
 
 
+@patch("climepi.app._controller.climdata.get_example_dataset", autospec=True)
+@pytest.mark.parametrize("local_files", [False, True])
+def test_example_source_folder(mock_get_example_dataset, local_files):
+    """
+    Test that notebooks load example data from the app's folder for a local app.
+
+    A server's folder is not on the computer running the notebook, so the notebook
+    uses climepi's default cache unless local files are enabled.
+    """
+    mock_get_example_dataset.return_value = generate_dataset(data_var="temperature")
+    controller = app_controller.Controller(
+        clim_dataset_example_base_dir="some/dir", enable_local_files=local_files
+    )
+    try:
+        controller.param.trigger("clim_data_load_initiator")
+        assert controller.clim_data_loaded
+        assert controller._clim_source == ExampleSource(
+            controller.clim_example_name, "some/dir" if local_files else None
+        )
+    finally:
+        controller.close()
+
+
 @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
 def test_get_epi_model_func(mock_get_example_model):
     """Unit test for the _get_epi_model_func function."""

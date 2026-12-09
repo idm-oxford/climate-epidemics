@@ -44,9 +44,12 @@ class ExampleSource:
     ----------
     name : str
         Identifier of the example dataset (a key of ``climdata.EXAMPLES``).
+    base_dir : str, optional
+        Folder the example dataset is saved in, if not climepi's default cache.
     """
 
     name: str
+    base_dir: str | None = None
 
     packages: ClassVar[tuple[str, ...]] = ()
     modules: ClassVar[tuple[str, ...]] = ("climdata",)
@@ -56,7 +59,10 @@ class ExampleSource:
 
     def code(self, target: str) -> str:
         """Write code loading the example dataset into a variable."""
-        return assignment(target, "climdata", Call("get_example_dataset", (self.name,)))
+        kwargs = {} if self.base_dir is None else {"base_dir": self.base_dir}
+        return assignment(
+            target, "climdata", Call("get_example_dataset", (self.name,), kwargs)
+        )
 
 
 @dataclass(frozen=True)

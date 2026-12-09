@@ -533,6 +533,12 @@ class _Plotter:
                 **self._uncertainty_level(),
             )
             self._call("sel", stat=stat)
+        elif stat != "mean" and self._settings["temporal_scope"] == _DIFFERENCE:
+            raise ValueError(
+                "With one realization, statistics other than the mean are estimated "
+                "from a trend over time, so cannot be mapped for a difference between "
+                "years. Map the mean instead."
+            )
         elif stat != "mean":
             raise ValueError(
                 "With one realization, statistics other than the mean are estimated "
@@ -582,7 +588,8 @@ class _Plotter:
         # Draw uncertainty bands, means and example trajectories, or lines, over time.
         post = self._time_series_options(display)
         if self._ds.sizes.get("time", 0) == 1:
-            # Bokeh can leave a datetime scatter's range collapsed to the point.
+            # Bokeh can leave a datetime scatter's range collapsed to the point, so the
+            # app widens it (only for display, as dates are not written as code).
             timestamp = self._ds.indexes["time"][0]
             days = {"daily": 1, "monthly": 31, "yearly": 365}
             span = timedelta(days=days[self._settings["temporal_scope"]] / 2)
@@ -599,8 +606,8 @@ class _Plotter:
                 marker["color"] = _TRAJECTORY_COLOR
             plot = Call(
                 "climepi.plot_time_series",
-                kwargs=points,
-                display_kwargs={**_TIME_AXIS, **marker, "xlim": xlim},
+                kwargs={**points, **marker},
+                display_kwargs={**_TIME_AXIS, "xlim": xlim},
             )
             return PlotRecipe([[plot]], post=post)
         by_group = display["group_colors"] == _BY_GROUP

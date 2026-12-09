@@ -485,6 +485,7 @@ class TestPlotter:
             ("fitted", POOLED, "upper", "polyfit"),
             ("monthly", POOLED, "mean", "squeezed"),
             ("monthly", POOLED, "std", "error"),
+            ("difference", POOLED, "std", "difference error"),
             ("no realization", POOLED, "mean", "unchanged"),
             ("pooled", SEPARATE, "mean", "separate"),
         ],
@@ -494,6 +495,7 @@ class TestPlotter:
         ds = {
             "pooled": lambda: _yearly({"realization": [0, 1, 2]}),
             "fitted": lambda: _yearly({"realization": 1}),
+            "difference": lambda: _yearly({"realization": 1}),
             "monthly": lambda: generate_dataset(
                 frequency="monthly", extra_dims={"realization": 1}
             ),
@@ -503,11 +505,20 @@ class TestPlotter:
             plot_type="map",
             realization_mode=mode,
             ensemble_stat=stat,
-            temporal_scope="monthly" if dataset == "monthly" else "yearly",
+            temporal_scope={
+                "monthly": "monthly",
+                "difference": "difference between years",
+            }.get(dataset, "yearly"),
         )
         plotter = app_plotting._Plotter(ds, settings)
-        if expected == "error":
-            with pytest.raises(ValueError, match="statistics other than the mean"):
+        if expected.endswith("error"):
+            # Even long yearly data have no trend left once differenced.
+            message = (
+                "cannot be mapped for a difference"
+                if expected == "difference error"
+                else "needs yearly data"
+            )
+            with pytest.raises(ValueError, match=message):
                 plotter.prepare()
             return
         output = app_plotting._get_view_func(plotter, _display())
@@ -610,6 +621,10 @@ class TestPlotter:
         plot_options = plot.opts.get("plot").kwargs
         assert plot_options["xlim"][0] < plot_options["xlim"][1]
         assert plot_options["ylim"] == (0, None)
+        # The notebook draws the point as the app does, other than the widened range.
+        code = output.record.code("ds", "ds_plot")
+        assert f'color="{app_plotting._TRAJECTORY_COLOR}"' in code
+        assert "size=81" in code
         _check_code(ds, plotter, output)
 
     @pytest.mark.parametrize("dims", [None, {"model": ["a", "b"]}])
