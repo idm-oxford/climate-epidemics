@@ -146,6 +146,8 @@ class SuitabilityModel(EpiModel):
         ds_clim: xr.Dataset,
         return_yearly_portion_suitable: bool = False,
         suitability_threshold: float = 0,
+        *,
+        drop_incomplete: bool = False,
     ) -> xr.Dataset:
         """
         Run the epidemiological model on a given climate dataset.
@@ -165,6 +167,11 @@ class SuitabilityModel(EpiModel):
         suitability_threshold : float, optional
             The minimum suitability threshold for a day/month to be considered suitable.
             Only used if ``return_yearly_portion_suitable`` is ``True``. Default is 0.
+        drop_incomplete : bool, optional
+            Whether to leave out years that the time bounds of the climate data do not
+            fully cover (see
+            :meth:`~xarray.Dataset.climepi.yearly_portion_suitable`). Only used if
+            ``return_yearly_portion_suitable`` is ``True``. Default is ``False``.
 
         Returns
         -------
@@ -180,18 +187,22 @@ class SuitabilityModel(EpiModel):
             da_suitability = self._run_main_temp_precip_table(ds_clim)
         ds_epi = xr.Dataset(attrs=ds_clim.attrs)
         ds_epi[suitability_var_name] = da_suitability
-        if self.suitability_table is not None:
-            ds_epi[suitability_var_name].attrs = self.suitability_table[
-                suitability_var_name
-            ].attrs
-        if "long_name" not in ds_epi[suitability_var_name].attrs:
-            ds_epi[suitability_var_name].attrs["long_name"] = (
-                self._suitability_var_long_name
-            )
+        # Set the attributes afresh, as comparing temperatures with a range can keep
+        # the temperature's attributes (e.g. its units).
+        table_attrs = (
+            self.suitability_table[suitability_var_name].attrs
+            if self.suitability_table is not None
+            else {}
+        )
+        ds_epi[suitability_var_name].attrs = {
+            "long_name": self._suitability_var_long_name,
+            **table_attrs,
+        }
         ds_epi = add_bnds_from_other(ds_epi, ds_clim)
         if return_yearly_portion_suitable:
             ds_epi = ds_epi.climepi.yearly_portion_suitable(
-                suitability_threshold=suitability_threshold
+                suitability_threshold=suitability_threshold,
+                drop_incomplete=drop_incomplete,
             )
         return ds_epi
 

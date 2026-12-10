@@ -109,12 +109,16 @@ class TestSuitabilityModel:
         model = epimod.SuitabilityModel(temperature_range=(0, 0.5))
         ds_clim = generate_dataset(data_var="temperature", frequency="monthly")
         ds_clim.attrs = {"did": "you"}
+        temperature_attrs = {"long_name": "Temperature", "units": "°C"}
+        ds_clim["temperature"].attrs = temperature_attrs
         ds_suitability = model.run(ds_clim)
         npt.assert_equal(
             ds_suitability["suitability"].values, ds_clim["temperature"].values < 0.5
         )
         assert ds_suitability.attrs == ds_clim.attrs
+        assert ds_suitability["suitability"].dtype == bool
         assert ds_suitability["suitability"].attrs == {"long_name": "Suitability"}
+        assert ds_clim["temperature"].attrs == temperature_attrs
         xrt.assert_equal(
             ds_suitability[["lon_bnds", "lat_bnds", "time_bnds"]],
             ds_clim[["lon_bnds", "lat_bnds", "time_bnds"]],
@@ -125,6 +129,32 @@ class TestSuitabilityModel:
         xrt.assert_equal(
             ds_months_suitable,
             ds_suitability.climepi.yearly_portion_suitable(),
+        )
+
+    def test_run_drop_incomplete(self):
+        """
+        Test the run method with drop_incomplete=True.
+
+        The climate data cover January 2000 to March 2001, so only 2000 should be left.
+        """
+        model = epimod.SuitabilityModel(temperature_range=(0, 0.5))
+        ds_clim = generate_dataset(data_var="temperature", frequency="monthly")
+        result = model.run(
+            ds_clim,
+            return_yearly_portion_suitable=True,
+            suitability_threshold=0.5,
+            drop_incomplete=True,
+        )
+        expected = model.run(
+            ds_clim.isel(time=slice(12)),
+            return_yearly_portion_suitable=True,
+            suitability_threshold=0.5,
+        )
+        xrt.assert_identical(result, expected)
+        assert result.time.dt.year.values.tolist() == [2000]
+        # drop_incomplete is ignored when returning the full suitability dataset
+        xrt.assert_identical(
+            model.run(ds_clim, drop_incomplete=True), model.run(ds_clim)
         )
 
     def test_run_temp_table(self):

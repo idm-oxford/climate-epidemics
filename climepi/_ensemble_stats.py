@@ -11,6 +11,35 @@ import xarray as xr
 from xarray.computation.computation import _ensure_numeric
 
 
+# Degree of the polynomial fitted by default to estimate internal variability.
+_DEFAULT_POLYFIT_DEG = 3
+
+
+def _polyfit_possible(ds_in: xr.Dataset, *, deg: int) -> bool:
+    # Whether a polynomial of degree deg fitted over time is determined, and leaves
+    # residuals to estimate the variance from: there must be more distinct time points
+    # than the degree, and more data points (in all realizations) than coefficients.
+    times = ds_in.sizes.get("time", 0)
+    return times > deg and times * ds_in.sizes.get("realization", 1) > deg + 1
+
+
+def _resolve_internal_variability_method(
+    ds_in: xr.Dataset,
+    internal_variability_method: Literal["direct", "polyfit", "splinefit"] | None,
+    *,
+    deg: int,
+) -> Literal["direct", "polyfit", "splinefit"]:
+    # The method characterizing internal variability: the one given, or by default
+    # computing statistics directly over several realizations, or else fitting a
+    # polynomial to a single realization if that leaves residuals to estimate the
+    # variance from (if not, internal variability is not estimated).
+    if internal_variability_method is not None:
+        return internal_variability_method
+    if ds_in.sizes.get("realization", 1) > 1 or not _polyfit_possible(ds_in, deg=deg):
+        return "direct"
+    return "polyfit"
+
+
 def _ensemble_stats_direct(
     ds_in: xr.Dataset, *, uncertainty_level: float
 ) -> xr.Dataset:
@@ -51,6 +80,11 @@ def _ensemble_stats_fit(
     # Call appropriate method to estimate ensemble mean and variance
     if internal_variability_method == "polyfit":
         assert deg is not None
+        if not _polyfit_possible(ds_in, deg=deg):
+            raise ValueError(
+                "Estimating internal variability with a polynomial fit of degree "
+                f"{deg} needs more than {deg + 1} time points."
+            )
         ds_mean, ds_var = _ensemble_mean_var_polyfit(ds_in, deg=deg)
     elif internal_variability_method == "splinefit":
         ds_mean, ds_var = _ensemble_mean_var_splinefit(ds_in, lam=lam)

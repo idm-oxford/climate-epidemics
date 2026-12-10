@@ -11,30 +11,35 @@ from climepi.epimod._base_classes import SuitabilityModel
 
 EXAMPLES: dict[str, dict[str, Any]] = {
     "mordecai_ae_aegypti_niche": {
+        "name": "Ae. aegypti niche (Mordecai et al.)",
         "temperature_range": [17.8, 34.6],
         "doc": "Posterior mean temperature range of suitability for virus transmission "
         "by Ae. aegypti from Mordecai et al., PLOS Negl Trop Dis, 2017 "
         "(https://doi.org/10.1371/journal.pntd.0005568).",
     },
     "mordecai_ae_albopictus_niche": {
+        "name": "Ae. albopictus niche (Mordecai et al.)",
         "temperature_range": [16.2, 31.6],
         "doc": "Posterior mean temperature range of suitability for virus transmission "
         "by Ae. albopictus from Mordecai et al., PLOS Negl Trop Dis, 2017 "
         "(https://doi.org/10.1371/journal.pntd.0005568).",
     },
     "ryan_ae_aegypti_niche": {
+        "name": "Ae. aegypti niche (Ryan et al.)",
         "temperature_range": [21.3, 34.0],
         "doc": "Temperature range of 97.5% posterior probability of suitability for "
         "virus transmission by Ae. aegypti from Ryan et al., PLOS Negl Trop Dis, 2019 "
         "(https://doi.org/10.1371/journal.pntd.0007213).",
     },
     "ryan_ae_albopictus_niche": {
+        "name": "Ae. albopictus niche (Ryan et al.)",
         "temperature_range": [19.9, 29.4],
         "doc": "Temperature range of 97.5% posterior probability of suitability for "
         "virus transmission by Ae. albopictus from Ryan et al., PLOS Negl Trop Dis, "
         "2019 (https://doi.org/10.1371/journal.pntd.0007213).",
     },
     "kaye_ae_aegypti_niche": {
+        "name": "Ae. aegypti niche (Kaye et al.)",
         "suitability_table_path": str(pathlib.Path(__file__).parent)
         + "/_example_data/kaye_ae_aegypti_niche.nc",
         "doc": "Median temperature/rainfall suitability region for Ae. aegypti from "
@@ -42,12 +47,14 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "(https://doi.org/10.1016/S2542-5196(24)00238-9).",
     },
     "yang_ae_aegypti_niche": {
+        "name": "Ae. aegypti niche (Yang et al.)",
         "temperature_range": [13.6, 36.55],
         "doc": "Temperature range in which the offspring number of Ae. aegypti is at "
         "least one from Yang et al., Epidemiol Infect, 2009 "
         "(https://doi.org/10.1017/S0950268809002040).",
     },
     "mordecai_ae_aegypti_suitability": {
+        "name": "Ae. aegypti relative suitability (Mordecai et al.)",
         "temperature_vals": np.arange(18, 37),
         "suitability_vals": np.array(
             [
@@ -77,6 +84,7 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "2017 (https://doi.org/10.1371/journal.pntd.0005568).",
     },
     "mordecai_ae_albopictus_suitability": {
+        "name": "Ae. albopictus relative suitability (Mordecai et al.)",
         "temperature_vals": np.arange(16, 35),
         "suitability_vals": np.array(
             [
@@ -106,36 +114,42 @@ EXAMPLES: dict[str, dict[str, Any]] = {
         "Dis, 2017 (https://doi.org/10.1371/journal.pntd.0005568).",
     },
     "villena_an_stephensi_p_falciparum_niche": {
+        "name": "An. stephensi niche for P. falciparum (Villena et al.)",
         "temperature_range": [15.3, 37.2],
         "doc": "Posterior median temperature range of suitability for P. falciparum "
         "malaria parasite transmission by An. stephensi from Villena et al., Ecology, "
         "2022 (https://doi.org/10.1002/ecy.3685).",
     },
     "villena_an_stephensi_p_vivax_niche": {
+        "name": "An. stephensi niche for P. vivax (Villena et al.)",
         "temperature_range": [15.7, 32.5],
         "doc": "Posterior median temperature range of suitability for P. vivax malaria "
         "parasite transmission by An. stephensi from Villena et al., Ecology, 2022 "
         "(https://doi.org/10.1002/ecy.3685).",
     },
     "villena_an_gambiae_p_falciparum_niche": {
+        "name": "An. gambiae niche for P. falciparum (Villena et al.)",
         "temperature_range": [19.1, 30.1],
         "doc": "Posterior median temperature range of suitability for P. falciparum "
         "malaria parasite transmission by An. gambiae from Villena et al., Ecology, "
         "2022 (https://doi.org/10.1002/ecy.3685).",
     },
     "villena_an_gambiae_p_vivax_niche": {
+        "name": "An. gambiae niche for P. vivax (Villena et al.)",
         "temperature_range": [19.2, 31.7],
         "doc": "Posterior median temperature range of suitability for P. vivax malaria "
         "parasite transmission by An. gambiae from Villena et al., Ecology, 2022 "
         "(https://doi.org/10.1002/ecy.3685).",
     },
     "taylor_hlb_range_niche": {
+        "name": "D. citri niche for HLB (Taylor et al.)",
         "temperature_range": [16, 33],
         "doc": "Approximate temperature range of suitability for HLB transmission by "
         "D. citri from Taylor et al., J Appl Ecol, 2019"
         "(https://doi.org/10.1111/1365-2664.13455).",
     },
     "parham_anopheles_niche": {
+        "name": "Anopheles niche (Parham et al.)",
         "temperature_range": [12.1606, 40],
         "precipitation_range": [0.0001, 50],
         "doc": "Temperature and precipitation ranges of suitability for Anopheles "
@@ -158,8 +172,10 @@ def get_example_model(name: str) -> SuitabilityModel:
     ----------
     name : str
         The name of the example model to return. A list of available example names can
-        be accessed as ``climepi.epimod.EXAMPLE_NAMES``, and a description of each
-        example can be accessed via the ``climepi.epimod.EXAMPLES`` dictionary (e.g.,
+        be accessed as ``climepi.epimod.EXAMPLE_NAMES``, and a short readable name
+        (shown in the app) and a description of each example can be accessed via the
+        ``climepi.epimod.EXAMPLES`` dictionary (e.g.,
+        ``climepi.epimod.EXAMPLES['mordecai_ae_aegypti_niche']['name']`` and
         ``climepi.epimod.EXAMPLES['mordecai_ae_aegypti_niche']['doc']``).
 
     Returns

@@ -2,14 +2,14 @@
 
 import pytest
 
-import climepi.app._app_construction as app_construction
+import climepi.app._server as app_server
 from climepi import app
 
 
 def test_lazy_getattr():
-    """Test that lazily-loaded attributes resolve to the _app_construction module."""
-    assert app.run_app is app_construction.run_app
-    assert app.get_logger is app_construction.get_logger
+    """Test that lazily-loaded attributes resolve to the _server module."""
+    assert app.run_app is app_server.run_app
+    assert app.get_logger is app_server.get_logger
 
 
 def test_lazy_getattr_invalid():

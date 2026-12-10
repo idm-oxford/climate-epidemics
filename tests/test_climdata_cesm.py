@@ -6,7 +6,6 @@ The CESMDataGetter class is tested.
 
 import pathlib
 import tempfile
-import time
 import types
 from unittest.mock import MagicMock, patch
 
@@ -137,25 +136,26 @@ class TestCESMDataGetter:
                 ),
             )
 
-    @patch.object(xr.Dataset, "to_netcdf", autospec=True)
-    def test_download_remote_data(self, mock_to_netcdf):
+    def test_download_remote_data(self, tmp_path):
         """
         Unit test for the _download_remote_data method of the CESMDataGetter class.
 
-        The download is mocked to avoid actually downloading the remote data.
+        A dask-backed local dataset stands in for the remote data. The progress of
+        writing it to the temporary file should be reported.
         """
         ds = xr.Dataset(
             data_vars={"chris": xr.DataArray(np.random.rand(6), dims=["ball"])}
         )
-        data_getter = CESMDataGetter()
-        data_getter._temp_save_dir = pathlib.Path(".")
-        data_getter._ds = ds
+        progress = MagicMock()
+        data_getter = CESMDataGetter(progress=progress)
+        data_getter._temp_save_dir = tmp_path
+        data_getter._ds = ds.chunk(ball=2)
         data_getter._download_remote_data()
         assert data_getter._temp_file_names == ["temp_data.nc"]
-        mock_to_netcdf.assert_called_once_with(
-            ds, pathlib.Path("temp_data.nc"), compute=False
-        )
-        mock_to_netcdf.return_value.compute.assert_called_once_with()
+        xrt.assert_identical(xr.load_dataset(tmp_path / "temp_data.nc"), ds)
+        calls = [call.args for call in progress.call_args_list]
+        assert calls[:2] == [("Downloading data...", None), ("Downloading data...", 0)]
+        assert calls[-1] == ("Downloading data...", 1)
 
     def test_open_temp_data(self):
         """
@@ -421,6 +421,7 @@ class TestLENS2DataGetter:
                 "coords": "minimal",
                 "compat": "override",
             },
+            "progressbar": False,
         }
         xrt.assert_identical(data_getter._ds, ds)
 
@@ -687,12 +688,12 @@ class TestGLENSDataGetter:
     @patch.object(xr, "open_mfdataset", autospec=True)
     @patch.object(xr, "combine_by_coords", autospec=True)
     @patch.object(siphon.catalog, "TDSCatalog")
-    @patch.object(time, "sleep", autospec=True)
+    @patch.object(GLENSDataGetter, "_wait", autospec=True)
     @pytest.mark.parametrize("frequency", ["daily", "monthly"])
     @pytest.mark.parametrize("scenario", ["rcp85", "sai"])
     def test_find_remote_data(
         self,
-        mock_sleep,
+        mock_wait,
         mock_catalog,
         mock_combine_by_coords,
         mock_open_mfdataset,
@@ -744,7 +745,13 @@ class TestGLENSDataGetter:
         )
         data_getter._find_remote_data()
 
-        assert mock_sleep.call_count == 2  # Two retries due to HTTPError
+        # Two retries due to HTTPError, each waiting 10 seconds
+        assert mock_wait.call_count == 2
+        for call in mock_wait.call_args_list:
+            assert call.args[1:] == (
+                10,
+                "Error opening a GLENS catalog (). Retrying in 10 seconds...",
+            )
 
         urls_expected = [
             f"https://data-osdf.rda.ucar.edu/ncar/rda/d651064/GLENS/{_scenario_str}"
@@ -770,6 +777,95 @@ class TestGLENSDataGetter:
         mock_combine_by_coords.assert_not_called()
         assert data_getter._ds is None
         assert sorted(data_getter._urls) == sorted(urls_expected)
+
+    @patch.object(
+        siphon.catalog, "TDSCatalog", side_effect=requests.exceptions.HTTPError
+    )
+    @patch.object(GLENSDataGetter, "_wait", autospec=True)
+    def test_find_remote_data_stops_retrying(self, mock_wait, mock_catalog):
+        """Return control to the caller when the GLENS catalog stays unavailable."""
+        data_getter = GLENSDataGetter(subset={"scenarios": ["rcp85"]})
+        with pytest.raises(requests.exceptions.HTTPError):
+            data_getter._find_remote_data()
+        assert mock_catalog.call_count == 3
+        assert mock_wait.call_count == 2
+
+    def test_interrupted_download_removes_scenario_scratch(self, monkeypatch, tmp_path):
+        """The child getter cleans up partial data for a multi-scenario request."""
+        scratch_dirs = []
+
+        def interrupt(getter):
+            scratch_dirs.append(getter._temp_save_dir)
+            (getter._temp_save_dir / "partial.nc").touch()
+            raise OSError("interrupted")
+
+        monkeypatch.setattr(GLENSDataGetter, "_find_remote_data", lambda self: None)
+        monkeypatch.setattr(GLENSDataGetter, "_download_remote_data", interrupt)
+        getter = GLENSDataGetter(
+            subset={"years": [2020], "realizations": [0]}, save_dir=tmp_path
+        )
+        with pytest.raises(OSError, match="interrupted"):
+            getter.get_data()
+        assert len(scratch_dirs) == 1
+        assert not scratch_dirs[0].exists()
+
+    @pytest.mark.parametrize("use_callback", [True, False])
+    def test_get_data_progress(self, use_callback, monkeypatch, tmp_path, capsys):
+        """
+        Test the progress reported by the get_data method for several scenarios.
+
+        The data getter for each scenario should report its progress, naming the
+        scenario, through the callback given to the original data getter (or by
+        default in the console, which should show where the data were saved once).
+        """
+        saved = set()
+
+        def _open_local_data(getter, **kwargs):
+            if not saved.issuperset(getter._subset["scenarios"]):
+                raise FileNotFoundError
+            getter._ds = MagicMock()
+
+        def _download_remote_data(getter):
+            getter._report_progress("Downloading file 1 of 1...", 0.5)
+
+        def _save_processed_data(getter):
+            getter._report_progress("Saving formatted data...", 1)
+            saved.update(getter._subset["scenarios"])
+
+        for name, method in [
+            ("_open_local_data", _open_local_data),
+            ("_find_remote_data", lambda getter: None),
+            ("_download_remote_data", _download_remote_data),
+            ("_open_temp_data", lambda getter: None),
+            ("_process_data", lambda getter: None),
+            ("_save_processed_data", _save_processed_data),
+        ]:
+            monkeypatch.setattr(GLENSDataGetter, name, method)
+        progress = MagicMock() if use_callback else None
+        getter = GLENSDataGetter(
+            subset={"years": [2020], "realizations": [0]},
+            save_dir=tmp_path,
+            progress=progress,
+        )
+        getter.get_data()
+        steps = [
+            (f"Scenario {scenario} ({number} of 2): {message}", fraction)
+            for number, scenario in enumerate(["rcp85", "sai"], start=1)
+            for message, fraction in [
+                ("Finding data on the server...", None),
+                ("Subsetting data...", None),
+                ("Downloading file 1 of 1...", 0.5),
+                ("Processing data...", None),
+                ("Saving formatted data...", 1),
+            ]
+        ]
+        if use_callback:
+            assert [call.args for call in progress.call_args_list] == steps
+            assert capsys.readouterr().out == ""
+        else:
+            assert capsys.readouterr().out.splitlines() == [
+                message for message, _ in steps
+            ] + [f"Formatted data saved to '{tmp_path}'."]
 
     def test_find_remote_data_errors(self):
         """Test cases where _find_remote_data should raise an error."""
@@ -807,7 +903,8 @@ class TestGLENSDataGetter:
 
         The parent method should be overriden if full_download is False.
         """
-        data_getter = GLENSDataGetter(frequency="daily")
+        progress = MagicMock()
+        data_getter = GLENSDataGetter(frequency="daily", progress=progress)
         data_getter._urls = [
             "some/url.edu/path/file1.nc",
             "some/url.edu/path/file2.nc",
@@ -821,6 +918,10 @@ class TestGLENSDataGetter:
         data_getter._download_remote_data()
         mock_parent_download.assert_not_called()
         assert mock_pooch_create.call_count == 3
+        # Each file is counted in the progress reported.
+        assert [call.args[0] for call in progress.call_args_list] == [
+            f"Downloading file {number} of 3..." for number in (1, 2, 3)
+        ]
         for kwargs in [
             {
                 "base_url": "some/url.edu/path",

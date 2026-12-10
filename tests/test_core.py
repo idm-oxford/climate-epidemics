@@ -5,6 +5,7 @@ The ClimEpiDatasetAccessor class is tested in this module.
 """
 
 import itertools
+import pickle
 from unittest.mock import patch
 
 import geoviews
@@ -14,10 +15,11 @@ import numpy.testing as npt
 import pytest
 import xarray as xr
 import xarray.testing as xrt
+import holoviews as hv
 import holoviews.testing as hvt
 from scipy.stats import norm
 
-from climepi import ClimEpiDatasetAccessor, _ensemble_stats, epimod
+from climepi import ClimEpiDatasetAccessor, _core, _ensemble_stats, epimod
 from climepi.testing.fixtures import generate_dataset
 
 
@@ -83,6 +85,7 @@ class TestSelGeo:
                 ds["lon"] = np.sort(ds["lon"].values % 360)
                 lon_expected = lon_expected % 360
             result = ds.climepi.sel_geo(location=location)
+            assert location in result["location"].attrs["geocoded_address"]
             npt.assert_equal(result["lon"].values, lon_expected)
             npt.assert_equal(result["lat"].values, lat_expected)
             npt.assert_equal(result["location"].values, location)
@@ -104,6 +107,7 @@ class TestSelGeo:
         lon = 125
         lat = 30
         result = ds.climepi.sel_geo(location, lat=lat, lon=lon)
+        assert "geocoded_address" not in result["location"].attrs
         npt.assert_equal(result["lon"].values, 120)
         npt.assert_equal(result["lat"].values, 30)
         npt.assert_equal(result["location"].values, "Mustafar")
@@ -120,6 +124,7 @@ class TestSelGeo:
         )
         result = ds.climepi.sel_geo(location=location_list)
         assert "location" in result.dims
+        assert "geocoded_address" not in result["location"].attrs
         npt.assert_equal(result["location"].values, location_list)
         assert "location" not in result["time_bnds"].dims
         xrt.assert_identical(result["time_bnds"], ds["time_bnds"])
@@ -246,6 +251,63 @@ class TestTemporalGroupAverage:
         xrt.assert_identical(result_bool, result_int)
         xrt.assert_identical(result_bool, result_float)
 
+    @pytest.mark.parametrize("calendar", ["noleap", "360_day", "standard"])
+    @pytest.mark.parametrize("has_bounds", [True, False])
+    def test_temporal_group_average_drop_incomplete(
+        self, frequency, calendar, has_bounds
+    ):
+        """
+        Test leaving out incomplete periods.
+
+        The daily data run from the start of 2000 to partway through February 2001, so
+        2001 and February 2001 should be left out. Calendars with and without leap days
+        are used, with times as numpy datetimes for the standard calendar. Bounds should
+        be added to data without time bounds.
+        """
+        use_cftime = calendar != "standard"
+        time_lb, time_rb = (
+            xr.date_range(
+                start, end, freq="D", calendar=calendar, use_cftime=use_cftime
+            )
+            for start, end in [
+                ("2000-01-01", "2001-02-14"),
+                ("2000-01-02", "2001-02-15"),
+            ]
+        )
+        time_bnds = xr.DataArray(np.array([time_lb, time_rb]).T, dims=("time", "bnds"))
+        time = time_bnds.mean(dim="bnds")
+        ds = xr.Dataset(
+            {
+                "temperature": ("time", np.random.rand(time.size)),
+                "time_bnds": time_bnds,
+            },
+            coords={"time": time},
+        )
+        ds.time.attrs.update(axis="T", bounds="time_bnds")
+        ds["time"].encoding.update(calendar=calendar)
+        if not has_bounds:
+            ds = ds.drop_vars("time_bnds")
+            del ds.time.attrs["bounds"]
+        result = ds.climepi.temporal_group_average(
+            frequency=frequency, drop_incomplete=True
+        )
+        last_complete = {"yearly": "2000", "monthly": "2001-01", "daily": None}
+        expected = ds.sel(
+            time=slice(None, last_complete[frequency])
+        ).climepi.temporal_group_average(frequency=frequency)
+        xrt.assert_identical(result, expected)
+        result_all = ds.climepi.temporal_group_average(frequency=frequency)
+        assert result_all.time.size == result.time.size + (frequency != "daily")
+
+    def test_temporal_group_average_without_calendar_encoding(self, frequency):
+        """Test with times whose calendar is not encoded (e.g. lazily opened data)."""
+        ds = generate_dataset(data_var="temperature", frequency="daily")
+        expected = ds.climepi.temporal_group_average(frequency=frequency)
+        ds["time"].encoding.pop("calendar", None)
+        result = ds.climepi.temporal_group_average(frequency=frequency)
+        xrt.assert_allclose(result, expected)
+        assert "calendar" not in ds["time"].encoding
+
 
 def test_yearly_average():
     """
@@ -273,6 +335,46 @@ def test_monthly_average():
     result = ds.climepi.monthly_average()
     expected = ds.climepi.temporal_group_average(frequency="monthly")
     xrt.assert_identical(result, expected)
+
+
+def test_yearly_average_drop_incomplete():
+    """
+    Test the yearly_average method with drop_incomplete=True.
+
+    The monthly test data (in a noleap calendar) run from January 2000 to March 2001,
+    so 2001 should be left out. Several data variables, one boolean, are averaged.
+    """
+    ds = generate_dataset(
+        data_var=["temperature", "precipitation"], frequency="monthly"
+    )
+    ds["precipitation"] = ds["precipitation"] > 0.5
+    result = ds.climepi.yearly_average(drop_incomplete=True)
+    expected = ds.isel(time=slice(12)).climepi.yearly_average()
+    xrt.assert_identical(result, expected)
+    xrt.assert_identical(result, ds.climepi.yearly_average().isel(time=[0]))
+    # Complete data are unchanged
+    xrt.assert_identical(
+        ds.isel(time=slice(12)).climepi.yearly_average(drop_incomplete=True), expected
+    )
+
+
+@pytest.mark.parametrize("method", ["yearly_average", "monthly_average"])
+def test_temporal_group_average_drop_incomplete_error(method):
+    """
+    Test that an error is raised if leaving out incomplete periods leaves none.
+
+    The error is pickled (e.g. from a dask.distributed worker) with its message.
+    """
+    ds = generate_dataset(frequency="daily")  # 28 January to 8 February 2000
+    period = {"yearly_average": "year", "monthly_average": "month"}[method]
+    with pytest.raises(
+        _core._IncompletePeriodsError, match=f"The data do not fully cover any {period}"
+    ) as error:
+        getattr(ds.climepi, method)(drop_incomplete=True)
+    assert error.value.period == period
+    unpickled = pickle.loads(pickle.dumps(error.value))
+    assert type(unpickled) is _core._IncompletePeriodsError
+    assert (str(unpickled), unpickled.period) == (str(error.value), period)
 
 
 class TestYearlyPortionSuitable:
@@ -377,6 +479,25 @@ class TestYearlyPortionSuitable:
         else:
             raise ValueError(f"Invalid frequency: {frequency}")
         assert "time_bnds" in result
+
+    @pytest.mark.parametrize("dtype", ["float64", "bool"])
+    def test_yearly_portion_suitable_drop_incomplete(self, dtype):
+        """
+        Test leaving out incomplete years.
+
+        The monthly test data run from January 2000 to March 2001, so 2001 should be
+        left out.
+        """
+        ds = generate_dataset(data_var="suitability", frequency="monthly", dtype=dtype)
+        result = ds.climepi.yearly_portion_suitable(
+            suitability_threshold=0.5, drop_incomplete=True
+        )
+        expected = ds.isel(time=slice(12)).climepi.yearly_portion_suitable(
+            suitability_threshold=0.5
+        )
+        xrt.assert_identical(result, expected)
+        result_all = ds.climepi.yearly_portion_suitable(suitability_threshold=0.5)
+        xrt.assert_identical(result, result_all.isel(time=[0]))
 
     def test_yearly_portion_suitable_var_names(self):
         """Test with different data variable names present in the dataset."""
@@ -796,6 +917,51 @@ def test_plot_time_series():
     hvt.assert_element_equal(result, expected)
 
 
+def test_plot_time_series_gap():
+    """Test that the plot_time_series method breaks lines at gaps in time."""
+    ds = generate_dataset(frequency="monthly").isel(time=[0, 1, 2, 12, 13, 14])
+    result = ds.climepi.plot_time_series(by=["lat", "lon"])
+    expected = _core._insert_time_gaps(ds["temperature"]).hvplot.line(
+        x="time", by=["lat", "lon"]
+    )
+    hvt.assert_element_equal(result, expected)
+    curve = result.last
+    assert len(curve) == 7
+    assert np.isnan(curve.dimension_values("temperature")[3])
+
+
+def test_plot_time_series_single_time():
+    """Test that the plot_time_series method plots a single time point as a point."""
+    ds = generate_dataset().isel(time=[1], lat=0, lon=0)
+    result = ds.climepi.plot_time_series()
+    expected = ds["temperature"].hvplot.scatter(x="time")
+    hvt.assert_element_equal(result, expected)
+
+
+@pytest.mark.parametrize("dim", ["realization", "model", "scenario"])
+def test_boolean_data(dim):
+    """
+    Test that ensemble statistics and time series plots treat booleans as 0 and 1.
+
+    Interpolated quantiles (over realizations, or models or scenarios directly) and
+    plot ranges fail for booleans.
+    """
+    ds = generate_dataset(extra_dims={dim: 3}, dtype=bool).isel(lat=0, lon=0)
+    ds_float = ds.assign(temperature=ds.temperature.astype(float))
+    for method in [
+        "ensemble_stats",
+        "variance_decomposition",
+        "uncertainty_interval_decomposition",
+    ]:
+        xrt.assert_identical(
+            getattr(ds.climepi, method)(internal_variability_method="direct"),
+            getattr(ds_float.climepi, method)(internal_variability_method="direct"),
+        )
+    result = ds.climepi.plot_time_series(by=dim)
+    assert result.dimension_values("temperature").dtype == float
+    hvt.assert_element_equal(result, ds_float.climepi.plot_time_series(by=dim))
+
+
 def test_plot_map():
     """
     Test the plot_map method of the ClimEpiDatasetAccessor class.
@@ -819,6 +985,143 @@ def test_plot_map():
     hvt.assert_element_equal(result.QuadMesh.I, quadmesh_expected)
     assert isinstance(result.Coastline.I, geoviews.element.geo.Feature)
     assert isinstance(result.Ocean.I, geoviews.element.geo.Feature)
+
+
+def test_plot_map_centers_longitudes():
+    """
+    Test that the plot_map method plots longitudes from 0 to 360 from -180 to 180.
+
+    The test dataset's longitudes (0, 1.875, 356.25 and 358.125) cover a region
+    around the prime meridian.
+    """
+    ds = generate_dataset(data_var="temperature").isel(time=0)
+    result = ds.climepi.plot_map(rasterize=False, project=False).QuadMesh.I.data
+    assert result.lon.values.tolist() == [-3.75, -1.875, 0, 1.875]
+    npt.assert_equal(
+        result.temperature.values,
+        ds.temperature.sel(lon=[356.25, 358.125, 0, 1.875]).values,
+    )
+
+
+@pytest.mark.parametrize("dim", ["lat", "lon"])
+def test_plot_map_single_row(dim):
+    """
+    Test that the plot_map method refuses a single latitude or longitude.
+
+    HoloViews cannot tell the extent of the cells (it draws a row at half height).
+    """
+    ds = generate_dataset(data_var="temperature").isel(time=0, **{dim: [1]})
+    with pytest.raises(ValueError, match="Maps need at least two latitudes"):
+        ds.climepi.plot_map()
+
+
+@pytest.mark.parametrize(
+    "lon,expected",
+    [
+        ([45, 135, 225, 315], [-135, -45, 45, 135]),  # global
+        ([170, 180, 190], [170, 180, 190]),  # crossing the antimeridian
+        ([-10, 0, 10], [-10, 0, 10]),  # already from -180 to 180
+        ([200], [200]),  # a single longitude
+    ],
+)
+def test_center_longitudes(lon, expected):
+    """Test the _center_longitudes function, which keeps regions contiguous."""
+    ds = xr.Dataset(
+        {"temperature": ("lon", np.arange(len(lon), dtype=float))},
+        coords={"lon": lon},
+    )
+    result = _core._center_longitudes(ds)
+    assert result.lon.values.tolist() == expected
+    # Values stay with their longitudes.
+    original = [value if value in lon else value % 360 for value in expected]
+    npt.assert_equal(result.temperature.values, ds.temperature.sel(lon=original).values)
+
+
+class TestInsertTimeGaps:
+    """Class for testing the _insert_time_gaps function."""
+
+    @pytest.mark.parametrize("use_cftime", [True, False])
+    def test_insert_time_gaps(self, use_cftime):
+        """Test that missing values are inserted at the midpoint of a gap in time."""
+        da = generate_dataset(frequency="monthly")["temperature"]
+        if not use_cftime:
+            da = da.convert_calendar("standard", use_cftime=False)
+        # Mid-March 2000 is followed by mid-January 2001 (306 days later).
+        da = da.isel(time=[0, 1, 2, 12, 13, 14])
+        result = _core._insert_time_gaps(da)
+        midpoint = xr.date_range(
+            "2000-08-16T12:00",
+            periods=1,
+            calendar="noleap" if use_cftime else "standard",
+            use_cftime=use_cftime,
+        )[0]
+        assert result["time"].values[3] == midpoint
+        assert result.isel(time=3).isnull().all()
+        xrt.assert_identical(result.drop_isel(time=3), da)
+
+    @pytest.mark.parametrize(
+        "frequency,time",
+        [
+            ("monthly", None),
+            ("daily", None),
+            ("yearly", None),
+            (  # yearly steps of 365 and 366 days
+                "monthly",
+                xr.date_range("2000", periods=15, freq="YS", use_cftime=False),
+            ),
+            (  # every other year
+                "monthly",
+                xr.date_range(
+                    "2000", periods=15, freq="2YS", calendar="noleap", use_cftime=True
+                ),
+            ),
+        ],
+    )
+    def test_insert_time_gaps_regular(self, frequency, time):
+        """Test that data without gaps in time are unchanged, including yearly data."""
+        da = generate_dataset(frequency=frequency)["temperature"]
+        if time is not None:
+            da = da.assign_coords(time=time)
+        result = _core._insert_time_gaps(da)
+        xrt.assert_identical(result, da)
+
+    @pytest.mark.parametrize(
+        "time_inds,gap_after",
+        [
+            ([0, 1, 2, 3, 14], None),  # a point after the last gap
+            ([0, 6, 7, 8, 9], None),  # a point before the first gap
+            ([0, 1, 7, 13, 14], None),  # a point between two gaps
+            ([0, 1, 2, 8, 9, 14], 2),  # a gap leaving two points or more on each side
+        ],
+    )
+    def test_insert_time_gaps_lone_point(self, time_inds, gap_after):
+        """
+        Test that a time point that a gap would leave on its own is not cut off.
+
+        Lines and areas cannot show a single point, so it is joined to its neighbors.
+        """
+        da = generate_dataset(frequency="monthly")["temperature"].isel(time=time_inds)
+        result = _core._insert_time_gaps(da)
+        if gap_after is None:
+            xrt.assert_identical(result, da)
+        else:
+            assert result.sizes["time"] == da.sizes["time"] + 1
+            assert result.isel(time=gap_after + 1).isnull().all()
+        npt.assert_array_equal(
+            _core._find_time_gaps(da), [] if gap_after is None else [gap_after + 1]
+        )
+
+    @pytest.mark.parametrize("time_inds", [0, [0], [0, 14], [2, 1, 0, 14]])
+    def test_insert_time_gaps_unchanged(self, time_inds):
+        """
+        Test that data are unchanged if gaps cannot be found.
+
+        This is the case for a single time point (with or without a time dimension),
+        two time points, or times that do not increase.
+        """
+        ds = generate_dataset(frequency="monthly").isel(time=time_inds)
+        result = _core._insert_time_gaps(ds)
+        xrt.assert_identical(result, ds)
 
 
 @pytest.mark.parametrize("fraction", [True, False])
@@ -869,6 +1172,26 @@ def test_plot_variance_decomposition(fraction):
         assert result.opts["ylabel"] == "Fraction of variance"
     else:
         assert result.opts["ylabel"] == "Variance of hello (there²)"
+
+
+def test_plot_variance_decomposition_gap():
+    """
+    Test the plot_variance_decomposition method with a gap in time.
+
+    The areas should be drawn separately on each side of the gap, matching the plots of
+    each part of the data.
+    """
+    ds = generate_dataset(
+        data_var="temperature",
+        frequency="monthly",
+        extra_dims={"scenario": 2, "model": 2, "realization": 3},
+    ).isel(lon=0, lat=0, time=[0, 1, 2, 12, 13, 14])
+    result = ds.climepi.plot_variance_decomposition()
+    assert isinstance(result, hv.Overlay)
+    assert len(result) == 2
+    for part, time_inds in zip(result, [[0, 1, 2], [3, 4, 5]], strict=True):
+        expected = ds.isel(time=time_inds).climepi.plot_variance_decomposition()
+        hvt.assert_element_equal(part, expected)
 
 
 class TestPlotUncertaintyIntervalDecomposition:
@@ -967,6 +1290,7 @@ class TestPlotUncertaintyIntervalDecomposition:
         """Test with no model uncertainty, estimating internal variability."""
         ds = generate_dataset(
             data_var="temperature",
+            frequency="monthly",
             extra_dims={"scenario": 17},
         ).isel(lon=0, lat=0)
         result = ds.climepi.plot_uncertainty_interval_decomposition()
@@ -976,6 +1300,59 @@ class TestPlotUncertaintyIntervalDecomposition:
             ("Area", "Internal_variability"),
             ("Curve", "Mean"),
         ]
+        # Internal variability is not estimated from too few time points to fit.
+        result = ds.isel(
+            time=[0, 1, 2]
+        ).climepi.plot_uncertainty_interval_decomposition()
+        assert list(result.data.keys()) == [
+            ("Area", "Scenario_uncertainty"),
+            ("Area", "I"),
+            ("Curve", "Mean"),
+        ]
+
+    def test_plot_uncertainty_interval_decomposition_gap(self):
+        """
+        Test with a gap in time.
+
+        Each area should be drawn separately on each side of the gap, and the baseline
+        should have missing values at the gap.
+        """
+        ds = generate_dataset(
+            data_var="temperature",
+            frequency="monthly",
+            extra_dims={"scenario": 2, "model": 2, "realization": 3},
+        ).isel(lon=0, lat=0, time=[0, 1, 2, 12, 13, 14])
+        result = ds.climepi.plot_uncertainty_interval_decomposition()
+        assert list(result.data.keys()) == [
+            ("Area", "Scenario_uncertainty", "I"),
+            ("Area", "Scenario_uncertainty", "II"),
+            ("Area", "I"),
+            ("Area", "II"),
+            ("Area", "Model_uncertainty", "I"),
+            ("Area", "Model_uncertainty", "II"),
+            ("Area", "III"),
+            ("Area", "IV"),
+            ("Area", "Internal_variability", "I"),
+            ("Area", "Internal_variability", "II"),
+            ("Curve", "Mean"),
+        ]
+        areas = [element for element in result if isinstance(element, hv.Area)]
+        for area, time_inds in zip(
+            areas, itertools.cycle([[0, 1, 2], [3, 4, 5]]), strict=False
+        ):
+            npt.assert_equal(
+                area.dimension_values("time"), ds["time"].values[time_inds]
+            )
+        da_decomp = ds.climepi.uncertainty_interval_decomposition()["temperature"]
+        npt.assert_allclose(
+            result.Area.Internal_variability.II.data.upper,
+            da_decomp.sel(level="internal_upper").isel(time=[3, 4, 5]),
+        )
+        baseline = result.Curve.Mean.dimension_values("temperature")
+        assert np.isnan(baseline[3])
+        npt.assert_allclose(
+            np.delete(baseline, 3), da_decomp.sel(level="baseline").values
+        )
 
 
 def test__process_data_var_argument():
