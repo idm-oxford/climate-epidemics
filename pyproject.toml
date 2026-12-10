@@ -56,12 +56,14 @@ siphon = "*"
 tqdm = "*"
 typing-extensions = "*"
 urllib3 = "*"
-version-pioneer = "*"
 xarray = "!=2025.7" # https://github.com/pydata/xarray/issues/10536
 xcdat = "*"
 
 [tool.pixi.pypi-dependencies]
 climepi = { path = ".", editable = true }
+
+[tool.pixi.feature.editable.dependencies]
+version-pioneer = "*" # imported by climepi/_version.py in the editable install
 
 [tool.pixi.feature.test.dependencies]
 pytest = "*"
@@ -100,12 +102,12 @@ python = "3.13.*"
 python = "3.14.*"
 
 [tool.pixi.environments]
-default = { features = ["test", "checks", "docs"], solve-group = "default" }
-ci = { features = ["test", "checks"], solve-group = "default" }
-test = { features = ["test"], solve-group = "default" }
-py312 = { features = ["py312", "test"], solve-group = "py312" }
-py313 = { features = ["py313", "test"], solve-group = "py313" }
-py314 = { features = ["py314", "test"], solve-group = "py314" }
+default = { features = ["editable", "test", "checks", "docs"], solve-group = "default" }
+ci = { features = ["editable", "test", "checks"], solve-group = "default" }
+test = { features = ["editable", "test"], solve-group = "default" }
+py312 = { features = ["py312", "editable", "test"], solve-group = "py312" }
+py313 = { features = ["py313", "editable", "test"], solve-group = "py313" }
+py314 = { features = ["py314", "editable", "test"], solve-group = "py314" }
 
 [tool.pixi.tasks]
 app = "python -m climepi.app"
