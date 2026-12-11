@@ -7,6 +7,7 @@ import signal
 import sys
 import traceback
 import warnings
+from pathlib import Path
 from threading import current_thread, main_thread
 from typing import Any, Callable, Literal, overload
 
@@ -29,6 +30,7 @@ def run_app(
     dask_distributed: bool = False,
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
+    local_files_root: str | os.PathLike | None = None,
     password: bool = False,
     enable_custom_clim_dataset: bool | None = None,
     custom_clim_data_dir: str | os.PathLike | None = None,
@@ -77,12 +79,24 @@ def run_app(
         Enable opening NetCDF files, or CSV time series, saved on the machine running
         the app as climate data, and saving retrieved data to its folders. App users can
         then open any such file that you can read, and save data to any folder that you
-        can write, so only enable this when running the app for yourself. Unless an
-        ``address`` is passed (see :func:`panel.serve()`), the app then listens on
-        ``localhost`` only, so that only that machine can open it. Other users of a
-        shared machine (e.g. an HPC login node) can still open it, so also pass
-        ``password=True`` there. The command-line launcher enables this option unless
-        ``--no-local-files`` is given.
+        can write, so only enable this when running the app for yourself, or pass
+        ``local_files_root`` to share one folder only. Unless an ``address`` is passed
+        (see :func:`panel.serve()`), the app then listens on ``localhost`` only, so that
+        only that machine can open it. Other users of a shared machine (e.g. an HPC
+        login node) can still open it, so also pass ``password=True`` there. The
+        command-line launcher enables this option unless ``--no-local-files`` is given.
+    local_files_root: str or pathlib.Path, optional
+        A folder to limit local files to (with ``enable_local_files=True``): app users
+        can then only open files in it and its subfolders, and only save or export
+        retrieved data there. Links are followed before paths are checked, so a link in
+        the folder cannot reach outside it, and the app's messages do not reveal what
+        exists outside it. Paths entered are taken from the folder, and the file dialogs
+        start there (files chosen elsewhere are refused). Anyone who can open the app
+        can still read every file in the folder that you can, and write there if
+        retrieval is enabled. Someone who can change the folder's contents could swap a
+        checked folder for a link in between the check and its use, so only offer
+        folders that app users cannot change outside the app. The command-line launcher
+        takes it as ``--local-files-root PATH``.
     password: bool
         Ask for a password before opening the app, made at random each time the app
         starts and shown in its output. Use this on a shared machine with
@@ -91,7 +105,8 @@ def run_app(
     enable_custom_clim_dataset: bool, optional
         No longer supported, and an error is raised if it is True. It allowed loading
         NetCDF files from one directory; use ``enable_local_files``, which lets app
-        users open files from any folder, instead.
+        users open files from any folder, instead, with ``local_files_root`` to limit
+        them to one folder.
     custom_clim_data_dir: str or pathlib.Path, optional
         No longer supported, and an error is raised if it is given (see
         ``enable_custom_clim_dataset``).
@@ -109,8 +124,10 @@ def run_app(
         raise ValueError(
             "'enable_custom_clim_dataset' and 'custom_clim_data_dir' are no longer "
             "supported. Pass 'enable_local_files=True' instead, which lets app users "
-            "open files from any folder on the computer running the app."
+            "open files from any folder on the computer running the app, with "
+            "'local_files_root' to limit them to one folder."
         )
+    root = _local_files_root(local_files_root, enable_local_files=enable_local_files)
     if enable_local_files or enable_climate_download:
         # App users can open any file on this computer, or download data to it, so
         # serve the app to this computer only, unless told otherwise.
@@ -123,11 +140,18 @@ def run_app(
         kwargs.setdefault("cookie_secret", secrets.token_urlsafe(32))
     logger = get_logger(name="setup")
     logger.info("Setting up the app")
-    if enable_local_files:
+    if root is not None:
+        logger.info(
+            f"Local files are enabled, limited to {root}: app users can open NetCDF "
+            "and CSV files in it that you can read, and save data to its folders that "
+            "you can write"
+        )
+    elif enable_local_files:
         logger.info(
             "Local files are enabled: app users can open NetCDF and CSV files that you "
             "can read, and save data to folders that you can write"
         )
+    if enable_local_files:
         if "basic_auth" not in kwargs and "oauth_provider" not in kwargs:
             logger.info(
                 "On a shared computer, run the app with a password (password=True, or "
@@ -161,6 +185,7 @@ def run_app(
             enable_custom_epi_model=enable_custom_epi_model,
             enable_climate_download=enable_climate_download,
             enable_local_files=enable_local_files,
+            local_files_root=root,
         )
 
     start = kwargs.get("start", True)
@@ -186,6 +211,7 @@ def run_app(
 # Addresses on which the app accepts connections from this computer only.
 _LOCAL_ADDRESSES = ("localhost", "127.0.0.1", "::1")
 
+
 # Library messages that need no action in the app: Bokeh draws dates in the standard
 # calendar, and Panel lays out each plot in two steps.
 _KNOWN_LOG_MESSAGES = (
@@ -201,6 +227,26 @@ class _KnownMessageFilter(logging.Filter):
         """Return whether to show a record."""
         message = record.getMessage()
         return not any(text in message for text in _KNOWN_LOG_MESSAGES)
+
+
+def _local_files_root(
+    local_files_root: str | os.PathLike | None, *, enable_local_files: bool
+) -> Path | None:
+    # Check the folder that local files are limited to, if any, and resolve its links
+    # once, so that changing a link later does not move it.
+    if local_files_root is None:
+        return None
+    if not enable_local_files:
+        raise ValueError(
+            "'local_files_root' limits local files to one folder, so it needs "
+            "'enable_local_files=True'."
+        )
+    root = Path(local_files_root).expanduser()
+    if not root.is_dir():
+        raise ValueError(
+            f"'local_files_root' must be a folder, and there is no folder at {root}."
+        )
+    return root.resolve()
 
 
 def _quiet_known_messages() -> None:
@@ -275,6 +321,7 @@ def _session(
     enable_custom_epi_model: bool,
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
+    local_files_root: Path | None = None,
 ) -> pn.template.BootstrapTemplate:
     # Create a session's controller and page, and clean up when it ends.
     get_logger(name="session").info("Session created")
@@ -285,6 +332,7 @@ def _session(
         enable_custom_epi_model=enable_custom_epi_model,
         enable_climate_download=enable_climate_download,
         enable_local_files=enable_local_files,
+        local_files_root=local_files_root,
     )
     template = build_page(
         controller,

@@ -25,9 +25,8 @@ def _run_async(coroutine):
         return executor.submit(asyncio.run, coroutine).result()
 
 
-@pytest.fixture
-def dialog():
-    """Return a local files dialog that records the data opened, as the app would."""
+def _recording_dialog(root=None):
+    # Make a local files dialog that records the data opened, as the app would.
     received = []
 
     def on_open(opener, name, done):
@@ -39,10 +38,17 @@ def dialog():
         received.append((dataset, name, source))
         done(None)
 
-    result = local_files.LocalFiles(on_open)
+    result = local_files.LocalFiles(on_open, root=root)
     result.received = received
+    return result
+
+
+@pytest.fixture
+def dialog():
+    """Return a local files dialog that records the data opened, as the app would."""
+    result = _recording_dialog()
     yield result
-    for dataset, _name, _source in received:
+    for dataset, _name, _source in result.received:
         dataset.close()
 
 
@@ -106,21 +112,34 @@ def test_open_netcdf_failure_closes_files(tmp_path):
     path.unlink()  # possible on Windows only once the file is closed
 
 
+@pytest.mark.parametrize("start", [None, Path('/data/it\'s "here"')])
 @pytest.mark.parametrize("folders", [False, True])
-def test_dialog_command_macos(folders):
-    """Test the AppleScript dialog that lists chosen paths on macOS."""
+def test_dialog_command_macos(folders, start):
+    """
+    Test the AppleScript dialog that lists chosen paths on macOS.
+
+    The folder the dialog starts in is passed to the script as an argument, rather than
+    written into it.
+    """
     with patch.object(local_files.sys, "platform", "darwin"):
-        [command] = local_files._dialog_commands(folders)
+        [command] = local_files._dialog_commands(folders, start=start)
     assert command[0] == "osascript"
-    assert command[1::2] == ["-e"] * (len(command) // 2)
-    script = command[2::2]
-    assert script[0] == "activate"
-    assert script[1].startswith(
+    lines = command[1:] if start is None else command[1:-1]
+    assert lines[::2] == ["-e"] * (len(lines) // 2)
+    script = lines[1::2]
+    assert script[:2] == ["on run argv", "activate"]
+    assert script[2].startswith(
         "set chosen to choose folder" if folders else "set chosen to choose file"
     )
-    assert script[1].endswith("with multiple selections allowed")
-    assert ('of type {"nc", "nc4", "csv"}' in script[1]) is not folders
-    assert script[-1] == "return chosenPaths"
+    assert script[2].endswith("with multiple selections allowed")
+    assert ('of type {"nc", "nc4", "csv"}' in script[2]) is not folders
+    assert ("default location (POSIX file (item 1 of argv))" in script[2]) is not (
+        start is None
+    )
+    assert script[-2:] == ["return chosenPaths", "end run"]
+    if start is not None:
+        assert command[-1] == str(start)
+        assert not any(str(start) in line for line in script)
 
 
 @pytest.mark.parametrize(
@@ -176,6 +195,9 @@ def test_dialog_command_windows(
     assert script.index("$owner.Show()") < script.index("ShowDialog($owner)")
     assert f"$dialog.{selection}" in script
     assert "$owner.Dispose()" in script
+    # The folder to start in is read from the environment, rather than written here.
+    start = "SelectedPath" if folders else "InitialDirectory"
+    assert f"$dialog.{start} = $env:CLIMEPI_DIALOG_FOLDER" in script
 
 
 @pytest.mark.parametrize(
@@ -196,6 +218,7 @@ def test_dialog_command_linux():
     ):
         [files] = local_files._dialog_commands(False)
         [folders] = local_files._dialog_commands(True)
+        [started] = local_files._dialog_commands(True, start=Path("/data/my data"))
     with (
         patch.object(local_files.sys, "platform", "linux"),
         patch.object(local_files.shutil, "which", return_value=None),
@@ -207,6 +230,9 @@ def test_dialog_command_linux():
     assert "--directory" not in files
     assert folders[:4] == start
     assert "--directory" in folders
+    assert not any(arg.startswith("--filename=") for arg in files + folders)
+    # A trailing separator opens the folder itself.
+    assert f"--filename={os.path.join(Path('/data/my data'), '')}" in started
     assert missing[0] == "zenity"
 
 
@@ -253,6 +279,28 @@ def test_choose_paths(platform, returncode, stderr, expected, monkeypatch):
             assert local_files.choose_paths(False) == expected
     mock_run.assert_called_once_with(
         command,
+        env={**os.environ, "CLIMEPI_DIALOG_FOLDER": ""},
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_choose_paths_start(platform, tmp_path, monkeypatch):
+    """Test that the dialog starts in a folder given, set in the environment too."""
+    monkeypatch.setenv("DISPLAY", ":0")
+    with (
+        patch.object(local_files.sys, "platform", platform),
+        patch.object(local_files.subprocess, "run", autospec=True) as mock_run,
+    ):
+        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="")
+        assert local_files.choose_paths(True, tmp_path) == []
+        command = local_files._dialog_commands(True, start=tmp_path)[0]
+    mock_run.assert_called_once_with(
+        command,
+        env={**os.environ, "CLIMEPI_DIALOG_FOLDER": str(tmp_path)},
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -312,14 +360,14 @@ def test_folder_field_choose(tmp_path):
     field = local_files.FolderField(label="Folder")
     during = []
 
-    def choose(folders):
+    def choose(folders, start):
         # Only one folder dialog is shown at a time.
-        during.append((folders, field._button.disabled, field._message.visible))
+        during.append((folders, start, field._button.disabled, field._message.visible))
         return [tmp_path]
 
     with patch.object(local_files, "choose_paths", side_effect=choose):
         _run_async(field._choose())
-    assert during == [(True, True, True)]
+    assert during == [(True, None, True, True)]
     assert not field._button.disabled
     assert not field._message.visible
     assert field.value == field._input.value == str(tmp_path)
@@ -353,6 +401,104 @@ def test_folder_field_path(tmp_path, monkeypatch):
     # A path copied from a file manager may be quoted.
     field.value = ' "missing" '
     assert field.path() == tmp_path / "missing"
+    # A path starting with ~ and a user name that does not exist is kept as it is.
+    field.value = "~nobody/data"
+    with patch.object(local_files.Path, "expanduser", side_effect=RuntimeError):
+        assert field.path() == tmp_path / "~nobody" / "data"
+
+
+def test_folder_field_root(tmp_path):
+    """
+    Test a FolderField limited to a folder.
+
+    Paths entered are taken from the folder, without expanding ~, and the dialog starts
+    there. Paths are not checked here (see `check_in_root`).
+    """
+    field = local_files.FolderField(label="Folder", root=tmp_path)
+    assert field._input.placeholder == f"Path of a folder in {tmp_path}"
+    field.value = "results"
+    assert field.path() == tmp_path / "results"
+    field.value = "~"
+    assert field.path() == tmp_path / "~"
+    field.value = str(tmp_path.parent)
+    assert field.path() == tmp_path.parent
+    with patch.object(
+        local_files, "choose_paths", return_value=[tmp_path]
+    ) as mock_choose:
+        _run_async(field._choose())
+    mock_choose.assert_called_once_with(True, tmp_path)
+    assert field.value == str(tmp_path)
+
+
+def test_check_in_root(tmp_path):
+    """
+    Test the check_in_root function.
+
+    Paths in the folder pass whether or not they exist, and paths outside it are refused
+    with the same message whether or not they exist.
+    """
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    (tmp_path / "root-other").mkdir()
+    (tmp_path / "outside.nc").touch()
+    local_files.check_in_root(tmp_path / "outside.nc", None)
+    for path in (root, root / "data", root / "missing.nc", root / "data/../x.nc"):
+        local_files.check_in_root(path, root)
+    messages = set()
+    for path in (
+        tmp_path / "outside.nc",
+        tmp_path / "missing.nc",
+        root / "../outside.nc",
+        # Not a subfolder, though its path starts with the folder's.
+        tmp_path / "root-other",
+        Path(tmp_path.anchor),
+    ):
+        with pytest.raises(ValueError) as info:
+            local_files.check_in_root(path, root)
+        messages.add(str(info.value))
+    assert messages == {
+        f"The app can only use files and folders in {root}, not links from there to "
+        "other places."
+    }
+    # Links that cannot be followed, such as a loop, are refused.
+    for error in (OSError, RuntimeError):
+        with (
+            patch.object(local_files.Path, "resolve", side_effect=error),
+            pytest.raises(ValueError, match="The app can only use files and folders"),
+        ):
+            local_files.check_in_root(root / "data", root)
+
+
+def test_check_in_root_links(tmp_path, make_link):
+    """
+    Test that check_in_root follows links before checking paths.
+
+    Links leading out of the folder are refused with the same message whether or not
+    what they lead to exists, while links leading into it are allowed.
+    """
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "a.nc").touch()
+    make_link(root / "file.nc", outside / "a.nc")
+    make_link(root / "dangling.nc", outside / "missing.nc")
+    make_link(root / "folder", outside)
+    make_link(root / "inside.nc", root / "real.nc")
+    make_link(tmp_path / "into", root)
+    messages = set()
+    for path in (
+        root / "file.nc",
+        root / "dangling.nc",
+        root / "folder",
+        root / "folder" / "a.nc",
+        root / "folder" / "missing.nc",
+    ):
+        with pytest.raises(ValueError) as info:
+            local_files.check_in_root(path, root)
+        messages.add(str(info.value))
+    assert len(messages) == 1
+    local_files.check_in_root(root / "inside.nc", root)
+    local_files.check_in_root(tmp_path / "into" / "a.nc", root)
 
 
 def test_check_save_folder(tmp_path):
@@ -410,14 +556,16 @@ def test_local_files_choose_folder(dialog, folder):
     path, ds = folder
     during = []
 
-    def choose(folders):
-        during.append((folders, dialog.choosing, dialog._choose_files_button.disabled))
+    def choose(folders, start):
+        during.append(
+            (folders, start, dialog.choosing, dialog._choose_files_button.disabled)
+        )
         return [path]
 
     dialog.modal.show()
     with patch.object(local_files, "choose_paths", side_effect=choose):
         _run_async(dialog._choose_folders())
-    assert during == [(True, True, True)]
+    assert during == [(True, None, True, True)]
     assert not dialog.choosing
     assert not dialog._choose_files_button.disabled
     assert not dialog.modal.open
@@ -441,7 +589,7 @@ def test_local_files_choose_files(dialog, folder):
     files = [path / "temperature.nc", path / "precipitation.nc"]
     with patch.object(local_files, "choose_paths", return_value=[]) as mock_choose:
         _run_async(dialog._choose_files())
-    mock_choose.assert_called_once_with(False)
+    mock_choose.assert_called_once_with(False, None)
     assert dialog._status.value == ""
     assert not dialog.received
 
@@ -489,6 +637,79 @@ def test_local_files_typed_path(dialog, folder, monkeypatch):
     assert dialog._status.value == ""
     [(_dataset, name, _source)] = dialog.received
     assert name == "london"
+
+
+def test_local_files_root(folder, tmp_path, monkeypatch):
+    """
+    Test that a LocalFiles dialog limited to a folder opens files in it only.
+
+    Paths entered are taken from the folder, without expanding ~, the dialogs start
+    there, and paths outside it are refused with the same message whether or not they
+    exist, before anything else is learned about them.
+    """
+    root, _ds = folder
+    (tmp_path / "outside.csv").write_text("date,temperature\n2001-01-01,1\n")
+    (tmp_path / "outside.nc").write_text("not a NetCDF file")
+    monkeypatch.chdir(tmp_path)
+    dialog = _recording_dialog(root=root)
+    try:
+        assert dialog._path.placeholder == (
+            f"Or enter the path of a file or folder in {root}"
+        )
+        dialog._path.value_input = "temperature.nc"
+        dialog._open_typed()
+        assert dialog._status.value == ""
+        [(_dataset, _name, source)] = dialog.received
+        assert source == local_files.NetcdfSource((str(root / "temperature.nc"),))
+        dialog._path.value_input = "~"
+        dialog._open_typed()
+        assert dialog._status.value == (
+            f"Could not open the data: There is no file or folder at {root / '~'}."
+        )
+        refused = (
+            f"Could not open the data: The app can only use files and folders in "
+            f"{root}, not links from there to other places."
+        )
+        for text in (
+            "../outside.csv",
+            "../missing.csv",
+            "../outside.nc",
+            "../missing.nc",
+            str(tmp_path),
+        ):
+            dialog._path.value_input = text
+            dialog._open_typed()
+            assert dialog._status.value == refused
+        with patch.object(
+            local_files, "choose_paths", return_value=[tmp_path / "outside.csv"]
+        ) as mock_choose:
+            _run_async(dialog._choose_files())
+        mock_choose.assert_called_once_with(False, root)
+        assert dialog._status.value == refused
+        assert len(dialog.received) == 1
+    finally:
+        for dataset, _name, _source in dialog.received:
+            dataset.close()
+
+
+def test_netcdf_files_root(folder, tmp_path, make_link):
+    """
+    Test that the NetCDF files in a chosen folder are checked against the root.
+
+    A link to a file outside the folder is refused whether or not the file exists, so
+    that the app does not reveal which.
+    """
+    root, _ds = folder
+    (tmp_path / "outside.nc").write_text("not a NetCDF file")
+    assert local_files._netcdf_files([root], root) == [
+        root / "precipitation.nc",
+        root / "temperature.nc",
+    ]
+    for target in (tmp_path / "outside.nc", tmp_path / "missing.nc"):
+        make_link(root / "linked.nc", target)
+        with pytest.raises(ValueError, match="The app can only use files and folders"):
+            local_files._netcdf_files([root], root)
+        (root / "linked.nc").unlink()
 
 
 def test_local_files_refused():

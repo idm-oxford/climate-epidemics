@@ -177,6 +177,7 @@ class Controller(param.Parameterized):
         enable_custom_epi_model: bool = True,
         enable_climate_download: bool = False,
         enable_local_files: bool = False,
+        local_files_root: pathlib.Path | None = None,
         **params: Any,
     ) -> None:
         self._task = SessionTask()
@@ -233,18 +234,25 @@ class Controller(param.Parameterized):
         # Retrieved data kept for the session only can be moved to a folder on the
         # computer running the app.
         export = self._export_retrieved if enable_local_files else None
+        # The folder local files are limited to, if any.
+        self._local_files_root = local_files_root
         if enable_climate_download:
             self.climate_download = ClimateDownload(
                 self._use_retrieved_climate,
                 allow_folders=enable_local_files,
                 on_export=export,
+                root=local_files_root,
             )
         self.local_files: LocalFiles | None = None
         if enable_local_files:
             self.local_files = LocalFiles(
-                self._load_local_climate, busy=self._task.param.busy
+                self._load_local_climate,
+                busy=self._task.param.busy,
+                root=local_files_root,
             )
-        self.notebook_download = NotebookDownload(self._notebook_file, export=export)
+        self.notebook_download = NotebookDownload(
+            self._notebook_file, export=export, root=local_files_root
+        )
         self.data_controls = self._build_controls()
         self._get_epi_model()
 
@@ -492,7 +500,11 @@ class Controller(param.Parameterized):
             # retired and could not be moved would otherwise be removed in between.
             with files.kept():
                 try:
-                    files.export(folder, [own.dataset for own in owners.values()])
+                    files.export(
+                        folder,
+                        [own.dataset for own in owners.values()],
+                        root=self._local_files_root,
+                    )
                 except Exception as exc:
                     error = exc
                 return {option: files.open_dataset() for option in owners}, error

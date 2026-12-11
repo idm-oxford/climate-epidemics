@@ -9,6 +9,7 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Event
 from unittest.mock import MagicMock, patch
 
@@ -416,6 +417,51 @@ def test_run_app_removed_options_default(mock_serve):
     server.stop()
 
 
+@patch("climepi.app._server._session", autospec=True)
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_local_files_root(mock_serve, mock_session, tmp_path, capsys):
+    """
+    Test limiting local files to a folder.
+
+    Its links are resolved once, at launch, it is logged, and each session is given it.
+    """
+    (tmp_path / "data").mkdir()
+    server = app_server.run_app(
+        start=False, enable_local_files=True, local_files_root=tmp_path / "data" / ".."
+    )
+    out = capsys.readouterr().out
+    assert f"Local files are enabled, limited to {tmp_path}: app users" in out
+    mock_serve.call_args.args[0]["/climepi_app"]()
+    assert mock_session.call_args.kwargs["local_files_root"] == tmp_path
+    server.stop()
+
+
+@pytest.mark.parametrize(
+    "options,message",
+    [
+        ({"local_files_root": "."}, "it needs 'enable_local_files=True'"),
+        (
+            {"enable_local_files": True, "local_files_root": "missing"},
+            "must be a folder, and there is no folder at missing",
+        ),
+        (
+            {"enable_local_files": True, "local_files_root": "data.nc"},
+            "must be a folder, and there is no folder at data.nc",
+        ),
+    ],
+)
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_local_files_root_errors(
+    mock_serve, options, message, tmp_path, monkeypatch
+):
+    """Test that local files can only be limited to a folder, with local files on."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data.nc").touch()
+    with pytest.raises(ValueError, match=message):
+        app_server.run_app(start=False, **options)
+    mock_serve.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "options,address,warns",
     [
@@ -510,7 +556,7 @@ def test_run_app_password_login(port, page, capsys):
 @pytest.mark.parametrize(
     "argv,options",
     [
-        ([], (False, True, True, False)),
+        ([], (False, True, True, None, False)),
         (
             [
                 "--dask-distributed",
@@ -518,8 +564,9 @@ def test_run_app_password_login(port, page, capsys):
                 "--no-local-files",
                 "--password",
             ],
-            (True, False, False, True),
+            (True, False, False, None, True),
         ),
+        (["--local-files-root", "data"], (False, True, True, "data", False)),
     ],
 )
 @patch("climepi.app._server.run_app", autospec=True)
@@ -527,14 +574,21 @@ def test_main(mock_run_app, argv, options):
     """
     Test the command-line launcher.
 
-    Retrieval and local files are enabled unless turned off, no password is asked for
-    unless requested, and the app listens on localhost only.
+    Retrieval and local files are enabled unless turned off, local files are limited to
+    a folder only if one is given, no password is asked for unless requested, and the
+    app listens on localhost only.
     """
     with patch.object(sys, "argv", ["climepi.app", *argv]):
         runpy.run_module("climepi.app", run_name="__main__")
-    names = ("dask_distributed", "enable_climate_download", "enable_local_files")
+    names = (
+        "dask_distributed",
+        "enable_climate_download",
+        "enable_local_files",
+        "local_files_root",
+        "password",
+    )
     mock_run_app.assert_called_once_with(
-        **dict(zip((*names, "password"), options, strict=True)), address="localhost"
+        **dict(zip(names, options, strict=True)), address="localhost"
     )
 
 
@@ -575,6 +629,7 @@ def test_session(mock_panel, mock_controller, mock_build_page):
         epi_model_example_names=["model"],
         enable_custom_epi_model=False,
         enable_local_files=True,
+        local_files_root=Path("/data"),
     )
     assert template == "a template"
     mock_controller.assert_called_once_with(
@@ -584,6 +639,7 @@ def test_session(mock_panel, mock_controller, mock_build_page):
         enable_custom_epi_model=False,
         enable_climate_download=False,
         enable_local_files=True,
+        local_files_root=Path("/data"),
     )
     mock_build_page.assert_called_once_with(
         mock_controller.return_value,
@@ -615,8 +671,13 @@ def test_setup_dask(mock_client, capsys):
         app_server._setup_dask(dask_distributed=True)
 
 
-def test_open_local_files(port, page, tmp_path):
-    """Test opening a folder of NetCDF files where it is saved and using it."""
+@pytest.mark.parametrize("limited", [False, True])
+def test_open_local_files(port, page, tmp_path, limited):
+    """
+    Test opening a folder of NetCDF files where it is saved and using it.
+
+    The dialog starts in the folder that local files are limited to, if any.
+    """
     ds = generate_dataset(data_var=["temperature", "precipitation"])
     bounds = ["time_bnds", "lat_bnds", "lon_bnds"]
     folder = tmp_path / "london"
@@ -629,7 +690,12 @@ def test_open_local_files(port, page, tmp_path):
         patch(
             "climepi.app._local_files.choose_paths", return_value=[folder]
         ) as mock_choose_paths,
-        _run_threaded_app(page, port=port, enable_local_files=True),
+        _run_threaded_app(
+            page,
+            port=port,
+            enable_local_files=True,
+            local_files_root=tmp_path if limited else None,
+        ),
     ):
         _wait_for_server_startup(port)
         page.goto(f"http://localhost:{port}/climepi_app")
@@ -638,7 +704,7 @@ def test_open_local_files(port, page, tmp_path):
         expect(
             page.get_by_role("status").filter(has_text="Data loaded: london")
         ).to_be_visible()
-        mock_choose_paths.assert_called_once_with(True)
+        mock_choose_paths.assert_called_once_with(True, tmp_path if limited else None)
         expect(page.get_by_label("Climate data option")).to_have_value("Local: london")
         expect(page.get_by_role("button", name="Choose folder")).to_be_hidden()
         controller = next(iter(pn.state.cache["controllers"].values()))

@@ -27,6 +27,13 @@ parser.add_argument(
     "retrieved data to its folders (on unless --no-local-files is given).",
 )
 parser.add_argument(
+    "--local-files-root",
+    metavar="PATH",
+    default=None,
+    help="Limit local files to this folder: app users can then only open files in it "
+    "and its subfolders, and only save data there.",
+)
+parser.add_argument(
     "--climate-download",
     action=argparse.BooleanOptionalAction,
     default=True,
@@ -47,6 +54,7 @@ run_app(
     dask_distributed=args.dask_distributed,
     enable_climate_download=args.climate_download,
     enable_local_files=args.local_files,
+    local_files_root=args.local_files_root,
     password=args.password,
     address="localhost",
 )
