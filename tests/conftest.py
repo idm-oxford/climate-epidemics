@@ -1,11 +1,16 @@
 """Shared fixtures for the climepi tests."""
 
+import asyncio
 import queue
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
 from unittest.mock import patch
 
 import pytest
 from geopy import Location
+
+_T = TypeVar("_T")
 
 
 @pytest.fixture(autouse=True)
@@ -56,3 +61,31 @@ def server_document() -> Iterator[ServerDocument]:
     with patch("climepi.app._background.pn") as mock_panel:
         mock_panel.state.curdoc = document
         yield document
+
+
+@pytest.fixture
+def run_async() -> Callable[[Coroutine[Any, Any, _T]], _T]:
+    """
+    Return a function that runs a coroutine to completion and returns its result.
+
+    The coroutine runs in a worker thread, as Playwright's browser tests leave an
+    event loop running in the main thread for the rest of the session. There,
+    asyncio.run fails, and Panel schedules async callbacks without running them.
+    """
+
+    def run(coroutine: Coroutine[Any, Any, _T]) -> _T:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(asyncio.run, coroutine).result()
+
+    return run
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """
+    Run the browser tests first.
+
+    Playwright leaves an event loop running in the main thread after them, so a test
+    that fails with that loop running then fails in every run, not only when run
+    after them.
+    """
+    items.sort(key=lambda item: "playwright" not in getattr(item, "fixturenames", ()))
