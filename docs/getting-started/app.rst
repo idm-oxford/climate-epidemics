@@ -24,6 +24,23 @@ size of downloads, so do not enable it in an app served to others (see `issue 10
 <https://github.com/idm-oxford/climate-epidemics/issues/102>`_); the app logs a warning
 if retrieval is enabled and another ``address`` is passed.
 
+To share one folder only, for example a project's data folder on a shared computer, or
+a curated set of datasets, also pass ``local_files_root``:
+
+.. code-block:: python
+
+    app.run_app(enable_local_files=True, local_files_root="~/projects/dengue/data")
+
+App users can then only open files in that folder and its subfolders, and only save or
+export retrieved data there (without ``enable_climate_download``, nothing is written).
+Links are followed before paths are checked, so a link in the folder cannot reach
+outside it, and the app's messages do not reveal what exists outside it. Paths entered
+in the app are taken from the folder, and the file dialogs start there. Anyone who can
+open the app can still read every file in the folder that you can, so combine it with a
+password on a shared computer. Someone who can change the folder's contents outside the
+app could swap a folder for a link between the app checking a path and using it, so
+offer a folder that app users cannot change otherwise.
+
 The app lists example datasets and models by short names, given by the ``"name"``
 entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
 use their keys. For example, the example datasets include **ERA5 London, 2020 (daily)**
@@ -39,8 +56,9 @@ application can also be run from the command line:
     (<ENV_NAME>) $ python -m climepi.app
 
 This enables retrieval and local files; add ``--no-climate-download`` or
-``--no-local-files`` to turn them off, or ``--password`` to ask for a password on a
-shared computer. The app it starts listens on ``localhost`` only.
+``--no-local-files`` to turn them off, ``--local-files-root PATH`` to limit local files to
+one folder, or ``--password`` to ask for a password on a shared computer. The app it
+starts listens on ``localhost`` only.
 
 In the local app, select **Retrieve online data** to request data from any source
 supported by :func:`~climepi.climdata.get_climate_data`. Choose the frequency, years

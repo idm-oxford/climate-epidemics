@@ -45,6 +45,8 @@ _CSV_VARIABLES = {
 _LOCAL_NOTE = "The data are read from the files on the computer that ran the app."
 _FILES_TITLE = "Choose NetCDF files, or a CSV file"
 _FOLDERS_TITLE = "Choose folders of NetCDF files"
+# The folder a dialog starts in, passed to PowerShell as data rather than code.
+_DIALOG_FOLDER_VARIABLE = "CLIMEPI_DIALOG_FOLDER"
 # Show a taskbar entry for the dialog even if Windows keeps the browser active.
 _WINDOWS_DIALOG_START = """
 $ErrorActionPreference = 'Stop'
@@ -64,11 +66,17 @@ $dialog = New-Object System.Windows.Forms.OpenFileDialog -Property @{{
     Title = '{_FILES_TITLE}'
     Filter = 'Climate data (*.nc, *.nc4, *.csv)|*.nc;*.nc4;*.csv|All files (*.*)|*.*'
 }}
+if ($env:{_DIALOG_FOLDER_VARIABLE}) {{
+    $dialog.InitialDirectory = $env:{_DIALOG_FOLDER_VARIABLE}
+}}
 """
-_WINDOWS_FOLDER_DIALOG = """
-$dialog = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{
+_WINDOWS_FOLDER_DIALOG = f"""
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{{
     Description = 'Choose a folder of NetCDF files'
-}
+}}
+if ($env:{_DIALOG_FOLDER_VARIABLE}) {{
+    $dialog.SelectedPath = $env:{_DIALOG_FOLDER_VARIABLE}
+}}
 """
 _WINDOWS_DIALOG_SHOW = """
 try {
@@ -291,14 +299,19 @@ class CsvSource:
         return [name for name in self.columns.values() if name != "time"]
 
 
-def _open_netcdf_paths(paths: Iterable[Path]) -> tuple[xr.Dataset, NetcdfSource]:
-    # Find the NetCDF files chosen, directly or in chosen folders, and open them.
-    files = _netcdf_files(paths)
+def _open_netcdf_paths(
+    paths: Iterable[Path], root: Path | None = None
+) -> tuple[xr.Dataset, NetcdfSource]:
+    # Find the NetCDF files chosen, directly or in chosen folders, and open them,
+    # refusing any outside the folder local files are limited to, if any.
+    files = _netcdf_files(paths, root)
     return open_netcdf(files), NetcdfSource(tuple(str(file) for file in files))
 
 
-def _open_csv(path: Path) -> tuple[xr.Dataset, CsvSource]:
-    # Find the columns and date format of a CSV time series, then read it.
+def _open_csv(path: Path, root: Path | None = None) -> tuple[xr.Dataset, CsvSource]:
+    # Find the columns and date format of a CSV time series, then read it, refusing a
+    # file outside the folder local files are limited to, if any.
+    check_in_root(path, root)
     source = CsvSource.from_file(path)
     return source.open(), source
 
@@ -340,9 +353,12 @@ def _date_readings(dates: pd.Series) -> list[tuple[dict[str, Any], pd.Series]]:
     return readings
 
 
-def _dialog_commands(folders: bool) -> list[list[str]]:
+def _dialog_commands(folders: bool, *, start: Path | None = None) -> list[list[str]]:
     # Return commands showing the system's dialog for choosing files or folders, to try
-    # in turn until one shows it, each printing every chosen path on its own line.
+    # in turn until one shows it, each printing every chosen path on its own line. The
+    # dialog starts in the given folder, which is passed to it as data rather than
+    # written into a script (on Windows, in an environment variable that choose_paths
+    # sets).
     if sys.platform == "darwin":
         choose = (
             f'choose folder with prompt "{_FOLDERS_TITLE}"'
@@ -350,7 +366,10 @@ def _dialog_commands(folders: bool) -> list[list[str]]:
             else f'choose file with prompt "{_FILES_TITLE}" '
             'of type {"nc", "nc4", "csv"}'
         )
+        if start is not None:
+            choose += " default location (POSIX file (item 1 of argv))"
         script = [
+            "on run argv",
             "activate",
             f"set chosen to {choose} with multiple selections allowed",
             'set chosenPaths to ""',
@@ -358,8 +377,10 @@ def _dialog_commands(folders: bool) -> list[list[str]]:
             "set chosenPaths to chosenPaths & POSIX path of chosenItem & linefeed",
             "end repeat",
             "return chosenPaths",
+            "end run",
         ]
-        return [["osascript", *(arg for line in script for arg in ("-e", line))]]
+        command = ["osascript", *(arg for line in script for arg in ("-e", line))]
+        return [command if start is None else [*command, str(start)]]
     if sys.platform == "win32":
         dialog = _WINDOWS_FOLDER_DIALOG if folders else _WINDOWS_FILES_DIALOG
         selected = "SelectedPath" if folders else "FileNames"
@@ -375,6 +396,9 @@ def _dialog_commands(folders: bool) -> list[list[str]]:
         "--multiple",
         "--separator=\n",
     ]
+    if start is not None:
+        # A trailing separator opens the folder itself.
+        command.append(f"--filename={os.path.join(start, '')}")
     if folders:
         return [[*command, "--directory", f"--title={_FOLDERS_TITLE}"]]
     return [
@@ -418,7 +442,7 @@ def _dialog_failed(result: subprocess.CompletedProcess[str]) -> bool:
     return result.returncode not in (0, 1)
 
 
-def choose_paths(folders: bool) -> list[Path]:
+def choose_paths(folders: bool, start: Path | None = None) -> list[Path]:
     """
     Show the system's dialog for choosing files or folders, and wait for a choice.
 
@@ -426,6 +450,9 @@ def choose_paths(folders: bool) -> list[Path]:
     ----------
     folders : bool
         Whether to choose folders rather than files.
+    start : pathlib.Path, optional
+        A folder for the dialog to start in. Paths elsewhere can still be chosen, so
+        check those returned.
 
     Returns
     -------
@@ -443,9 +470,11 @@ def choose_paths(folders: bool) -> list[Path]:
         # Zenity cannot open a window without a display (e.g. over SSH), and would
         # exit as if the dialog was canceled.
         raise OSError("No display is available for the file dialog.")
-    for command in _dialog_commands(folders):
+    env = {**os.environ, _DIALOG_FOLDER_VARIABLE: "" if start is None else str(start)}
+    for command in _dialog_commands(folders, start=start):
         result = subprocess.run(
             command,
+            env=env,
             capture_output=True,
             encoding="utf-8",
             errors="replace",
@@ -475,11 +504,15 @@ class FolderField(CompositeWidget):
 
     _composite_type = pn.Column
 
-    def __init__(self, **params: Any) -> None:
+    def __init__(self, *, root: Path | None = None, **params: Any) -> None:
         super().__init__(**params)
+        # The folder local files are limited to, if any.
+        self._root = root
         self._input = pn.widgets.TextInput(
             label=self.label,
-            placeholder="Path of a folder on this computer",
+            placeholder="Path of a folder on this computer"
+            if root is None
+            else f"Path of a folder in {root}",
             margin=(5, 8, 5, 10),
             sizing_mode="stretch_width",
             stylesheets=[LOCKED_FIELD_CSS],
@@ -516,7 +549,7 @@ class FolderField(CompositeWidget):
         self._button.disabled = True
         self._message.param.update(object=_dialog_prompt(), visible=True)
         try:
-            folders = await asyncio.to_thread(choose_paths, True)
+            folders = await asyncio.to_thread(choose_paths, True, self._root)
         except OSError:
             self._message.param.update(
                 object="The app could not show a folder dialog on this computer. "
@@ -534,6 +567,9 @@ class FolderField(CompositeWidget):
         """
         Return the folder entered, without checking it (see `check_save_folder`).
 
+        A relative path is taken from the folder that local files are limited to, if
+        any, or else from the app's working folder.
+
         Returns
         -------
         pathlib.Path
@@ -548,7 +584,57 @@ class FolderField(CompositeWidget):
         text = (self.value or "").strip().strip("\"'")
         if not text:
             raise ValueError("Enter or choose a folder.")
-        return Path(text).expanduser().absolute()
+        return _entered_path(text, self._root)
+
+
+def _entered_path(text: str, root: Path | None) -> Path:
+    # Return the absolute path of a file or folder entered. With a folder that local
+    # files are limited to, a relative path is taken from it, and "~" is not expanded,
+    # since an error would reveal whether the user named exists. Otherwise, a relative
+    # path is taken from the app's working folder, and "~" is expanded unless it names
+    # no user.
+    if root is not None:
+        return (root / text).absolute()
+    path = Path(text)
+    with contextlib.suppress(RuntimeError):
+        path = path.expanduser()
+    return path.absolute()
+
+
+def check_in_root(path: Path, root: Path | None) -> None:
+    """
+    Check that a path is in the folder that local files are limited to, if any.
+
+    Links are followed first, so that a link in the folder cannot reach outside it. The
+    path need not exist, and the error is the same whether or not it does, so that it
+    does not reveal what exists outside the folder. This reads the file system, so call
+    it outside the event loop, which a slow drive would otherwise hold up for every
+    session.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        The absolute path.
+    root : pathlib.Path, optional
+        The folder, with its links resolved, or None if local files are not limited.
+
+    Raises
+    ------
+    ValueError
+        If the path is outside the folder, or its links cannot be followed.
+    """
+    if root is None:
+        return
+    try:
+        inside = path.resolve().is_relative_to(root)
+    except (OSError, RuntimeError):
+        # E.g. a loop of links, which Python 3.12 reports as RuntimeError.
+        inside = False
+    if not inside:
+        raise ValueError(
+            f"The app can only use files and folders in {root}, not links from there "
+            "to other places."
+        )
 
 
 def check_save_folder(folder: Path) -> None:
@@ -574,20 +660,25 @@ def check_save_folder(folder: Path) -> None:
         raise ValueError(f"The app cannot save files in {folder}.")
 
 
-def _netcdf_files(paths: Iterable[Path]) -> list[Path]:
+def _netcdf_files(paths: Iterable[Path], root: Path | None = None) -> list[Path]:
     # Collect chosen files, and the NetCDF files directly in chosen folders, after
-    # checking that each is a NetCDF file.
+    # checking that each is a NetCDF file. With a folder that local files are limited
+    # to, every path is checked before anything else is learned about it, including
+    # the files in a chosen folder, since a link there could reach outside it.
     files: list[Path] = []
     for path in paths:
+        check_in_root(path, root)
         if path.is_dir():
+            candidates = [
+                child
+                for child in path.iterdir()
+                if child.suffix.lower() in _NETCDF_SUFFIXES
+                and not child.name.startswith(".")
+            ]
+            for child in candidates:
+                check_in_root(child, root)
             found = sorted(
-                (
-                    child
-                    for child in path.iterdir()
-                    if child.suffix.lower() in _NETCDF_SUFFIXES
-                    and not child.name.startswith(".")
-                    and child.is_file()
-                ),
+                (child for child in candidates if child.is_file()),
                 key=lambda child: child.name.casefold(),
             )
             if not found:
@@ -639,10 +730,13 @@ class LocalFiles(param.Parameterized):
         on_open: OpenData,
         *,
         busy: Any = False,
+        root: Path | None = None,
         **params: Any,
     ) -> None:
         super().__init__(**params)
         self._on_open = on_open
+        # The folder local files are limited to, if any.
+        self._root = root
         unavailable = pn.bind(
             lambda busy, choosing: busy or choosing, busy, self.param.choosing
         )
@@ -665,7 +759,9 @@ class LocalFiles(param.Parameterized):
             on_click=self._choose_folders,
         )
         self._path = pn.widgets.TextInput(
-            placeholder="Or enter the path of a file or folder",
+            placeholder="Or enter the path of a file or folder"
+            if root is None
+            else f"Or enter the path of a file or folder in {root}",
             sizing_mode="stretch_width",
         )
         self._path.param.watch(self._open_typed, "enter_pressed")
@@ -732,7 +828,7 @@ class LocalFiles(param.Parameterized):
         self.choosing = True
         self._set_status(_dialog_prompt(), "info")
         try:
-            paths = await asyncio.to_thread(choose_paths, folders)
+            paths = await asyncio.to_thread(choose_paths, folders, self._root)
         except OSError:
             self._set_status(
                 "The app could not show a file dialog on this computer. Enter a "
@@ -755,7 +851,7 @@ class LocalFiles(param.Parameterized):
                 "Enter the path of a NetCDF or CSV file, or a folder.", "warning"
             )
             return
-        self._open([Path(text).expanduser().absolute()])
+        self._open([_entered_path(text, self._root)])
 
     def _open(self, paths: list[Path]) -> None:
         # Hand the chosen files to the app to open in the background, where the files
@@ -766,11 +862,17 @@ class LocalFiles(param.Parameterized):
                 if len(paths) > 1:
                     raise ValueError("Open a CSV file on its own.")
                 self._set_status("Opening the file...", "info")
-                self._on_open(partial(_open_csv, paths[0]), paths[0].name, self._opened)
+                self._on_open(
+                    partial(_open_csv, paths[0], self._root),
+                    paths[0].name,
+                    self._opened,
+                )
             else:
                 self._set_status("Opening the files...", "info")
                 self._on_open(
-                    partial(_open_netcdf_paths, paths), _data_name(paths), self._opened
+                    partial(_open_netcdf_paths, paths, self._root),
+                    _data_name(paths),
+                    self._opened,
                 )
         except ValueError as exc:
             self._set_status(str(exc), "warning")

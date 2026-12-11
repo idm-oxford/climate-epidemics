@@ -33,7 +33,7 @@ from climepi.app._components import (
     name_point,
 )
 from climepi.app._downloads import DataExport, ExportData, RetrievedData
-from climepi.app._local_files import FolderField, check_save_folder
+from climepi.app._local_files import FolderField, check_in_root, check_save_folder
 from climepi.app._notebook import RetrievedSource
 from climepi.climdata import _base
 from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
@@ -259,11 +259,12 @@ class _RetrievalProgress:
 
 
 def _prepare_download(
-    request: _SubsetRequest, progress: _RetrievalProgress
+    request: _SubsetRequest, progress: _RetrievalProgress, root: Path | None = None
 ) -> RetrievedData:
     # Retrieve a subset and save it as climdata.get_climate_data does, in one NetCDF
-    # file per scenario, model, realization and location, reporting progress. Runs in a
-    # worker thread.
+    # file per scenario, model, realization and location, reporting progress, saving
+    # only in the folder that local files are limited to, if any. Runs in a worker
+    # thread.
     # HDF5 prints errors that it handles, such as netCDF checking whether a file it
     # creates exists, except in threads where they are silenced, as in the main one.
     # netCDF and h5py use the same HDF5 library, so silence them through h5py, whose
@@ -274,16 +275,21 @@ def _prepare_download(
     data_source = cast(_base.ClimateDataSource, request.source.data_source)
     # Check the folder before contacting any server. The file names do not depend on
     # the coordinates found for a place.
+    saved = False
     if request.folder is not None:
+        file_names = _base.get_climate_data_file_names(
+            data_source, request.frequency, subset
+        )
         try:
+            check_in_root(request.folder, root)
             check_save_folder(request.folder)
+            # Files of the selection already in the folder are opened, or replaced,
+            # so a link at one of their names must not lead out of the root.
+            for file_name in file_names:
+                check_in_root(request.folder / file_name, root)
         except ValueError as exc:
             raise _SubsetUnavailable(str(exc)) from exc
-    saved = request.folder is not None and _check_folder(
-        request.folder,
-        _base.get_climate_data_file_names(data_source, request.frequency, subset),
-        progress,
-    )
+        saved = _check_folder(request.folder, file_names, progress)
     address = ""
     if request.place:
         progress.report("Finding the place...")
@@ -423,6 +429,8 @@ class ClimateDownload:
     on_export : callable, optional
         Starts moving retrieved files from the temporary folder to a folder (see
         ``DataExport``). Data in the temporary folder can be exported if given.
+    root : pathlib.Path, optional
+        A folder, with its links resolved, that saving and exporting are limited to.
     """
 
     def __init__(
@@ -431,9 +439,11 @@ class ClimateDownload:
         *,
         allow_folders: bool = False,
         on_export: ExportData | None = None,
+        root: Path | None = None,
     ) -> None:
         self._on_open = on_open
         self._allow_folders = allow_folders
+        self._root = root
         self._sources = _base._data_getter_classes()
         self._result: RetrievedData | None = None
         self._progress: _RetrievalProgress | None = None
@@ -471,7 +481,9 @@ class ClimateDownload:
         self._save_to = pn.widgets.Select(
             label="Save to", options=_SAVE_PLACES, sizing_mode="stretch_width"
         )
-        self._folder = FolderField(label="Folder", sizing_mode="stretch_width")
+        self._folder = FolderField(
+            label="Folder", root=root, sizing_mode="stretch_width"
+        )
         self._folder_fields = pn.Column(
             self._folder,
             pn.pane.Markdown(
@@ -567,7 +579,9 @@ class ClimateDownload:
         )
         # Data in the temporary folder can be moved to a folder to keep them.
         self._export = (
-            None if on_export is None else DataExport(on_export, self._set_status)
+            None
+            if on_export is None
+            else DataExport(on_export, self._set_status, root=root)
         )
         self._export_button = pn.widgets.Button(
             label="Export data",
@@ -841,7 +855,7 @@ class ClimateDownload:
         self._set_working(True)
         progress = self._progress = _RetrievalProgress()
         work = asyncio.ensure_future(
-            asyncio.to_thread(_prepare_download, request, progress)
+            asyncio.to_thread(_prepare_download, request, progress, self._root)
         )
         try:
             while not work.done():
