@@ -24,6 +24,24 @@ size of downloads, so do not enable it in an app served to others (see `issue 10
 <https://github.com/idm-oxford/climate-epidemics/issues/102>`_); the app logs a warning
 if retrieval is enabled and another ``address`` is passed.
 
+To share one folder only, for example a project's data folder on a shared computer, or
+a curated set of datasets, also pass ``local_files_root``:
+
+.. code-block:: python
+
+    app.run_app(enable_local_files=True, local_files_root="~/projects/dengue/data")
+
+App users can then only open files in that folder and its subfolders, and only save or
+export retrieved data there (without ``enable_climate_download``, nothing is written).
+Links are followed before paths are checked, so a link in the folder cannot reach
+outside it, and the app's messages do not reveal what exists outside it. Paths on other
+network shares are refused without being read. Paths entered in the app are
+taken from the folder, and the file dialogs start there. Anyone who can open the app
+can still read every file in the folder that you can, so combine it with a password on
+a shared computer. Someone who can change the folder's contents outside the app could
+swap a folder for a link after the app has checked a path, while the app still reads
+the files there, so offer a folder that app users cannot change otherwise.
+
 The app lists example datasets and models by short names, given by the ``"name"``
 entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
 use their keys. For example, the example datasets include **ERA5 London, 2020 (daily)**
@@ -39,8 +57,9 @@ application can also be run from the command line:
     (<ENV_NAME>) $ python -m climepi.app
 
 This enables retrieval and local files; add ``--no-climate-download`` or
-``--no-local-files`` to turn them off, or ``--password`` to ask for a password on a
-shared computer. The app it starts listens on ``localhost`` only.
+``--no-local-files`` to turn them off, ``--local-files-root PATH`` to limit local files to
+one folder, or ``--password`` to ask for a password on a shared computer. The app it
+starts listens on ``localhost`` only.
 
 In the local app, select **Retrieve online data** to request data from any source
 supported by :func:`~climepi.climdata.get_climate_data`. Choose the frequency, years
@@ -49,7 +68,8 @@ year fields), and a point, place name, or bounding box. Longitudes run from -180
 (east positive, west negative) for every source; a box crossing the antimeridian has a
 west longitude above its east one (e.g. 170 and -170). You can also select scenarios,
 models, and realizations where applicable. Select **Find** next to a place name to see
-the address and coordinates found, with a link to a map, before retrieving data. While
+the address and coordinates found, with a link to a map, before retrieving data (each
+place field finds up to five places a minute, one at a time). While
 data are retrieved, the app shows each step with the time taken and, where it can be
 measured, how much of the step is done; select **Cancel** to stop at the next step.
 
@@ -78,7 +98,9 @@ Select **Open local files** to open your own NetCDF files, such as data saved ea
 with **Retrieve online data**. **Choose files** and **Choose folder** show your computer's
 file dialog, or you can enter the path of a file or folder instead. On Windows, if the
 dialog opens behind the browser, select **climepi file picker** on the taskbar (with
-PowerShell 7 installed, the folder dialog has the Explorer style). A folder contributes
+PowerShell 7 installed, the folder dialog has the Explorer style). If the app cannot
+show the dialog, for example on Linux without a display (as over SSH), it asks you to
+enter a path instead. A folder contributes
 the NetCDF files directly inside it, and several files are combined into one dataset by
 their coordinates, for example one file per variable or period. The data need a time
 coordinate, and latitude and longitude coordinates (named ``lat`` and ``lon``, with at
@@ -112,7 +134,8 @@ plotted group in its own color rather than by source of uncertainty, the color r
 maps (by default a range that leaves out Antarctica on the climate data tab, and the
 full range on the suitability tab), ocean and lake masks, or the axis range. **Download
 plot data** saves the data passed to the plotting function, as a CSV table or (for
-maps) a NetCDF file.
+maps) a NetCDF file; while the file is made, the button shows that it is busy and
+ignores further clicks.
 
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can
@@ -125,25 +148,30 @@ offers **Export data…** to move them to a folder before you download the noteb
 The application uses `Dask <https://docs.dask.org/en/latest/>`_ to lazily operate on
 climate data and parallelize computations. By default, the application will use the
 thread-based single-machine Dask scheduler. To instead use the distributed Dask
-scheduler (which may be slower in simple use cases but is more robust if running
-multiple instances of the application simultaneously), first start a local Dask cluster
-by running
-
-.. code-block:: console
-
-    (<ENV_NAME>) $ python -m climepi.app.cluster
-
-Then, from a separate terminal, initiate the application with the command
+scheduler (which may be slower in simple use cases but can help when several sessions
+compute at once), run
 
 .. code-block:: console
 
     (<ENV_NAME>) $ python -m climepi.app --dask-distributed
 
-The Dask cluster does not ask for the app's password, and other people signed in to the
-computer can connect to it and run code as you, so do not use the distributed scheduler
-on a shared computer (see `issue 101
-<https://github.com/idm-oxford/climate-epidemics/issues/101>`_). The app logs a warning
-if it is combined with a password.
+or pass ``dask_distributed=True`` to :func:`~climepi.app.run_app`. The app then starts a
+local Dask cluster of worker processes, and stops it when the app stops. The cluster's
+connections are encrypted with credentials made each time the app starts (which needs
+the `cryptography <https://cryptography.io/>`_ package), so other people signed in to
+the computer cannot use it. Its dashboard, whose address is shown in the app's output,
+only accepts connections from this computer and does not ask for a password, so they
+can see there the progress of computations, the code running and the workers' logs,
+but cannot run code. The workers keep their files in a new folder that only you can
+open. The worker processes import the script that started the app, so a script must
+call :func:`~climepi.app.run_app` under ``if __name__ == "__main__":``:
+
+.. code-block:: python
+
+    from climepi import app
+
+    if __name__ == "__main__":
+        app.run_app(dask_distributed=True)
 
 We welcome requests to improve the application or provide more advanced configuration
 options (see :doc:`/development/contributing`).

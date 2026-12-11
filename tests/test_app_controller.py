@@ -1395,6 +1395,39 @@ def test_export_retrieved(_, tmp_path):
         assert retrieved._users == 0 and retrieved.paths[0].exists()
 
 
+@patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+def test_local_files_root(_, tmp_path):
+    """
+    Test that a Controller limits local files to a folder, if given one.
+
+    Its dialogs take paths from the folder, and exporting retrieved data elsewhere is
+    refused, leaving them in the temporary folder.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    controller = app_controller.Controller(
+        enable_climate_download=True, enable_local_files=True, local_files_root=root
+    )
+    files = _retrieved_files("1")
+    try:
+        placeholder = f"Path of a folder in {root}"
+        assert controller.climate_download._folder._input.placeholder == placeholder
+        export = controller.notebook_download._export
+        assert export._folder._input.placeholder == placeholder
+        assert controller.local_files._path.placeholder.endswith(f" in {root}")
+        controller._use_retrieved_climate(files, _ignore)
+        outcomes = []
+        controller._export_retrieved(files, tmp_path, outcomes.append)
+        assert "The app can only use files and folders in" in str(outcomes.pop())
+        assert files.directory is not None and files.paths[0].exists()
+        controller._export_retrieved(files, root, outcomes.append)
+        assert outcomes == [None]
+        assert files.paths == [root / "lens2_monthly_2020.nc"]
+    finally:
+        controller.close()
+    files.retire()
+
+
 def test_export_retrieved_in_server(server_document, tmp_path):
     """
     Test exports that are refused, fail, or finish once the session has ended.

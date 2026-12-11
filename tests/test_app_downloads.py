@@ -1,6 +1,7 @@
 """Unit tests for the _downloads module of the app subpackage."""
 
 import asyncio
+import io
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -171,6 +172,34 @@ def test_check_export(tmp_path):
         saved.check_export(tmp_path)
 
 
+def test_check_export_root(tmp_path, make_link):
+    """
+    Test that retrieved data are only exported to the folder local files are limited to.
+
+    A link at the name of one of the files, which a file moved there would follow, is
+    refused if it leads out of the folder, whether or not what it leads to exists. The
+    export itself checks again, and moves nothing from a refused folder.
+    """
+    root = tmp_path / "root"
+    (root / "data").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    result = _retrieved()
+    result.check_export(root / "data", root)
+    refused = "The app can only use files and folders in"
+    for folder in (tmp_path / "outside", tmp_path / "missing"):
+        with pytest.raises(ValueError, match=refused):
+            result.check_export(folder, root)
+    for target in (tmp_path / "outside", tmp_path / "outside" / "a.nc"):
+        make_link(root / "data" / "a.nc", target)
+        with pytest.raises(ValueError, match=refused):
+            result.export(root / "data", root=root)
+        (root / "data" / "a.nc").unlink()
+    assert all(path.exists() for path in result.paths)
+    assert not any((tmp_path / "outside").iterdir())
+    result.export(root / "data", root=root)
+    assert result.paths == [root / "data" / "a.nc", root / "data" / "b.nc"]
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_failed_export_moves_files_back(tmp_path, partial):
     """
@@ -290,6 +319,40 @@ def test_data_export(tmp_path):
     assert host.messages[-1] == (f"These data are saved in {tmp_path}.", "neutral")
     assert not form.panel.visible
     result.retire()
+
+
+def test_data_export_root(tmp_path):
+    """
+    Test a DataExport form limited to a folder.
+
+    A relative folder is taken from it, and a folder outside it is refused before it is
+    checked further.
+    """
+    host = _Form()
+    form = downloads.DataExport(host.export, host.report, root=tmp_path)
+    assert form._folder._input.placeholder == f"Path of a folder in {tmp_path}"
+    result = _retrieved()
+    form.show(result)
+    checked = []
+    with patch.object(downloads, "check_save_folder", side_effect=checked.append):
+        form._folder.value = ".."
+        _run_async(form._move())
+        assert host.messages[-1] == (
+            f"The app can only use files and folders in {tmp_path}; links from there "
+            "to other places are not allowed.",
+            "warning",
+        )
+        assert not checked
+        (tmp_path / "data").mkdir()
+        form._folder.value = "data"
+        _run_async(form._move())
+    assert checked == [tmp_path / "data"]
+    assert host.exports == [(result, tmp_path / "data")]
+    result.retire()
+    notebook = downloads.NotebookDownload(io.BytesIO, export=host.export, root=tmp_path)
+    assert notebook._export._folder._input.placeholder == (
+        f"Path of a folder in {tmp_path}"
+    )
 
 
 def test_data_export_refused_while_busy(tmp_path):

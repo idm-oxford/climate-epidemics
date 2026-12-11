@@ -29,6 +29,7 @@ from climepi.app._components import (
     Checklist,
     explain_incomplete,
     incomplete_periods_note,
+    LargeFileDownload,
     PlaceFinder,
     StatusMessage,
     find_place,
@@ -879,10 +880,11 @@ class _Plotter:
         return PlotRecipe(layers, combine="+", post=post)
 
 
-async def _plot_data_file(plotter: _Plotter) -> io.BytesIO:
+async def _plot_data_file(plotter: _Plotter) -> tuple[str, io.BytesIO]:
     # Save the data of a plot in a file for a download, on a worker thread so that the
-    # session's other callbacks run meanwhile.
-    return io.BytesIO(await asyncio.to_thread(plotter.data_file))
+    # session's other callbacks run meanwhile, and name the file.
+    data = await asyncio.to_thread(plotter.data_file)
+    return plotter.data_file_name, io.BytesIO(data)
 
 
 class _PlotController(param.Parameterized):
@@ -976,13 +978,12 @@ class _PlotController(param.Parameterized):
             sizing_mode="stretch_width",
         )
         # The data of the plot shown, as in the notebook, for use elsewhere. Each plot
-        # shown sets the callback giving its data.
-        self.data_download = pn.widgets.FileDownload(
+        # shown sets the function making the file of its data.
+        self.data_download = LargeFileDownload(
             label="Download plot data",
             icon="download",
             color="primary",
             variant="outline",
-            embed=False,
             visible=False,
             margin=(12, 0, 0, 0),
         )
@@ -1300,15 +1301,17 @@ class _PlotController(param.Parameterized):
         self.view.objects = [output.view]
         self._plotter = plotter
         # A download started as the plot is replaced still gets the data of this plot.
-        self.data_download.callback = partial(_plot_data_file, plotter)
+        self.data_download.make_file = partial(_plot_data_file, plotter)
         self.plot_record = output.record
         self.display_status = ""
         self._update_display_precedence()
 
     def _clear_view(self) -> None:
-        # Remove the plot shown, and how it was made.
+        # Remove the plot shown, and how it was made, releasing its data (unless a
+        # download of them is running).
         self.view.clear()
         self._plotter = None
+        self.data_download.make_file = None
         self.plot_record = None
         self._update_display_precedence()
 
@@ -1371,8 +1374,6 @@ class _PlotController(param.Parameterized):
         self.param.group_colors.precedence = 1 if groups else -1
         self.display_controls.visible = shown in ("map", "time series")
         self.data_download.visible = shown is not None
-        if self._plotter is not None:
-            self.data_download.filename = self._plotter.data_file_name
 
     @param.depends("plot_type", watch=True)
     def _update_variable_param_choices(self) -> None:

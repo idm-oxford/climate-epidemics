@@ -616,6 +616,62 @@ def test_save_to_folder_needs_local_files(tmp_path):
     dialog.close()
 
 
+def test_save_folder_root(monkeypatch, tmp_path, make_link):
+    """
+    Test that retrieved data are only saved in the folder that local files are limited to.
+
+    A relative folder is taken from it. A folder outside it, or a link at the name of
+    one of the selection's files leading out of it, is refused before contacting any
+    server, with the same message whether or not what it leads to exists.
+    """
+    root = tmp_path / "root"
+    (root / "results").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    (tmp_path / "outside" / "data.nc").write_text("other data")
+    found = []
+    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter, found.append)
+    dialog = retrieval.ClimateDownload(
+        lambda *_: None, allow_folders=True, on_export=_export_now, root=root
+    )
+    try:
+        assert dialog._folder._input.placeholder == f"Path of a folder in {root}"
+        assert dialog._export._folder._input.placeholder == (
+            f"Path of a folder in {root}"
+        )
+        dialog._longitude.value, dialog._latitude.value = 1, 52
+        dialog._save_to.value = "folder"
+        refused = (
+            f"The app can only use files and folders in {root}; links from there to "
+            "other places are not allowed."
+        )
+        checked = []
+        with patch.object(retrieval, "check_save_folder", side_effect=checked.append):
+            for folder in ("../outside", "../missing", str(tmp_path)):
+                dialog._folder.value = folder
+                _run_async(dialog._retrieve())
+                assert dialog._status.value == refused
+                assert dialog._status.tone == "warning"
+        assert not checked
+        dialog._folder.value = "results"
+        request = dialog._request()
+        assert request.folder == root / "results"
+        [file_name] = retrieval._base.get_climate_data_file_names(
+            "lens2", request.frequency, request.subset
+        )
+        link = root / "results" / file_name
+        for target in (tmp_path / "outside" / "data.nc", tmp_path / "outside" / "x.nc"):
+            make_link(link, target)
+            _run_async(dialog._retrieve())
+            assert dialog._status.value == refused
+            link.unlink()
+        assert not found
+        _run_async(dialog._retrieve())
+        assert dialog._status.value == f"Climate data saved to {root / 'results'}."
+        assert dialog._result.paths == [link]
+    finally:
+        dialog.close()
+
+
 def test_unwritable_save_folder(dialog, tmp_path):
     """Test that a folder the app cannot write to is explained before retrieving."""
     dialog._longitude.value, dialog._latitude.value = 1, 52
@@ -808,14 +864,14 @@ def test_close_during_retrieval(dialog, monkeypatch, canceled):
     outcomes = []
     prepare = retrieval._prepare_download
 
-    def prepare_download(request, progress):
+    def prepare_download(request, progress, root=None):
         started.set()
         assert release.wait(10)
         if not canceled:
             # A retrieval that reports no more steps still finishes.
             progress = retrieval._RetrievalProgress()
         try:
-            result = prepare(request, progress)
+            result = prepare(request, progress, root)
         except retrieval._RetrievalCanceled:
             outcomes.append("canceled")
             raise

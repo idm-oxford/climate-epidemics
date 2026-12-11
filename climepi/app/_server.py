@@ -5,18 +5,21 @@ import os
 import secrets
 import signal
 import sys
+import tempfile
 import traceback
 import warnings
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from threading import current_thread, main_thread
 from typing import Any, Callable, Literal, overload
 
 import bokeh
 import panel as pn
 import param
-from dask.distributed import Client
+from dask.distributed import Client, LocalCluster, Security
 
 from climepi.app._controller import Controller
-from climepi.app._dask_port_address import DASK_SCHEDULER_ADDRESS
 from climepi.app._layout import build_page
 
 
@@ -29,6 +32,7 @@ def run_app(
     dask_distributed: bool = False,
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
+    local_files_root: str | os.PathLike | None = None,
     password: bool = False,
     enable_custom_clim_dataset: bool | None = None,
     custom_clim_data_dir: str | os.PathLike | None = None,
@@ -54,13 +58,18 @@ def run_app(
         Whether to enable the option to specify a custom temperature range in which
         transmission can occur. Default is ``True``.
     dask_distributed: bool
-        Whether to use the Dask distributed scheduler. Default is ``False``. If
-        ``False``, the Dask single-machine scheduler using threads will be used. To
-        use the distributed scheduler, a Dask local cluster must be started from a
-        separate terminal by running ``python -m climepi.app.cluster`` before starting
-        the app. Other users of the machine can connect to that cluster, and run code
-        as you, without the app's password, so do not use it on a shared machine (see
-        https://github.com/idm-oxford/climate-epidemics/issues/101).
+        Whether to use the Dask distributed scheduler. Default is ``False``, which uses
+        the Dask single-machine scheduler with threads. If ``True``, the app starts a
+        Dask local cluster of worker processes, and stops it when the app stops. The
+        cluster's connections are encrypted with credentials made each time the app
+        starts (which needs the ``cryptography`` package), so other users of the
+        machine cannot connect to it. Its dashboard, whose address is shown in the
+        app's output, listens on ``127.0.0.1`` only and has no password, so other
+        users of the machine can see there the progress of computations, the code
+        running and the workers' logs, but cannot run code. The workers keep their
+        files in a new folder that only the app's user can open. The worker processes
+        import the script that started the app, so a script must call ``run_app``
+        under ``if __name__ == "__main__":``.
     enable_climate_download: bool
         Enable retrieving climate data from the sources supported by
         :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
@@ -77,12 +86,24 @@ def run_app(
         Enable opening NetCDF files, or CSV time series, saved on the machine running
         the app as climate data, and saving retrieved data to its folders. App users can
         then open any such file that you can read, and save data to any folder that you
-        can write, so only enable this when running the app for yourself. Unless an
-        ``address`` is passed (see :func:`panel.serve()`), the app then listens on
-        ``localhost`` only, so that only that machine can open it. Other users of a
-        shared machine (e.g. an HPC login node) can still open it, so also pass
-        ``password=True`` there. The command-line launcher enables this option unless
-        ``--no-local-files`` is given.
+        can write, so only enable this when running the app for yourself, or pass
+        ``local_files_root`` to share one folder only. Unless an ``address`` is passed
+        (see :func:`panel.serve()`), the app then listens on ``localhost`` only, so that
+        only that machine can open it. Other users of a shared machine (e.g. an HPC
+        login node) can still open it, so also pass ``password=True`` there. The
+        command-line launcher enables this option unless ``--no-local-files`` is given.
+    local_files_root: str or pathlib.Path, optional
+        A folder to limit local files to (with ``enable_local_files=True``): app users
+        can then only open files in it and its subfolders, and only save or export
+        retrieved data there. Links are followed before paths are checked, so a link in
+        the folder cannot reach outside it, and the app's messages do not reveal what
+        exists outside it. Paths entered are taken from the folder, and the file dialogs
+        start there (files chosen elsewhere are refused). Anyone who can open the app
+        can still read every file in the folder that you can, and write there if
+        retrieval is enabled. Someone who can change the folder's contents could swap a
+        checked folder for a link in between the check and its use, so only offer
+        folders that app users cannot change outside the app. The command-line launcher
+        takes it as ``--local-files-root PATH``.
     password: bool
         Ask for a password before opening the app, made at random each time the app
         starts and shown in its output. Use this on a shared machine with
@@ -91,7 +112,8 @@ def run_app(
     enable_custom_clim_dataset: bool, optional
         No longer supported, and an error is raised if it is True. It allowed loading
         NetCDF files from one directory; use ``enable_local_files``, which lets app
-        users open files from any folder, instead.
+        users open files from any folder, instead, with ``local_files_root`` to limit
+        them to one folder.
     custom_clim_data_dir: str or pathlib.Path, optional
         No longer supported, and an error is raised if it is given (see
         ``enable_custom_clim_dataset``).
@@ -102,6 +124,8 @@ def run_app(
     -------
     panel.io.server.Server or panel.io.threads.StoppableThread
         The server or thread running the app (return value of :func:`panel.serve()`).
+        Unless ``threaded`` or ``start=False`` is passed, this is returned once the app
+        has been stopped with Ctrl+C.
     """
     if enable_custom_clim_dataset or custom_clim_data_dir is not None:
         # The replacement opens files from any folder, so callers must choose it.
@@ -109,8 +133,10 @@ def run_app(
         raise ValueError(
             "'enable_custom_clim_dataset' and 'custom_clim_data_dir' are no longer "
             "supported. Pass 'enable_local_files=True' instead, which lets app users "
-            "open files from any folder on the computer running the app."
+            "open files from any folder on the computer running the app, with "
+            "'local_files_root' to limit them to one folder."
         )
+    root = _local_files_root(local_files_root, enable_local_files=enable_local_files)
     if enable_local_files or enable_climate_download:
         # App users can open any file on this computer, or download data to it, so
         # serve the app to this computer only, unless told otherwise.
@@ -123,11 +149,18 @@ def run_app(
         kwargs.setdefault("cookie_secret", secrets.token_urlsafe(32))
     logger = get_logger(name="setup")
     logger.info("Setting up the app")
-    if enable_local_files:
+    if root is not None:
+        logger.info(
+            f"Local files are enabled, limited to {root}: app users can open NetCDF "
+            "and CSV files in it that you can read, and save data to its folders that "
+            "you can write"
+        )
+    elif enable_local_files:
         logger.info(
             "Local files are enabled: app users can open NetCDF and CSV files that you "
             "can read, and save data to folders that you can write"
         )
+    if enable_local_files:
         if "basic_auth" not in kwargs and "oauth_provider" not in kwargs:
             logger.info(
                 "On a shared computer, run the app with a password (password=True, or "
@@ -142,13 +175,6 @@ def run_app(
             "computer, so do not enable retrieval in an app served to others (see "
             "https://github.com/idm-oxford/climate-epidemics/issues/102)"
         )
-    if dask_distributed and "basic_auth" in kwargs:
-        logger.warning(
-            "Other users of this computer can connect to the Dask cluster, and run "
-            "code as you, without the app's password, so do not use the Dask "
-            "distributed scheduler on a shared computer (see "
-            "https://github.com/idm-oxford/climate-epidemics/issues/101)"
-        )
     _quiet_known_messages()
 
     _setup_dask(dask_distributed=dask_distributed)
@@ -161,6 +187,7 @@ def run_app(
             enable_custom_epi_model=enable_custom_epi_model,
             enable_climate_download=enable_climate_download,
             enable_local_files=enable_local_files,
+            local_files_root=root,
         )
 
     start = kwargs.get("start", True)
@@ -171,7 +198,12 @@ def run_app(
         kwargs_serve.pop("start", None)  # remove start from kwargs
     else:
         kwargs_serve["start"] = False  # don't start until later
-    server = pn.serve({"/climepi_app": session}, **kwargs_serve)
+    try:
+        server = pn.serve({"/climepi_app": session}, **kwargs_serve)
+    except BaseException:
+        # E.g. the port is in use: stop the Dask cluster rather than leave it running.
+        _close_dask()
+        raise
 
     _set_shutdown(server, threaded=threaded)
 
@@ -179,12 +211,18 @@ def run_app(
 
     if start and not threaded:
         server.start()
-        server.io_loop.start()
+        try:
+            server.io_loop.start()
+        except KeyboardInterrupt:
+            # Ctrl+C has closed the sessions (see _set_shutdown). Stop the server too,
+            # freeing its port, and return without a traceback.
+            server.stop()
     return server
 
 
 # Addresses on which the app accepts connections from this computer only.
 _LOCAL_ADDRESSES = ("localhost", "127.0.0.1", "::1")
+
 
 # Library messages that need no action in the app: Bokeh draws dates in the standard
 # calendar, and Panel lays out each plot in two steps.
@@ -201,6 +239,26 @@ class _KnownMessageFilter(logging.Filter):
         """Return whether to show a record."""
         message = record.getMessage()
         return not any(text in message for text in _KNOWN_LOG_MESSAGES)
+
+
+def _local_files_root(
+    local_files_root: str | os.PathLike | None, *, enable_local_files: bool
+) -> Path | None:
+    # Check the folder that local files are limited to, if any, and resolve its links
+    # once, so that changing a link later does not move it.
+    if local_files_root is None:
+        return None
+    if not enable_local_files:
+        raise ValueError(
+            "'local_files_root' limits local files to one folder, so it needs "
+            "'enable_local_files=True'."
+        )
+    root = Path(local_files_root).expanduser()
+    if not root.is_dir():
+        raise ValueError(
+            f"'local_files_root' must be a folder, and there is no folder at {root}."
+        )
+    return root.resolve()
 
 
 def _quiet_known_messages() -> None:
@@ -250,21 +308,65 @@ def get_logger(name: str) -> logging.Logger:
 
 
 def _setup_dask(dask_distributed: bool) -> None:
-    # Connect to a Dask local cluster if requested.
+    # Start a Dask local cluster for the app, if requested. Its connections are
+    # encrypted with credentials made for this run, which only the app's processes
+    # have, so that other users of the computer cannot use it, and its dashboard
+    # listens on this computer only, on a free port.
     logger = get_logger(name="setup")
-    if dask_distributed:
-        try:
-            client = Client(DASK_SCHEDULER_ADDRESS)
-            pn.state.cache["dask_client"] = client
-            logger.info("Client connected to Dask local cluster")
-        except OSError as e:
-            raise OSError(
-                "Error connecting to Dask local cluster. Note that the cluster should "
-                "be started separately by running `python -m climepi.app.cluster` (in "
-                "a separate terminal) before starting the app."
-            ) from e
-    else:
+    if not dask_distributed:
         logger.info("Using the Dask single-machine scheduler")
+        return
+    try:
+        security = Security.temporary()
+    except ImportError as exc:
+        raise ImportError(
+            "The Dask distributed scheduler needs the cryptography package, which the "
+            "app uses to encrypt connections to its Dask cluster. Install "
+            "cryptography, or run the app without the distributed scheduler."
+        ) from exc
+    logger.info("Starting a Dask local cluster")
+    # The scheduler and workers keep their files (e.g. data spilled to disk) in a
+    # folder only this user can open. By default they would share one in the system's
+    # temporary folder, which another user could make first and then change the files
+    # in, and Dask adds each process's folder to the paths Python imports modules from.
+    directory = tempfile.TemporaryDirectory(
+        prefix="climepi-dask-", ignore_cleanup_errors=True
+    )
+    pn.state.cache["dask_directory"] = directory
+    try:
+        with _ignoring_interrupts():
+            cluster = LocalCluster(
+                host="127.0.0.1",
+                security=security,
+                dashboard_address="127.0.0.1:0",
+                local_directory=directory.name,
+                scheduler_kwargs={"local_directory": directory.name},
+            )
+        pn.state.cache["dask_cluster"] = cluster
+        # The client uses the cluster's credentials.
+        pn.state.cache["dask_client"] = Client(cluster)
+    except BaseException:
+        _close_dask()
+        raise
+    logger.info(
+        "Dask local cluster started, with its dashboard at %s", cluster.dashboard_link
+    )
+
+
+@contextmanager
+def _ignoring_interrupts() -> Iterator[None]:
+    # Ignore Ctrl+C meanwhile, so that processes started then ignore it too (on POSIX,
+    # where an ignored signal stays ignored in a new program). Ctrl+C then stops the
+    # app, which stops the Dask workers, rather than interrupting each worker with a
+    # traceback. Signal handlers can only be set in the main thread.
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _session(
@@ -275,6 +377,7 @@ def _session(
     enable_custom_epi_model: bool,
     enable_climate_download: bool = False,
     enable_local_files: bool = False,
+    local_files_root: Path | None = None,
 ) -> pn.template.BootstrapTemplate:
     # Create a session's controller and page, and clean up when it ends.
     get_logger(name="session").info("Session created")
@@ -285,6 +388,7 @@ def _session(
         enable_custom_epi_model=enable_custom_epi_model,
         enable_climate_download=enable_climate_download,
         enable_local_files=enable_local_files,
+        local_files_root=local_files_root,
     )
     template = build_page(
         controller,
@@ -327,19 +431,34 @@ def _session_destroyed(
 
 
 def _shutdown() -> None:
-    # Close all sessions and the Dask client when the app stops.
+    # Close all sessions, the Dask client and the Dask cluster when the app stops.
     logger = get_logger(name="stop")
     logger.info("Cleaning up sessions")
     session_ids = list(pn.state.cache.get("controllers", {}).keys())
     for session_id in session_ids:
         _cleanup_session(session_id=session_id)
     pn.state.cache.pop("controllers", None)
-    client = pn.state.cache.pop("dask_client", None)
-    if client is not None:
-        logger.info("Closing Dask client")
-        client.cancel(client.futures, force=True)
-        client.close()
+    _close_dask()
     logger.info("Stopping app")
+
+
+def _close_dask() -> None:
+    # Close the Dask client, then stop the Dask cluster and remove its folder, if the
+    # app started them. Each step runs even if one before it fails.
+    logger = get_logger(name="stop")
+    with ExitStack() as steps:  # runs the steps added last first
+        directory = pn.state.cache.pop("dask_directory", None)
+        if directory is not None:
+            steps.callback(directory.cleanup)
+        cluster = pn.state.cache.pop("dask_cluster", None)
+        if cluster is not None:
+            steps.callback(cluster.close)
+            steps.callback(logger.info, "Stopping the Dask local cluster")
+        client = pn.state.cache.pop("dask_client", None)
+        if client is not None:
+            steps.callback(client.close)
+            steps.callback(client.cancel, client.futures, force=True)
+            steps.callback(logger.info, "Closing Dask client")
 
 
 @overload
@@ -349,13 +468,21 @@ def _set_shutdown(
     server: pn.io.threads.StoppableThread, threaded: Literal[True]
 ) -> None: ...
 def _set_shutdown(server, threaded):
-    # Close the sessions when the server stops or the process is interrupted.
+    # Close the sessions when the server stops or the process is interrupted, once.
     original_stop = server.stop
+    closed = False
+
+    def _shutdown_once() -> None:
+        # Close the sessions, unless they are closed already.
+        nonlocal closed
+        if not closed:
+            closed = True
+            _shutdown()
 
     def _stop() -> None:
         # Close the sessions before stopping the server.
         if not threaded or server.is_alive():
-            _shutdown()
+            _shutdown_once()
         return original_stop()
 
     server.stop = _stop
@@ -365,8 +492,12 @@ def _set_shutdown(server, threaded):
     original_sigint = signal.getsignal(signal.SIGINT)
     original_sigterm = signal.getsignal(signal.SIGTERM)
 
-    signal.signal(signal.SIGINT, _extend_signal_handler(original_sigint, _shutdown))
-    signal.signal(signal.SIGTERM, _extend_signal_handler(original_sigterm, _shutdown))
+    signal.signal(
+        signal.SIGINT, _extend_signal_handler(original_sigint, _shutdown_once)
+    )
+    signal.signal(
+        signal.SIGTERM, _extend_signal_handler(original_sigterm, _shutdown_once)
+    )
 
 
 def _extend_signal_handler(

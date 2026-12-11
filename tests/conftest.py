@@ -2,6 +2,7 @@
 
 import queue
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -56,3 +57,20 @@ def server_document() -> Iterator[ServerDocument]:
     with patch("climepi.app._background.pn") as mock_panel:
         mock_panel.state.curdoc = document
         yield document
+
+
+@pytest.fixture
+def make_link() -> Callable[[Path, Path], None]:
+    """
+    Return a function making a symbolic link, which skips the test if it cannot.
+
+    Windows only lets some users make symbolic links.
+    """
+
+    def make(link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError as exc:
+            pytest.skip(f"Symbolic links cannot be made here ({exc}).")
+
+    return make

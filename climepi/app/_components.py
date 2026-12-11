@@ -3,7 +3,10 @@
 import asyncio
 import html
 import logging
+import math
 import re
+import time
+from collections import deque
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 from urllib.parse import urlparse
@@ -23,6 +26,9 @@ _LOGGER = logging.getLogger(__name__)
 _DRAG_SELECT = "_vendor/dragselect/ds.esm.min.js"
 # Notes on incomplete periods left out name this many of them.
 _MAX_LISTED_PERIODS = 5
+# Each place field finds this many places a minute at most, since the geocoder, which
+# every session shares, finds one place a second (see climepi._geocoding).
+_PLACE_SEARCHES_PER_MINUTE = 5
 
 HEADING_CSS = """
     h2 {
@@ -409,6 +415,9 @@ class PlaceFinder(CompositeWidget):
         **params: Any,
     ) -> None:
         super().__init__(**params)
+        # Whether a search is running, and when the latest searches started.
+        self._searching = False
+        self._search_times: deque[float] = deque(maxlen=_PLACE_SEARCHES_PER_MINUTE)
         self._input = pn.widgets.TextInput(
             label=self.label,
             placeholder=placeholder,
@@ -445,8 +454,8 @@ class PlaceFinder(CompositeWidget):
 
     @param.depends("disabled", watch=True)
     def _update_disabled(self) -> None:
-        # Disable the name and the button together.
-        self._input.disabled = self._button.disabled = self.disabled
+        # Disable the name and the button together, and while a search runs.
+        self._input.disabled = self._button.disabled = self.disabled or self._searching
 
     def _hide_stale_result(self, _event: param.parameterized.Event) -> None:
         # Hide a result once its name is edited, while typing rather than when the
@@ -466,12 +475,25 @@ class PlaceFinder(CompositeWidget):
 
     async def _find(self, _event: Any = None) -> None:
         # Look up the entered name and show the place found, unless the name has
-        # changed in the meantime.
+        # changed in the meantime. Find and Enter do nothing while a search runs, and
+        # searches over the limit are refused, since searches queue for the geocoder
+        # that every session shares.
+        if self._searching:
+            return
         query = (self._input.value_input or "").strip()
         if not query:
             self._show("Enter a place name to find it.")
             return
-        self._button.loading = True
+        wait = self._wait_to_search()
+        if wait:
+            self._show(
+                f"You can find up to {_PLACE_SEARCHES_PER_MINUTE} places a minute. "
+                f"Try again in {wait} second{'' if wait == 1 else 's'}."
+            )
+            return
+        self._search_times.append(time.monotonic())
+        self._searching = self._button.loading = True
+        self._update_disabled()
         try:
             point = await asyncio.to_thread(find_place, query)
         except ValueError as exc:
@@ -491,9 +513,84 @@ class PlaceFinder(CompositeWidget):
                 f'<a href="{url}" target="_blank" rel="noopener">View on map</a>'
             )
         finally:
-            self._button.loading = False
+            self._searching = self._button.loading = False
+            self._update_disabled()
         if (self._input.value_input or "").strip() == query:
             self._show(message)
+
+    def _wait_to_search(self) -> int:
+        # Return the whole seconds until another search is allowed (0 if it is now).
+        times = self._search_times
+        if len(times) < _PLACE_SEARCHES_PER_MINUTE:
+            return 0
+        return max(0, math.ceil(times[0] + 60 - time.monotonic()))
+
+
+class LargeFileDownload(pn.widgets.FileDownload):
+    """
+    Download a file made when the button is clicked, one at a time.
+
+    Clicks are ignored while the file is made, and the file's data are released once
+    they are sent to the browser, so that large files do not stay in memory.
+    """
+
+    make_file = param.Callable(
+        default=None,
+        allow_refs=False,
+        doc="Async function returning the file's name and the file, as a file-like "
+        "object.",
+    )
+
+    # The function stays on the server.
+    _rename: ClassVar[Mapping[str, str | None]] = {
+        **pn.widgets.FileDownload._rename,
+        "make_file": None,
+    }
+
+    def __init__(self, **params: Any) -> None:
+        super().__init__(**params)
+        self._offer()
+
+    @param.depends("make_file", watch=True)
+    def _offer(self) -> None:
+        # Download with the current function unless a file is being made. Panel
+        # ignores clicks while no callback is set.
+        self.callback = None if self.make_file is None or self.loading else self._make
+
+    async def _make(self) -> Any:
+        # Make the file with the function set when the download started, and name it
+        # as that function does (the function may have been replaced meanwhile).
+        # Loading, unlike disabled, does not stop the browser receiving the file, and
+        # it ends before Panel sends the file.
+        make_file = self.make_file
+        assert make_file is not None  # see _offer
+        self.param.update(callback=None, loading=True)
+        try:
+            name, file = await make_file()
+            self.filename = name
+            return file
+        finally:
+            self.loading = False
+            self._offer()
+
+    async def _async_sync_data(self) -> None:
+        # Ignore clicks that Panel queued before the file being made took the callback
+        # away (several quick clicks can be queued before the first is handled).
+        if self.callback is not None:
+            await super()._async_sync_data()
+
+    @param.depends("data", watch=True)
+    def _release_data(self) -> None:
+        # Drop the data sent on the server's next tick, after the update telling the
+        # browser to read them: in the same tick the two updates could be combined,
+        # and the browser would get no data.
+        doc = pn.state.curdoc
+        if self.data and doc is not None and doc.session_context is not None:
+            doc.add_next_tick_callback(self._clear_data)
+
+    def _clear_data(self) -> None:
+        # Release the data of the last download (Bokeh's model takes no None).
+        self.data = ""
 
 
 class DragCheckboxes(JSComponent):

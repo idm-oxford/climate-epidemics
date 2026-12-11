@@ -17,7 +17,12 @@ import param
 import xarray as xr
 
 from climepi.app._components import CONTROL_HELP, MODAL_CSS, StatusMessage
-from climepi.app._local_files import FolderField, check_save_folder, open_netcdf
+from climepi.app._local_files import (
+    FolderField,
+    check_in_root,
+    check_save_folder,
+    open_netcdf,
+)
 from climepi.app._notebook import RetrievedSource
 
 _NOTEBOOK_NAME = "climepi_session.ipynb"
@@ -93,7 +98,7 @@ class RetrievedData:
             raise
         return dataset
 
-    def check_export(self, folder: Path) -> None:
+    def check_export(self, folder: Path, root: Path | None = None) -> None:
         """
         Explain why the files cannot be exported to a folder, if they cannot.
 
@@ -101,15 +106,22 @@ class RetrievedData:
         ----------
         folder : pathlib.Path
             The folder.
+        root : pathlib.Path, optional
+            The folder that local files are limited to, with its links resolved, if
+            any (see :func:`check_in_root`).
 
         Raises
         ------
         ValueError
-            If the files are already saved in a folder, the folder is in the temporary
+            If the files are already saved in a folder, the folder or a link at the name
+            of one of the files is outside the root, the folder is in the temporary
             directory, or it has files of the same names, which are not replaced.
         """
         if self.directory is None:
             raise ValueError(f"These data are already saved in {self.source.save_dir}.")
+        # A file moved onto a link would be moved to where the link leads.
+        for path in (folder, *(folder / path.name for path in self.paths)):
+            check_in_root(path, root)
         if folder.resolve().is_relative_to(Path(self.directory.name).resolve()):
             raise ValueError("Choose a folder outside the temporary folder.")
         existing = [path.name for path in self.paths if (folder / path.name).exists()]
@@ -125,7 +137,13 @@ class RetrievedData:
                 "move them first."
             )
 
-    def export(self, folder: Path, datasets: Sequence[xr.Dataset] = ()) -> None:
+    def export(
+        self,
+        folder: Path,
+        datasets: Sequence[xr.Dataset] = (),
+        *,
+        root: Path | None = None,
+    ) -> None:
         """
         Move the files from the temporary directory to a folder, where they are kept.
 
@@ -142,8 +160,12 @@ class RetrievedData:
             since Windows cannot move open files, and must be opened again afterwards.
             Open them again within :meth:`kept`, so that the files are not removed in
             between if they are retired and cannot be moved.
+        root : pathlib.Path, optional
+            The folder that local files are limited to, with its links resolved, if
+            any. The folder is checked again here, since it may have changed since it
+            was chosen.
         """
-        self.check_export(folder)
+        self.check_export(folder, root)
         directory = self.directory
         assert directory is not None
         # Keep the files while the datasets are closed, which may leave nothing else
@@ -214,15 +236,18 @@ class DataExport(param.Parameterized):
         report: Callable[[str, str], None],
         *,
         on_exported: Callable[[], None] | None = None,
+        root: Path | None = None,
         **params: Any,
     ) -> None:
         super().__init__(**params)
         self._export = export
         self._report = report
         self._on_exported = on_exported
+        # The folder local files are limited to, if any.
+        self._root = root
         self._files: RetrievedData | None = None
         self._folder = FolderField(
-            label="Export to folder", sizing_mode="stretch_width"
+            label="Export to folder", root=root, sizing_mode="stretch_width"
         )
         self._button = pn.widgets.Button(
             label="Move data to folder",
@@ -292,7 +317,7 @@ class DataExport(param.Parameterized):
         self.exporting = True
         try:
             folder = self._folder.path()
-            await asyncio.to_thread(_check_export_folder, files, folder)
+            await asyncio.to_thread(_check_export_folder, files, folder, self._root)
             self._report(f"Moving the data to {folder}...", "info")
             self._export(files, folder, self._done)
         except ValueError as exc:
@@ -318,10 +343,14 @@ class DataExport(param.Parameterized):
             self._on_exported()
 
 
-def _check_export_folder(files: RetrievedData, folder: Path) -> None:
-    # Check that retrieved files can be exported to a folder.
+def _check_export_folder(
+    files: RetrievedData, folder: Path, root: Path | None = None
+) -> None:
+    # Check that retrieved files can be exported to a folder, in the folder that local
+    # files are limited to, if any.
+    check_in_root(folder, root)
     check_save_folder(folder)
-    files.check_export(folder)
+    files.check_export(folder, root)
 
 
 class NotebookDownload:
@@ -333,7 +362,11 @@ class NotebookDownload:
     """
 
     def __init__(
-        self, notebook: Callable[[], io.BytesIO], *, export: ExportData | None = None
+        self,
+        notebook: Callable[[], io.BytesIO],
+        *,
+        export: ExportData | None = None,
+        root: Path | None = None,
     ) -> None:
         self._files: RetrievedData | None = None
         sidebar = {
@@ -358,7 +391,9 @@ class NotebookDownload:
         self._export = (
             None
             if export is None
-            else DataExport(export, self._set_status, on_exported=self._exported)
+            else DataExport(
+                export, self._set_status, on_exported=self._exported, root=root
+            )
         )
         self._open_export = pn.widgets.Button(
             label="Export data…",
