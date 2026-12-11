@@ -1,6 +1,5 @@
 """Unit tests for the _plotting module of the app subpackage."""
 
-import asyncio
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -1378,7 +1377,7 @@ class TestPlotController:
         kwargs = plot_controller.plot_record.recipe.layers[0][-1].kwargs
         assert kwargs["clim"] == (-1, 2)
 
-    def test_data_download(self):
+    def test_data_download(self, run_async):
         """
         Test downloading the data of the plot shown, as CSV or NetCDF for maps.
 
@@ -1395,7 +1394,7 @@ class TestPlotController:
         data = plot_controller._plotter._ds
         plot_controller._clear_view()  # as when the plot is generated again
         table = pd.read_csv(
-            asyncio.run(download.callback()), index_col=["realization", "time"]
+            run_async(download.callback()), index_col=["realization", "time"]
         )
         assert "time_bnds" not in table
         npt.assert_allclose(
@@ -1407,7 +1406,7 @@ class TestPlotController:
         assert not download.visible
         plot_controller.param.trigger("plot_initiator")
         assert download.filename == "climepi_plot_data.nc"
-        file = asyncio.run(download.callback())
+        file = run_async(download.callback())
         with xr.open_dataset(file, engine="h5netcdf") as saved:
             xrt.assert_allclose(
                 saved.temperature, plot_controller._plotter._ds.temperature

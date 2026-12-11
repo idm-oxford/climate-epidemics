@@ -1,8 +1,6 @@
 """Unit tests for the _components module of the app subpackage."""
 
-import asyncio
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import PropertyMock, patch
@@ -12,12 +10,6 @@ import pytest
 
 from climepi._core import _IncompletePeriodsError
 from climepi.app import _components as app_components
-
-
-def _run_async(coroutine):
-    # Run a coroutine outside any event loop that other tests left running.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, coroutine).result()
 
 
 @pytest.mark.parametrize(
@@ -113,7 +105,7 @@ def _type_place(finder, name):
     finder._input.value = name
 
 
-def test_place_finder_found():
+def test_place_finder_found(run_async):
     """Test that finding a place shows its address, coordinates and a map link."""
     finder = app_components.PlaceFinder(label="Place name", disabled=False)
     assert finder._input.label == "Place name"
@@ -123,7 +115,7 @@ def test_place_finder_found():
         latitude=51.752, longitude=-1.2577, address="Oxford, <England>"
     )
     with patch.object(app_components, "geocode", return_value=point) as geocode:
-        _run_async(finder._find())
+        run_async(finder._find())
     geocode.assert_called_once_with("Oxford", language="en")
     assert finder._result.visible
     assert "Found: Oxford, &lt;England&gt; (51.75° N, 1.26° W)" in (
@@ -145,20 +137,20 @@ def test_place_finder_found():
         (RuntimeError("Service down"), "The place search is unavailable"),
     ],
 )
-def test_place_finder_errors(error, message):
+def test_place_finder_errors(error, message, run_async):
     """Test that a place that is not found, or a failed search, is explained."""
     finder = app_components.PlaceFinder(label="Place name")
     _type_place(finder, "Nowhere")
     with patch.object(app_components, "geocode", side_effect=error):
-        _run_async(finder._find())
+        run_async(finder._find())
     assert message in finder._result.object
     assert not finder._button.loading
 
 
-def test_place_finder_empty_and_stale():
+def test_place_finder_empty_and_stale(run_async):
     """Test finding without a name, and a result arriving after the name changed."""
     finder = app_components.PlaceFinder(label="Place name")
-    _run_async(finder._find())
+    run_async(finder._find())
     assert finder._result.object == "Enter a place name to find it."
 
     def geocode(_query, **_kwargs):
@@ -167,7 +159,7 @@ def test_place_finder_empty_and_stale():
 
     _type_place(finder, "Null Island")
     with patch.object(app_components, "geocode", side_effect=geocode):
-        _run_async(finder._find())
+        run_async(finder._find())
     assert not finder._result.visible
 
 
