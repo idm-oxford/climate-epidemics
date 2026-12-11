@@ -578,7 +578,9 @@ class FolderField(CompositeWidget):
 
     def path(self) -> Path:
         """
-        Return the folder entered, without checking it (see `check_save_folder`).
+        Return the folder entered, without checking it.
+
+        See `check_in_root` and `check_save_folder` for the checks.
 
         A relative path is taken from the folder that local files are limited to, if
         any, or else from the app's working folder.
@@ -619,7 +621,7 @@ def check_in_root(path: Path, root: Path | None) -> None:
     Check that a path is in the folder that local files are limited to, if any.
 
     Links are followed first, so that a link in the folder cannot reach outside it. A
-    path on another drive or network share is refused without reading it. The path
+    path on another network share is refused without reading it. The path
     need not exist, and the error is the same whether or not it does, so that it does
     not reveal what exists outside the folder. This reads the file system, so call
     it outside the event loop, which a slow drive would otherwise hold up for every
@@ -639,12 +641,14 @@ def check_in_root(path: Path, root: Path | None) -> None:
     """
     if root is None:
         return
+    # Refuse another network share before reading anything there: on Windows, reading
+    # \\host\share would sign in to that host as the app's user. A drive letter is
+    # read, since one mapped to a share resolves to the share's path.
+    other_share = path.drive.startswith("\\\\") and os.path.normcase(
+        path.drive
+    ) != os.path.normcase(root.drive)
     try:
-        # Refuse another drive or network share before reading anything there: on
-        # Windows, reading \\host\share would sign in to that host as the app's user.
-        inside = os.path.normcase(path.drive) == os.path.normcase(
-            root.drive
-        ) and _in_folder(path.resolve(), root)
+        inside = not other_share and _in_folder(path.resolve(), root)
     except (OSError, RuntimeError):
         # E.g. a loop of links, which Python 3.12 reports as RuntimeError.
         inside = False
@@ -663,6 +667,9 @@ def _in_folder(path: Path, folder: Path) -> bool:
     if path.parts[: len(folder.parts)] == folder.parts:
         return True
     folder_stat = folder.stat()
+    if not folder_stat.st_ino:
+        # The file system gives files no IDs, so any folder would match.
+        return False
     for parent in (path, *path.parents):
         with contextlib.suppress(OSError):
             if os.path.samestat(parent.lstat(), folder_stat):
