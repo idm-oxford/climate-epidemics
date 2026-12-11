@@ -4,6 +4,7 @@ import re
 import asyncio
 import base64
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -109,7 +110,7 @@ def test_open_netcdf_failure_closes_files(tmp_path):
 def test_dialog_command_macos(folders):
     """Test the AppleScript dialog that lists chosen paths on macOS."""
     with patch.object(local_files.sys, "platform", "darwin"):
-        command = local_files._dialog_command(folders)
+        [command] = local_files._dialog_commands(folders)
     assert command[0] == "osascript"
     assert command[1::2] == ["-e"] * (len(command) // 2)
     script = command[2::2]
@@ -153,13 +154,21 @@ def test_dialog_command_windows(
     monkeypatch.setenv("PATH", path)
     monkeypatch.setenv("SystemRoot", "D:\\Windows")
     with patch.object(local_files.sys, "platform", "win32"):
-        command = local_files._dialog_command(folders)
-    expected_shell = (
-        str(installed / "pwsh.exe")
-        if folders and pwsh
-        else "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        commands = local_files._dialog_commands(folders)
+    windows_powershell = (
+        "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
     )
-    assert command[:4] == [expected_shell, "-NoProfile", "-STA", "-EncodedCommand"]
+    # Windows PowerShell is tried if PowerShell 7 fails.
+    expected_shells = (
+        [str(installed / "pwsh.exe"), windows_powershell]
+        if folders and pwsh
+        else [windows_powershell]
+    )
+    assert [command[0] for command in commands] == expected_shells
+    for command in commands:
+        assert command[1:] == commands[0][1:]
+    command = commands[0]
+    assert command[1:4] == ["-NoProfile", "-STA", "-EncodedCommand"]
     script = base64.b64decode(command[4]).decode("utf-16-le")
     assert "[Text.Encoding]::UTF8" in script
     assert f"System.Windows.Forms.{dialog_class}" in script
@@ -185,13 +194,13 @@ def test_dialog_command_linux():
         patch.object(local_files.sys, "platform", "linux"),
         patch.object(local_files.shutil, "which", return_value="/usr/bin/zenity"),
     ):
-        files = local_files._dialog_command(False)
-        folders = local_files._dialog_command(True)
+        [files] = local_files._dialog_commands(False)
+        [folders] = local_files._dialog_commands(True)
     with (
         patch.object(local_files.sys, "platform", "linux"),
         patch.object(local_files.shutil, "which", return_value=None),
     ):
-        missing = local_files._dialog_command(False)
+        [missing] = local_files._dialog_commands(False)
     start = ["/usr/bin/zenity", "--file-selection", "--multiple", "--separator=\n"]
     assert files[:4] == start
     assert "--file-filter=Climate data | *.nc *.nc4 *.csv" in files
@@ -201,15 +210,49 @@ def test_dialog_command_linux():
     assert missing[0] == "zenity"
 
 
-def test_choose_paths():
-    """Test that the paths printed by the file dialog are returned."""
-    with patch.object(local_files.subprocess, "run", autospec=True) as mock_run:
-        mock_run.return_value.stdout = "/data/a.nc\n/my data/b.nc\n\n"
-        mock_run.return_value.returncode = 0
-        paths = local_files.choose_paths(True)
-    assert paths == [Path("/data/a.nc"), Path("/my data/b.nc")]
+@pytest.mark.parametrize(
+    "platform,returncode,stderr,expected",
+    [
+        ("darwin", 0, "", [Path("/data/a.nc"), Path("/my data/b.nc")]),
+        # Canceling is error -128, reported in the user's language.
+        ("darwin", 1, "0:17: execution error: User cancelled. (-128)", []),
+        ("darwin", 1, "0:17: execution error: Not authorized. (-1743)", OSError),
+        ("linux", 0, "", [Path("/data/a.nc"), Path("/my data/b.nc")]),
+        # GTK may print warnings even when the dialog works.
+        ("linux", 1, "Gtk-WARNING **: GtkDialog mapped without a transient parent", []),
+        ("linux", 5, "", OSError),
+        ("linux", 255, "", OSError),
+        ("win32", 0, "", [Path("/data/a.nc"), Path("/my data/b.nc")]),
+        ("win32", 1, "Add-Type: Cannot add type.", OSError),
+    ],
+)
+def test_choose_paths(platform, returncode, stderr, expected, monkeypatch):
+    """
+    Test the choose_paths function.
+
+    The paths printed by the file dialog are returned, none if the dialog is canceled,
+    and an error is raised if the dialog cannot be shown, which on macOS and Linux exits
+    with an error code as a cancel does.
+    """
+    monkeypatch.setenv("DISPLAY", ":0")
+    stdout = "/data/a.nc\n/my data/b.nc\n\n" if returncode == 0 else ""
+    with (
+        patch.object(local_files.sys, "platform", platform),
+        patch.object(local_files.subprocess, "run", autospec=True) as mock_run,
+    ):
+        mock_run.return_value = subprocess.CompletedProcess(
+            [], returncode, stdout=stdout, stderr=stderr
+        )
+        command = local_files._dialog_commands(False)[0]
+        if expected is OSError:
+            with pytest.raises(
+                OSError, match=f"file dialog exited with code {returncode}"
+            ):
+                local_files.choose_paths(False)
+        else:
+            assert local_files.choose_paths(False) == expected
     mock_run.assert_called_once_with(
-        local_files._dialog_command(True),
+        command,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
@@ -217,18 +260,51 @@ def test_choose_paths():
     )
 
 
-def test_windows_picker_cancellation_and_failure():
-    """Test that canceling returns no paths and a failed picker raises an error."""
+def test_choose_paths_without_display(monkeypatch):
+    """Test that the dialog is not started on Linux without a display."""
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    with (
+        patch.object(local_files.sys, "platform", "linux"),
+        patch.object(local_files.subprocess, "run", autospec=True) as mock_run,
+    ):
+        with pytest.raises(OSError, match="No display"):
+            local_files.choose_paths(True)
+        mock_run.assert_not_called()
+        mock_run.return_value = subprocess.CompletedProcess([], 0, stdout="/data\n")
+        monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+        assert local_files.choose_paths(True) == [Path("/data")]
+
+
+def test_choose_paths_windows_fallback(tmp_path, monkeypatch):
+    """Test that Windows PowerShell shows the folder dialog if PowerShell 7 fails."""
+    (tmp_path / "pwsh.exe").touch()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("SystemRoot", "D:\\Windows")
+    failed = subprocess.CompletedProcess([], 1, stdout="", stderr="No Windows Forms")
+    chosen = subprocess.CompletedProcess([], 0, stdout="D:\\data\n", stderr="")
     with (
         patch.object(local_files.sys, "platform", "win32"),
         patch.object(local_files.subprocess, "run", autospec=True) as mock_run,
     ):
-        mock_run.return_value.stdout = ""
-        mock_run.return_value.returncode = 0
-        assert local_files.choose_paths(False) == []
-        mock_run.return_value.returncode = 1
-        with pytest.raises(OSError, match="Windows file dialog exited with code 1"):
+        mock_run.side_effect = [failed, chosen]
+        assert local_files.choose_paths(True) == [Path("D:\\data")]
+        shells = [call.args[0][0] for call in mock_run.call_args_list]
+        assert shells == [
+            str(tmp_path / "pwsh.exe"),
+            "D:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        ]
+        mock_run.reset_mock()
+        mock_run.side_effect = None
+        mock_run.return_value = failed
+        with pytest.raises(OSError, match="code 1: No Windows Forms"):
+            local_files.choose_paths(True)
+        assert mock_run.call_count == 2
+        # The file dialog is shown by Windows PowerShell only.
+        mock_run.reset_mock()
+        with pytest.raises(OSError):
             local_files.choose_paths(False)
+        mock_run.assert_called_once()
 
 
 def test_folder_field_choose(tmp_path):
