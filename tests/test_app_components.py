@@ -229,11 +229,15 @@ def test_place_finder_one_search_at_a_time():
     assert not finder._button.loading
     # A finder disabled during a search stays disabled after it.
     started.clear()
+    release.clear()
 
     async def search_disabled():
         task = asyncio.create_task(finder._find())
         await asyncio.to_thread(started.wait, 10)
         finder.disabled = True
+        assert finder._input.disabled and finder._button.disabled
+        assert finder._button.loading
+        release.set()
         await task
 
     with patch.object(app_components, "geocode", side_effect=geocode):
@@ -278,9 +282,9 @@ def test_large_file_download_one_at_a_time():
 
     Panel ignores clicks while no callback is set, so the callback is unset while a file
     is made, and the button shows that it is busy. A download uses the function set
-    when it started.
+    when it started, for both the file and its name.
     """
-    download = app_components.LargeFileDownload(label="Download", filename="a.csv")
+    download = app_components.LargeFileDownload(label="Download")
     assert download.callback is None
     during = []
 
@@ -288,17 +292,20 @@ def test_large_file_download_one_at_a_time():
         during.append((download.loading, download.callback))
         download.make_file = other
         during.append(download.callback)
-        return io.BytesIO(b"data")
+        return "a.csv", io.BytesIO(b"data")
 
     async def other():
-        return io.BytesIO(b"other")
+        return "b.nc", io.BytesIO(b"other")
 
     download.make_file = make_file
     assert download.callback is not None
-    assert _run_async(download.callback()).read() == b"data"
+    _run_async(download._async_sync_data())
     assert during == [(True, None), None]
     assert not download.loading
+    assert download.filename == "a.csv"
+    assert download.data.endswith(";base64,ZGF0YQ==")  # b"data"
     assert _run_async(download.callback()).read() == b"other"
+    assert download.filename == "b.nc"
 
     async def fail():
         raise OSError("disk full")
@@ -311,15 +318,35 @@ def test_large_file_download_one_at_a_time():
     assert download.callback is None
 
 
+def test_large_file_download_queued_clicks():
+    """
+    Test that a LargeFileDownload ignores clicks queued before a file was started.
+
+    Panel can queue a download for each of several quick clicks before handling the
+    first, which then takes the callback away from the others while the file is made.
+    """
+
+    async def make_file():
+        await asyncio.sleep(0)
+        return "a.csv", io.BytesIO(b"data")
+
+    download = app_components.LargeFileDownload(label="Download", make_file=make_file)
+
+    async def clicks():
+        await asyncio.gather(download._async_sync_data(), download._async_sync_data())
+
+    _run_async(clicks())
+    assert download._transfers == 1
+    assert download.filename == "a.csv"
+
+
 def test_large_file_download_not_sent():
     """Test that a LargeFileDownload's file function is not sent to the browser."""
 
     async def make_file():
-        return io.BytesIO(b"data")
+        return "a.csv", io.BytesIO(b"data")
 
-    download = app_components.LargeFileDownload(
-        label="Download", filename="a.csv", make_file=make_file
-    )
+    download = app_components.LargeFileDownload(label="Download", make_file=make_file)
     model = download.get_root()
     download.make_file = None
     assert not hasattr(model, "make_file")

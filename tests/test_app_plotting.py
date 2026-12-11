@@ -1392,12 +1392,13 @@ class TestPlotController:
         plot_controller.param.trigger("plot_initiator")
         download = plot_controller.data_download
         assert download.visible
-        assert download.filename == "climepi_plot_data.csv"
         data = plot_controller._plotter._ds
         make_file = download.make_file
         plot_controller._clear_view()  # as when the plot is generated again
         assert download.make_file is None and download.callback is None
-        table = pd.read_csv(asyncio.run(make_file()), index_col=["realization", "time"])
+        name, file = asyncio.run(make_file())
+        assert name == "climepi_plot_data.csv"
+        table = pd.read_csv(file, index_col=["realization", "time"])
         assert "time_bnds" not in table
         npt.assert_allclose(
             table["temperature"].to_numpy(),
@@ -1407,8 +1408,8 @@ class TestPlotController:
         plot_controller.initialize(generate_dataset())
         assert not download.visible
         plot_controller.param.trigger("plot_initiator")
-        assert download.filename == "climepi_plot_data.nc"
         file = asyncio.run(download.callback())
+        assert download.filename == "climepi_plot_data.nc"
         assert not download.loading
         with xr.open_dataset(file, engine="h5netcdf") as saved:
             xrt.assert_allclose(
