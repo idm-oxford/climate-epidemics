@@ -9,13 +9,15 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from threading import Event
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, call, patch
 
 import dask
 import panel as pn
 import pytest
+from dask.distributed import LocalCluster
 from playwright.sync_api import expect
 
 import climepi.app._components as app_components
@@ -342,6 +344,8 @@ def test_drag_select_served_with_app(port, page, prefix):
 
 @patch("climepi.app._server.pn.serve", autospec=True)
 @patch("climepi.app._server.Client", autospec=True)
+@patch("climepi.app._server.LocalCluster", autospec=True)
+@patch("climepi.app._server.Security", autospec=True)
 @pytest.mark.parametrize(
     "start,threaded,dask_distributed",
     [
@@ -352,7 +356,14 @@ def test_drag_select_served_with_app(port, page, prefix):
     ],
 )
 def test_run_app_opts(
-    mock_client, mock_serve, start, threaded, dask_distributed, capsys
+    _mock_security,
+    mock_cluster,
+    mock_client,
+    mock_serve,
+    start,
+    threaded,
+    dask_distributed,
+    capsys,
 ):
     """Unit test for the run_app method with different keyword arguments."""
     server = app_server.run_app(
@@ -376,7 +387,8 @@ def test_run_app_opts(
     assert "Set-up complete. Press Ctrl+C to stop the app" in captured.out
     if dask_distributed:
         assert pn.state.cache["dask_client"] == mock_client.return_value
-        assert "Client connected to Dask local cluster" in captured.out
+        assert pn.state.cache["dask_cluster"] == mock_cluster.return_value
+        assert "Dask local cluster started" in captured.out
     else:
         assert "dask_client" not in pn.state.cache
         assert "Using the Dask single-machine scheduler" in captured.out
@@ -390,9 +402,13 @@ def test_run_app_opts(
             "some futures", force=True
         )
         mock_client.return_value.close.assert_called_once()
+        mock_cluster.return_value.close.assert_called_once()
         assert "dask_client" not in pn.state.cache
+        assert "dask_cluster" not in pn.state.cache
         assert "Closing Dask client" in captured.out
+        assert "Stopping the Dask local cluster" in captured.out
     else:
+        mock_cluster.assert_not_called()
         mock_client.assert_not_called()
         assert "Closing Dask client" not in captured.out
 
@@ -505,25 +521,6 @@ def test_run_app_address(mock_serve, options, address, warns, capsys):
     assert ("Local files are enabled" in out) == local_files
     assert ("On a shared computer, run the app with a password" in out) == local_files
     assert ("WARNING | setup | Online data retrieval is enabled" in out) == warns
-    server.stop()
-
-
-@patch("climepi.app._server.pn.serve", autospec=True)
-@patch("climepi.app._server.Client", autospec=True)
-@pytest.mark.parametrize("password", [False, True])
-def test_run_app_dask_password(mock_client, mock_serve, password, capsys):
-    """
-    Test the warning about the Dask cluster on a shared computer.
-
-    The cluster does not ask for the app's password, so a warning is logged when the
-    distributed scheduler is used with one.
-    """
-    server = app_server.run_app(start=False, dask_distributed=True, password=password)
-    out = capsys.readouterr().out
-    assert ("WARNING | setup | Other users of this computer can connect" in out) == (
-        password
-    )
-    mock_client.return_value.futures = []
     server.stop()
 
 
@@ -670,21 +667,109 @@ def test_session(mock_panel, mock_controller, mock_build_page):
 
 
 @patch("climepi.app._server.Client", autospec=True)
-def test_setup_dask(mock_client, capsys):
-    """Unit test for the _setup_dask method."""
+@patch("climepi.app._server.LocalCluster", autospec=True)
+@patch("climepi.app._server.Security", autospec=True)
+def test_setup_dask(mock_security, mock_cluster, mock_client, capsys):
+    """
+    Test the _setup_dask function.
+
+    With the distributed scheduler, the app starts a Dask local cluster on this
+    computer only, whose connections need credentials made for this run, which the
+    client uses. Its worker processes start ignoring Ctrl+C, which the app handles.
+    """
     app_server._setup_dask(dask_distributed=False)
+    mock_cluster.assert_not_called()
     mock_client.assert_not_called()
     assert "dask_client" not in pn.state.cache
     assert "Using the Dask single-machine scheduler" in capsys.readouterr().out
 
-    app_server._setup_dask(dask_distributed=True)
-    mock_client.assert_called_once_with("tcp://127.0.0.1:64719")
-    assert pn.state.cache["dask_client"] == mock_client.return_value
-    assert "Client connected to Dask local cluster" in capsys.readouterr().out
+    handler = signal.getsignal(signal.SIGINT)
+    handlers = []
 
-    mock_client.side_effect = OSError()
-    with pytest.raises(OSError, match="Error connecting to Dask local cluster"):
+    def start_cluster(**_kwargs):
+        handlers.append(signal.getsignal(signal.SIGINT))
+        return DEFAULT
+
+    mock_cluster.side_effect = start_cluster
+    mock_cluster.return_value.dashboard_link = "http://127.0.0.1:8787/status"
+    app_server._setup_dask(dask_distributed=True)
+    mock_cluster.assert_called_once_with(
+        host="127.0.0.1",
+        security=mock_security.temporary.return_value,
+        dashboard_address="127.0.0.1:0",
+    )
+    assert handlers == [signal.SIG_IGN]
+    assert signal.getsignal(signal.SIGINT) is handler
+    mock_client.assert_called_once_with(mock_cluster.return_value)
+    assert pn.state.cache["dask_cluster"] is mock_cluster.return_value
+    assert pn.state.cache["dask_client"] is mock_client.return_value
+    assert (
+        "Dask local cluster started, with its dashboard at "
+        "http://127.0.0.1:8787/status" in capsys.readouterr().out
+    )
+
+
+@patch("climepi.app._server.LocalCluster", autospec=True)
+@patch("climepi.app._server.Security", autospec=True)
+def test_setup_dask_no_cryptography(mock_security, mock_cluster):
+    """Test that the cryptography package, which the cluster's credentials need, is."""
+    mock_security.temporary.side_effect = ImportError(
+        "Using `Security.temporary` requires `cryptography`"
+    )
+    with pytest.raises(ImportError, match="needs the cryptography package"):
         app_server._setup_dask(dask_distributed=True)
+    mock_cluster.assert_not_called()
+
+
+@patch("climepi.app._server.Client", autospec=True)
+@patch("climepi.app._server.LocalCluster", autospec=True)
+@patch("climepi.app._server.Security", autospec=True)
+def test_setup_dask_client_failure(_mock_security, mock_cluster, mock_client):
+    """Test that the cluster is stopped if the app cannot connect to it."""
+    mock_client.side_effect = OSError("refused")
+    with pytest.raises(OSError, match="refused"):
+        app_server._setup_dask(dask_distributed=True)
+    mock_cluster.return_value.close.assert_called_once()
+    assert "dask_cluster" not in pn.state.cache
+    assert "dask_client" not in pn.state.cache
+
+
+def test_setup_dask_cluster():
+    """
+    Test the Dask local cluster that the app starts, with workers in threads.
+
+    It listens on this computer only, with TLS, and the client can use it.
+    """
+    try:
+        with patch.object(
+            app_server,
+            "LocalCluster",
+            partial(LocalCluster, n_workers=1, processes=False),
+        ):
+            app_server._setup_dask(dask_distributed=True)
+        cluster = pn.state.cache["dask_cluster"]
+        assert cluster.scheduler_address.startswith("tls://127.0.0.1:")
+        assert cluster.dashboard_link.startswith("http://127.0.0.1:")
+        client = pn.state.cache["dask_client"]
+        assert client.submit(sum, [1, 2]).result() == 3
+    finally:
+        app_server._shutdown()
+    assert "dask_cluster" not in pn.state.cache
+
+
+def test_ignoring_interrupts_outside_main_thread():
+    """Test that Ctrl+C is left alone outside the main thread, where it cannot be set."""
+    handler = signal.getsignal(signal.SIGINT)
+    handlers = []
+
+    def run():
+        with app_server._ignoring_interrupts():
+            handlers.append(signal.getsignal(signal.SIGINT))
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    assert handlers == [handler]
 
 
 @pytest.mark.parametrize("limited", [False, True])
@@ -784,17 +869,22 @@ def test_shutdown(capsys):
     mock_controller1 = MagicMock()
     mock_controller2 = MagicMock()
     pn.state.cache["controllers"] = {"id1": mock_controller1, "id2": mock_controller2}
-    mock_client = MagicMock()
-    mock_client.return_value.futures = "some futures"
-    pn.state.cache["dask_client"] = mock_client
+    scheduler = MagicMock()
+    pn.state.cache["dask_client"] = scheduler.client
+    pn.state.cache["dask_cluster"] = scheduler.cluster
     app_server._shutdown()
     mock_controller1.close.assert_called_once()
     mock_controller2.close.assert_called_once()
-    mock_client.cancel.assert_called_once_with(mock_client.futures, force=True)
-    mock_client.close.assert_called_once()
+    # The client's work is canceled, and it is closed, before the cluster stops.
+    assert scheduler.mock_calls == [
+        call.client.cancel(scheduler.client.futures, force=True),
+        call.client.close(),
+        call.cluster.close(),
+    ]
     captured = capsys.readouterr()
     assert captured.out.count("Session closed") == 2
     assert "Closing Dask client" in captured.out
+    assert "Stopping the Dask local cluster" in captured.out
     assert "Stopping app" in captured.out
     assert pn.state.cache == {}
 

@@ -12,12 +12,9 @@ parser.add_argument(
     "--dask-distributed",
     action="store_true",
     default=False,
-    help="Use the Dask distributed scheduler. If not specified, the Dask "
-    "single-machine scheduler using threads will be used. To use the distributed "
-    "scheduler, a Dask local cluster must be started from a separate terminal by "
-    "running ``python -m climepi.app.cluster`` before starting the app. Other users "
-    "of this computer can connect to that cluster without the app's password, so do "
-    "not use this on a shared computer.",
+    help="Use the Dask distributed scheduler, on a local cluster of worker processes "
+    "that the app starts and stops, rather than the single-machine scheduler using "
+    "threads.",
 )
 parser.add_argument(
     "--local-files",

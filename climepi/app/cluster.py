@@ -1,28 +1,24 @@
 """
-Script to start a Dask local cluster to be used in the application.
+Former command starting a Dask cluster for the app, which now starts its own.
 
-As per Panel recommendation (https://panel.holoviz.org/how_to/concurrency/dask.html),
-this script should be used to start the cluster before starting the app.
+Run with ``--dask-distributed`` (``python -m climepi.app --dask-distributed``), the app
+starts a Dask local cluster, whose connections only the app's processes can make, and
+stops it when the app stops.
 """
 
-import time
+import sys
 
-from dask.distributed import LocalCluster
+_MESSAGE = (
+    "python -m climepi.app.cluster is no longer needed: the app starts its own Dask "
+    "cluster when run with --dask-distributed (python -m climepi.app "
+    "--dask-distributed)."
+)
 
-from climepi.app._dask_port_address import DASK_SCHEDULER_PORT
-from climepi.app._server import get_logger
 
-
-def _start_cluster():
-    logger = get_logger(name="cluster")
-    cluster = LocalCluster(scheduler_port=DASK_SCHEDULER_PORT)
-    logger.info(
-        "Dask local cluster started. Check the Dask dashboard at %s",
-        cluster.dashboard_link,
-    )
-    while True:
-        time.sleep(3600)
+def _main() -> None:
+    # Explain that the app starts its own cluster, and exit with an error code.
+    sys.exit(_MESSAGE)
 
 
 if __name__ == "__main__":
-    _start_cluster()  # pragma: no cover
+    _main()  # pragma: no cover
