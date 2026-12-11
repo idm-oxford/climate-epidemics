@@ -29,6 +29,7 @@ from climepi.app._components import (
     Checklist,
     explain_incomplete,
     incomplete_periods_note,
+    LargeFileDownload,
     PlaceFinder,
     StatusMessage,
     find_place,
@@ -976,13 +977,12 @@ class _PlotController(param.Parameterized):
             sizing_mode="stretch_width",
         )
         # The data of the plot shown, as in the notebook, for use elsewhere. Each plot
-        # shown sets the callback giving its data.
-        self.data_download = pn.widgets.FileDownload(
+        # shown sets the function making the file of its data.
+        self.data_download = LargeFileDownload(
             label="Download plot data",
             icon="download",
             color="primary",
             variant="outline",
-            embed=False,
             visible=False,
             margin=(12, 0, 0, 0),
         )
@@ -1300,15 +1300,17 @@ class _PlotController(param.Parameterized):
         self.view.objects = [output.view]
         self._plotter = plotter
         # A download started as the plot is replaced still gets the data of this plot.
-        self.data_download.callback = partial(_plot_data_file, plotter)
+        self.data_download.make_file = partial(_plot_data_file, plotter)
         self.plot_record = output.record
         self.display_status = ""
         self._update_display_precedence()
 
     def _clear_view(self) -> None:
-        # Remove the plot shown, and how it was made.
+        # Remove the plot shown, and how it was made, releasing its data (unless a
+        # download of them is running).
         self.view.clear()
         self._plotter = None
+        self.data_download.make_file = None
         self.plot_record = None
         self._update_display_precedence()
 

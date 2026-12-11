@@ -2,6 +2,8 @@
 
 import asyncio
 import hashlib
+import io
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ from unittest.mock import PropertyMock, patch
 
 import param
 import pytest
+from panel.io.state import set_curdoc
 
 from climepi._core import _IncompletePeriodsError
 from climepi.app import _components as app_components
@@ -187,6 +190,157 @@ def test_place_finder_disabled():
     assert finder._input.disabled and finder._button.disabled
     finder.disabled = False
     assert not finder._input.disabled and not finder._button.disabled
+
+
+def test_place_finder_one_search_at_a_time():
+    """
+    Test that a PlaceFinder runs one search at a time.
+
+    Find and Enter do nothing while a search runs, and the name and the button are
+    disabled meanwhile, even if the finder is enabled again by the page.
+    """
+    finder = app_components.PlaceFinder(label="Place name")
+    _type_place(finder, "Oxford")
+    started, release = threading.Event(), threading.Event()
+    point = SimpleNamespace(latitude=51.752, longitude=-1.2577, address="Oxford")
+
+    def geocode(_query, **_kwargs):
+        started.set()
+        assert release.wait(10)
+        return point
+
+    async def search():
+        first = asyncio.create_task(finder._find())
+        await asyncio.to_thread(started.wait, 10)
+        assert finder._input.disabled and finder._button.disabled
+        assert finder._button.loading
+        finder.disabled = True
+        finder.disabled = False
+        assert finder._input.disabled and finder._button.disabled
+        await finder._find()  # ignored
+        release.set()
+        await first
+
+    with patch.object(app_components, "geocode", side_effect=geocode) as mock_geocode:
+        _run_async(search())
+    mock_geocode.assert_called_once()
+    assert "Found: Oxford" in finder._result.object
+    assert not finder._input.disabled and not finder._button.disabled
+    assert not finder._button.loading
+    # A finder disabled during a search stays disabled after it.
+    started.clear()
+
+    async def search_disabled():
+        task = asyncio.create_task(finder._find())
+        await asyncio.to_thread(started.wait, 10)
+        finder.disabled = True
+        await task
+
+    with patch.object(app_components, "geocode", side_effect=geocode):
+        _run_async(search_disabled())
+    assert finder._input.disabled and finder._button.disabled
+
+
+def test_place_finder_search_limit():
+    """
+    Test that a PlaceFinder finds a few places a minute at most.
+
+    The geocoder that every session shares finds one place a second, so a search over
+    the limit is refused, with how long to wait.
+    """
+    finder = app_components.PlaceFinder(label="Place name")
+    _type_place(finder, "Oxford")
+    point = SimpleNamespace(latitude=51.752, longitude=-1.2577, address="Oxford")
+    with (
+        patch.object(app_components, "time", autospec=True) as mock_time,
+        patch.object(app_components, "geocode", return_value=point) as mock_geocode,
+    ):
+        for now in range(5):
+            mock_time.monotonic.return_value = now
+            _run_async(finder._find())
+        assert mock_geocode.call_count == 5
+        for now, wait in ((10, "50 seconds"), (59.5, "1 second")):
+            mock_time.monotonic.return_value = now
+            _run_async(finder._find())
+            assert finder._result.object == (
+                f"You can find up to 5 places a minute. Try again in {wait}."
+            )
+        assert mock_geocode.call_count == 5
+        mock_time.monotonic.return_value = 60
+        _run_async(finder._find())
+        assert mock_geocode.call_count == 6
+        assert "Found: Oxford" in finder._result.object
+
+
+def test_large_file_download_one_at_a_time():
+    """
+    Test that a LargeFileDownload makes one file at a time.
+
+    Panel ignores clicks while no callback is set, so the callback is unset while a file
+    is made, and the button shows that it is busy. A download uses the function set
+    when it started.
+    """
+    download = app_components.LargeFileDownload(label="Download", filename="a.csv")
+    assert download.callback is None
+    during = []
+
+    async def make_file():
+        during.append((download.loading, download.callback))
+        download.make_file = other
+        during.append(download.callback)
+        return io.BytesIO(b"data")
+
+    async def other():
+        return io.BytesIO(b"other")
+
+    download.make_file = make_file
+    assert download.callback is not None
+    assert _run_async(download.callback()).read() == b"data"
+    assert during == [(True, None), None]
+    assert not download.loading
+    assert _run_async(download.callback()).read() == b"other"
+
+    async def fail():
+        raise OSError("disk full")
+
+    download.make_file = fail
+    with pytest.raises(OSError, match="disk full"):
+        _run_async(download.callback())
+    assert not download.loading and download.callback is not None
+    download.make_file = None
+    assert download.callback is None
+
+
+def test_large_file_download_not_sent():
+    """Test that a LargeFileDownload's file function is not sent to the browser."""
+
+    async def make_file():
+        return io.BytesIO(b"data")
+
+    download = app_components.LargeFileDownload(
+        label="Download", filename="a.csv", make_file=make_file
+    )
+    model = download.get_root()
+    download.make_file = None
+    assert not hasattr(model, "make_file")
+    download._cleanup(model)
+
+
+def test_large_file_download_releases_data(server_document):
+    """
+    Test that a LargeFileDownload releases the data of a file once sent.
+
+    The data are dropped on the server's next tick, after the browser is told to read
+    them, since the two updates could otherwise be combined.
+    """
+    download = app_components.LargeFileDownload(label="Download", filename="a.csv")
+    download.data = "data:text/plain;base64,ZGF0YQ=="
+    assert download.data is not None  # no server session
+    with set_curdoc(server_document):
+        download.data = "data:text/plain;base64,bmV3"
+        assert download.data is not None
+        server_document.tick()
+        assert download.data == ""
 
 
 def test_drag_checkboxes_ships_drag_select():

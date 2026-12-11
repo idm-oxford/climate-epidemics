@@ -1382,8 +1382,9 @@ class TestPlotController:
         """
         Test downloading the data of the plot shown, as CSV or NetCDF for maps.
 
-        The file is saved on a worker thread, and a download started as the plot is
-        replaced gets the data of the plot that was shown.
+        The file is saved on a worker thread. A download started as the plot is replaced
+        gets the data of the plot that was shown, while the download button releases
+        the data of a plot no longer shown.
         """
         ds = _yearly({"realization": 2}).climepi.sel_geo("SCG")
         plot_controller = app_plotting._PlotController(ds)
@@ -1393,10 +1394,10 @@ class TestPlotController:
         assert download.visible
         assert download.filename == "climepi_plot_data.csv"
         data = plot_controller._plotter._ds
+        make_file = download.make_file
         plot_controller._clear_view()  # as when the plot is generated again
-        table = pd.read_csv(
-            asyncio.run(download.callback()), index_col=["realization", "time"]
-        )
+        assert download.make_file is None and download.callback is None
+        table = pd.read_csv(asyncio.run(make_file()), index_col=["realization", "time"])
         assert "time_bnds" not in table
         npt.assert_allclose(
             table["temperature"].to_numpy(),
@@ -1408,6 +1409,7 @@ class TestPlotController:
         plot_controller.param.trigger("plot_initiator")
         assert download.filename == "climepi_plot_data.nc"
         file = asyncio.run(download.callback())
+        assert not download.loading
         with xr.open_dataset(file, engine="h5netcdf") as saved:
             xrt.assert_allclose(
                 saved.temperature, plot_controller._plotter._ds.temperature

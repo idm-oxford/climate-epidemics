@@ -261,6 +261,22 @@ def test_run_app(mock_get_example_dataset, mock_get_example_model, capsys, port,
             controls["plot"].set()
             expect(page.get_by_text("Plot generated", exact=True)).to_be_visible()
             expect(page.locator("canvas:visible").first).to_be_visible()
+
+            # The plot's data are downloaded, and released once sent to the browser.
+            with page.expect_download() as download_info:
+                page.get_by_role("button", name="Download plot data").filter(
+                    visible=True
+                ).click()
+            download = download_info.value
+            assert download.suggested_filename == "climepi_plot_data.csv"
+            header = Path(download.path()).read_text().splitlines()[0]
+            assert header == "time,realization,lat,lon,portion_suitable"
+            controller = next(iter(pn.state.cache["controllers"].values()))
+            data_download = controller.epi_plot_controller.data_download
+            deadline = time.monotonic() + 5
+            while data_download.data and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert data_download.data == ""
             assert not page_errors
         finally:
             for control in controls.values():
