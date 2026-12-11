@@ -161,9 +161,10 @@ connections are encrypted with credentials made each time the app starts (which 
 the `cryptography <https://cryptography.io/>`_ package), so other people signed in to
 the computer cannot use it. Its dashboard, whose address is shown in the app's output,
 only accepts connections from this computer and does not ask for a password, so they
-can see the progress of computations there, but cannot run code. The worker processes
-import the script that started the app, so a script must call
-:func:`~climepi.app.run_app` under ``if __name__ == "__main__":``:
+can see there the progress of computations, the code running and the workers' logs,
+but cannot run code. The workers keep their files in a new folder that only you can
+open. The worker processes import the script that started the app, so a script must
+call :func:`~climepi.app.run_app` under ``if __name__ == "__main__":``:
 
 .. code-block:: python
 
