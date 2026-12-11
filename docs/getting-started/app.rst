@@ -147,25 +147,32 @@ offers **Export data…** to move them to a folder before you download the noteb
 The application uses `Dask <https://docs.dask.org/en/latest/>`_ to lazily operate on
 climate data and parallelize computations. By default, the application will use the
 thread-based single-machine Dask scheduler. To instead use the distributed Dask
-scheduler (which may be slower in simple use cases but is more robust if running
-multiple instances of the application simultaneously), first start a local Dask cluster
-by running
-
-.. code-block:: console
-
-    (<ENV_NAME>) $ python -m climepi.app.cluster
-
-Then, from a separate terminal, initiate the application with the command
+scheduler (which may be slower in simple use cases but can help when several sessions
+compute at once), run
 
 .. code-block:: console
 
     (<ENV_NAME>) $ python -m climepi.app --dask-distributed
 
-The Dask cluster does not ask for the app's password, and other people signed in to the
-computer can connect to it and run code as you, so do not use the distributed scheduler
-on a shared computer (see `issue 101
-<https://github.com/idm-oxford/climate-epidemics/issues/101>`_). The app logs a warning
-if it is combined with a password.
+or pass ``dask_distributed=True`` to :func:`~climepi.app.run_app`. The app then starts a
+local Dask cluster of worker processes, and stops it when the app stops. The cluster's
+connections are encrypted with credentials made each time the app starts (which needs
+the `cryptography <https://cryptography.io/>`_ package), so other people signed in to
+the computer cannot use it. Its dashboard, whose address is shown in the app's output,
+only accepts connections from this computer and does not ask for a password, so they
+can see the progress of computations there, but cannot run code. The worker processes
+import the script that started the app, so a script must call
+:func:`~climepi.app.run_app` under ``if __name__ == "__main__":``:
+
+.. code-block:: python
+
+    from climepi import app
+
+    if __name__ == "__main__":
+        app.run_app(dask_distributed=True)
+
+Starting the cluster separately with ``python -m climepi.app.cluster``, as earlier
+versions of climepi required, is no longer needed.
 
 We welcome requests to improve the application or provide more advanced configuration
 options (see :doc:`/development/contributing`).

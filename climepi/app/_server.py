@@ -7,6 +7,8 @@ import signal
 import sys
 import traceback
 import warnings
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import current_thread, main_thread
 from typing import Any, Callable, Literal, overload
@@ -14,10 +16,9 @@ from typing import Any, Callable, Literal, overload
 import bokeh
 import panel as pn
 import param
-from dask.distributed import Client
+from dask.distributed import Client, LocalCluster, Security
 
 from climepi.app._controller import Controller
-from climepi.app._dask_port_address import DASK_SCHEDULER_ADDRESS
 from climepi.app._layout import build_page
 
 
@@ -56,13 +57,16 @@ def run_app(
         Whether to enable the option to specify a custom temperature range in which
         transmission can occur. Default is ``True``.
     dask_distributed: bool
-        Whether to use the Dask distributed scheduler. Default is ``False``. If
-        ``False``, the Dask single-machine scheduler using threads will be used. To
-        use the distributed scheduler, a Dask local cluster must be started from a
-        separate terminal by running ``python -m climepi.app.cluster`` before starting
-        the app. Other users of the machine can connect to that cluster, and run code
-        as you, without the app's password, so do not use it on a shared machine (see
-        https://github.com/idm-oxford/climate-epidemics/issues/101).
+        Whether to use the Dask distributed scheduler. Default is ``False``, which uses
+        the Dask single-machine scheduler with threads. If ``True``, the app starts a
+        Dask local cluster of worker processes, and stops it when the app stops. The
+        cluster's connections are encrypted with credentials made each time the app
+        starts (which needs the ``cryptography`` package), so other users of the
+        machine cannot connect to it. Its dashboard, whose address is shown in the
+        app's output, listens on ``127.0.0.1`` only and has no password, so other
+        users of the machine can see the progress of computations there, but cannot
+        run code. The worker processes import the script that started the app, so a
+        script must call ``run_app`` under ``if __name__ == "__main__":``.
     enable_climate_download: bool
         Enable retrieving climate data from the sources supported by
         :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
@@ -165,13 +169,6 @@ def run_app(
             "localhost only. App users can download large amounts of data to this "
             "computer, so do not enable retrieval in an app served to others (see "
             "https://github.com/idm-oxford/climate-epidemics/issues/102)"
-        )
-    if dask_distributed and "basic_auth" in kwargs:
-        logger.warning(
-            "Other users of this computer can connect to the Dask cluster, and run "
-            "code as you, without the app's password, so do not use the Dask "
-            "distributed scheduler on a shared computer (see "
-            "https://github.com/idm-oxford/climate-epidemics/issues/101)"
         )
     _quiet_known_messages()
 
@@ -296,21 +293,54 @@ def get_logger(name: str) -> logging.Logger:
 
 
 def _setup_dask(dask_distributed: bool) -> None:
-    # Connect to a Dask local cluster if requested.
+    # Start a Dask local cluster for the app, if requested. Its connections are
+    # encrypted with credentials made for this run, which only the app's processes
+    # have, so that other users of the computer cannot use it, and its dashboard
+    # listens on this computer only, on a free port.
     logger = get_logger(name="setup")
-    if dask_distributed:
-        try:
-            client = Client(DASK_SCHEDULER_ADDRESS)
-            pn.state.cache["dask_client"] = client
-            logger.info("Client connected to Dask local cluster")
-        except OSError as e:
-            raise OSError(
-                "Error connecting to Dask local cluster. Note that the cluster should "
-                "be started separately by running `python -m climepi.app.cluster` (in "
-                "a separate terminal) before starting the app."
-            ) from e
-    else:
+    if not dask_distributed:
         logger.info("Using the Dask single-machine scheduler")
+        return
+    try:
+        security = Security.temporary()
+    except ImportError as exc:
+        raise ImportError(
+            "The Dask distributed scheduler needs the cryptography package, which the "
+            "app uses to encrypt connections to its Dask cluster. Install "
+            "cryptography, or run the app without the distributed scheduler."
+        ) from exc
+    logger.info("Starting a Dask local cluster")
+    with _ignoring_interrupts():
+        cluster = LocalCluster(
+            host="127.0.0.1", security=security, dashboard_address="127.0.0.1:0"
+        )
+    try:
+        # The client uses the cluster's credentials.
+        client = Client(cluster)
+    except BaseException:
+        cluster.close()
+        raise
+    pn.state.cache["dask_cluster"] = cluster
+    pn.state.cache["dask_client"] = client
+    logger.info(
+        "Dask local cluster started, with its dashboard at %s", cluster.dashboard_link
+    )
+
+
+@contextmanager
+def _ignoring_interrupts() -> Iterator[None]:
+    # Ignore Ctrl+C meanwhile, so that processes started then ignore it too (on POSIX,
+    # where an ignored signal stays ignored in a new program). Ctrl+C then stops the
+    # app, which stops the Dask workers, rather than interrupting each worker with a
+    # traceback. Signal handlers can only be set in the main thread.
+    if current_thread() is not main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def _session(
@@ -375,7 +405,7 @@ def _session_destroyed(
 
 
 def _shutdown() -> None:
-    # Close all sessions and the Dask client when the app stops.
+    # Close all sessions, the Dask client and the Dask cluster when the app stops.
     logger = get_logger(name="stop")
     logger.info("Cleaning up sessions")
     session_ids = list(pn.state.cache.get("controllers", {}).keys())
@@ -387,6 +417,10 @@ def _shutdown() -> None:
         logger.info("Closing Dask client")
         client.cancel(client.futures, force=True)
         client.close()
+    cluster = pn.state.cache.pop("dask_cluster", None)
+    if cluster is not None:
+        logger.info("Stopping the Dask local cluster")
+        cluster.close()
     logger.info("Stopping app")
 
 
