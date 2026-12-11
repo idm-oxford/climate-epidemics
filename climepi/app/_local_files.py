@@ -340,9 +340,9 @@ def _date_readings(dates: pd.Series) -> list[tuple[dict[str, Any], pd.Series]]:
     return readings
 
 
-def _dialog_command(folders: bool) -> list[str]:
-    # Return a command showing the system's dialog for choosing files or folders,
-    # which prints each chosen path on its own line.
+def _dialog_commands(folders: bool) -> list[list[str]]:
+    # Return commands showing the system's dialog for choosing files or folders, to try
+    # in turn until one shows it, each printing every chosen path on its own line.
     if sys.platform == "darwin":
         choose = (
             f'choose folder with prompt "{_FOLDERS_TITLE}"'
@@ -359,14 +359,16 @@ def _dialog_command(folders: bool) -> list[str]:
             "end repeat",
             "return chosenPaths",
         ]
-        return ["osascript", *(arg for line in script for arg in ("-e", line))]
+        return [["osascript", *(arg for line in script for arg in ("-e", line))]]
     if sys.platform == "win32":
         dialog = _WINDOWS_FOLDER_DIALOG if folders else _WINDOWS_FILES_DIALOG
         selected = "SelectedPath" if folders else "FileNames"
         script = _WINDOWS_DIALOG_START + dialog + (_WINDOWS_DIALOG_SHOW % selected)
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        shell = _windows_powershell(folders)
-        return [shell, "-NoProfile", "-STA", "-EncodedCommand", encoded]
+        return [
+            [shell, "-NoProfile", "-STA", "-EncodedCommand", encoded]
+            for shell in _windows_powershells(folders)
+        ]
     command = [
         shutil.which("zenity") or "zenity",
         "--file-selection",
@@ -374,29 +376,46 @@ def _dialog_command(folders: bool) -> list[str]:
         "--separator=\n",
     ]
     if folders:
-        return [*command, "--directory", f"--title={_FOLDERS_TITLE}"]
+        return [[*command, "--directory", f"--title={_FOLDERS_TITLE}"]]
     return [
-        *command,
-        f"--title={_FILES_TITLE}",
-        "--file-filter=Climate data | *.nc *.nc4 *.csv",
-        "--file-filter=All files | *",
+        [
+            *command,
+            f"--title={_FILES_TITLE}",
+            "--file-filter=Climate data | *.nc *.nc4 *.csv",
+            "--file-filter=All files | *",
+        ]
     ]
 
 
-def _windows_powershell(folders: bool) -> str:
-    # Return the full path of PowerShell, since Windows would otherwise look for it in
-    # the current folder first, where a program of the same name may have been saved.
-    # For folders, PowerShell 7 is used if it is in a folder on PATH, since it shows
-    # the Explorer-style folder dialog on modern .NET.
+def _windows_powershells(folders: bool) -> list[str]:
+    # Return the full paths of the PowerShell programs to try, since Windows would
+    # otherwise look for them in the current folder first, where a program of the same
+    # name may have been saved. For folders, PowerShell 7 is tried first if it is in a
+    # folder on PATH, since it shows the Explorer-style folder dialog on modern .NET,
+    # then Windows PowerShell, which also covers a pwsh lacking Windows Forms (as
+    # PowerShell 6 does).
+    system_root = os.environ.get("SystemRoot", "C:\\Windows")
+    windows_powershell = ntpath.join(
+        system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
+    )
     if folders:
         for entry in os.environ.get("PATH", "").split(os.pathsep):
             folder = Path(entry.strip('"'))
             if folder.is_absolute() and (folder / "pwsh.exe").is_file():
-                return str(folder / "pwsh.exe")
-    system_root = os.environ.get("SystemRoot", "C:\\Windows")
-    return ntpath.join(
-        system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"
-    )
+                return [str(folder / "pwsh.exe"), windows_powershell]
+    return [windows_powershell]
+
+
+def _dialog_failed(result: subprocess.CompletedProcess[str]) -> bool:
+    # Return whether a dialog command failed to show the dialog. Canceling exits with
+    # code 0 from PowerShell, with error -128 from osascript (reported on stderr, in
+    # the user's language apart from the number), and with code 1 from zenity, which
+    # exits with 5 on a timeout and 255 (-1) on other errors.
+    if sys.platform == "win32":
+        return result.returncode != 0
+    if sys.platform == "darwin":
+        return result.returncode != 0 and "(-128)" not in result.stderr
+    return result.returncode not in (0, 1)
 
 
 def choose_paths(folders: bool) -> list[Path]:
@@ -416,20 +435,27 @@ def choose_paths(folders: bool) -> list[Path]:
     Raises
     ------
     OSError
-        If the dialog cannot be shown.
+        If the dialog cannot be shown (e.g. on Linux without a display).
     """
-    result = subprocess.run(
-        _dialog_command(folders),
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
+    if sys.platform not in ("darwin", "win32") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        # Zenity cannot open a window without a display (e.g. over SSH), and would
+        # exit as if the dialog was canceled.
+        raise OSError("No display is available for the file dialog.")
+    for command in _dialog_commands(folders):
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if not _dialog_failed(result):
+            return [Path(line) for line in result.stdout.splitlines() if line.strip()]
+    raise OSError(
+        f"The file dialog exited with code {result.returncode}: {result.stderr.strip()}"
     )
-    # Canceling exits with an error code on macOS and Linux, but not on Windows,
-    # where an error code means that PowerShell could not show the dialog.
-    if sys.platform == "win32" and result.returncode:
-        raise OSError(f"The Windows file dialog exited with code {result.returncode}.")
-    return [Path(line) for line in result.stdout.splitlines() if line.strip()]
 
 
 def _dialog_prompt() -> str:
