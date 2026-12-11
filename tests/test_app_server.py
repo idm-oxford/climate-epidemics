@@ -757,7 +757,7 @@ def test_setup_dask(mock_security, mock_cluster, mock_client, capsys):
 @patch("climepi.app._server.LocalCluster", autospec=True)
 @patch("climepi.app._server.Security", autospec=True)
 def test_setup_dask_no_cryptography(mock_security, mock_cluster):
-    """Test that the cryptography package, which the cluster's credentials need, is."""
+    """Test the error when the cryptography package, needed for TLS, is missing."""
     mock_security.temporary.side_effect = ImportError(
         "Using `Security.temporary` requires `cryptography`"
     )

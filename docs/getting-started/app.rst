@@ -35,7 +35,7 @@ App users can then only open files in that folder and its subfolders, and only s
 export retrieved data there (without ``enable_climate_download``, nothing is written).
 Links are followed before paths are checked, so a link in the folder cannot reach
 outside it, and the app's messages do not reveal what exists outside it. Paths on other
-drives or network shares are refused without being read. Paths entered in the app are
+network shares are refused without being read. Paths entered in the app are
 taken from the folder, and the file dialogs start there. Anyone who can open the app
 can still read every file in the folder that you can, so combine it with a password on
 a shared computer. Someone who can change the folder's contents outside the app could

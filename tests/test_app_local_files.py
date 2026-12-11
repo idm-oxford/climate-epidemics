@@ -7,6 +7,7 @@ import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -245,7 +246,7 @@ def test_dialog_command_linux():
     [
         ("darwin", 0, "", [Path("/data/a.nc"), Path("/my data/b.nc")]),
         # Canceling is error -128, reported in the user's language.
-        ("darwin", 1, "0:17: execution error: User cancelled. (-128)", []),
+        ("darwin", 1, "0:17: execution error: User canceled. (-128)", []),
         ("darwin", 1, "0:17: execution error: Not authorized. (-1743)", OSError),
         ("linux", 0, "", [Path("/data/a.nc"), Path("/my data/b.nc")]),
         # GTK may print warnings even when the dialog works.
@@ -550,17 +551,51 @@ def test_check_in_root_letter_case(tmp_path):
         local_files.check_in_root(tmp_path / "a.nc", root)
 
 
-def test_check_in_root_other_drive():
+def test_check_in_root_other_share():
     """
-    Test that check_in_root refuses a path on another drive without reading it.
+    Test that check_in_root refuses a path on another network share without reading it.
 
     On Windows, reading a network share would sign in to its host as the app's user.
     The paths here cannot be read on any system, so reading them would fail the test.
     """
-    root = PureWindowsPath("C:\\data")
-    for text in ("\\\\host\\share\\a.nc", "D:\\a.nc", "\\\\?\\C:\\data\\a.nc"):
+    for root, text in [
+        ("C:\\data", "\\\\host\\share\\a.nc"),
+        ("C:\\data", "\\\\?\\C:\\data\\a.nc"),
+        ("\\\\server\\share\\data", "\\\\host\\share\\data\\a.nc"),
+    ]:
         with pytest.raises(ValueError, match="The app can only use files and folders"):
-            local_files.check_in_root(PureWindowsPath(text), root)
+            local_files.check_in_root(PureWindowsPath(text), PureWindowsPath(root))
+
+
+def test_check_in_root_mapped_drive():
+    """
+    Test that check_in_root accepts a path on a drive mapped to the folder's share.
+
+    The folder's links were resolved, which turns a mapped drive into its share.
+    """
+    root = PureWindowsPath("\\\\server\\share\\data")
+    path = SimpleNamespace(drive="Z:", resolve=lambda: root / "a.nc")
+    local_files.check_in_root(path, root)
+    path = SimpleNamespace(drive=root.drive, resolve=lambda: root / "a.nc")
+    local_files.check_in_root(path, root)
+
+
+def test_check_in_root_no_file_ids(tmp_path):
+    """
+    Test that check_in_root compares names only, where files have no IDs.
+
+    Some file systems give every file the ID 0, so any folder would match the root.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    no_id = os.stat_result((0o40755, 0, 1, 1, 0, 0, 0, 0, 0, 0))
+    with (
+        patch.object(local_files.Path, "stat", return_value=no_id),
+        patch.object(local_files.Path, "lstat", return_value=no_id),
+    ):
+        local_files.check_in_root(root / "a.nc", root)
+        with pytest.raises(ValueError, match="The app can only use files and folders"):
+            local_files.check_in_root(tmp_path / "a.nc", root)
 
 
 def test_check_save_folder(tmp_path):
