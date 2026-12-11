@@ -75,7 +75,11 @@ $dialog = New-Object System.Windows.Forms.FolderBrowserDialog -Property @{{
     Description = 'Choose a folder of NetCDF files'
 }}
 if ($env:{_DIALOG_FOLDER_VARIABLE}) {{
-    $dialog.SelectedPath = $env:{_DIALOG_FOLDER_VARIABLE}
+    if ($dialog.PSObject.Properties['InitialDirectory']) {{
+        $dialog.InitialDirectory = $env:{_DIALOG_FOLDER_VARIABLE}
+    }} else {{
+        $dialog.SelectedPath = $env:{_DIALOG_FOLDER_VARIABLE}
+    }}
 }}
 """
 _WINDOWS_DIALOG_SHOW = """
@@ -471,20 +475,29 @@ def choose_paths(folders: bool, start: Path | None = None) -> list[Path]:
         # exit as if the dialog was canceled.
         raise OSError("No display is available for the file dialog.")
     env = {**os.environ, _DIALOG_FOLDER_VARIABLE: "" if start is None else str(start)}
+    error = None
     for command in _dialog_commands(folders, start=start):
-        result = subprocess.run(
-            command,
-            env=env,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        try:
+            result = subprocess.run(
+                command,
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            # E.g. a PowerShell that cannot start: try the next command.
+            error = exc
+            continue
         if not _dialog_failed(result):
             return [Path(line) for line in result.stdout.splitlines() if line.strip()]
-    raise OSError(
-        f"The file dialog exited with code {result.returncode}: {result.stderr.strip()}"
-    )
+        error = OSError(
+            f"The file dialog exited with code {result.returncode}: "
+            f"{result.stderr.strip()}"
+        )
+    assert error is not None  # there is always a command to try
+    raise error
 
 
 def _dialog_prompt() -> str:
@@ -605,9 +618,10 @@ def check_in_root(path: Path, root: Path | None) -> None:
     """
     Check that a path is in the folder that local files are limited to, if any.
 
-    Links are followed first, so that a link in the folder cannot reach outside it. The
-    path need not exist, and the error is the same whether or not it does, so that it
-    does not reveal what exists outside the folder. This reads the file system, so call
+    Links are followed first, so that a link in the folder cannot reach outside it. A
+    path on another drive or network share is refused without reading it. The path
+    need not exist, and the error is the same whether or not it does, so that it does
+    not reveal what exists outside the folder. This reads the file system, so call
     it outside the event loop, which a slow drive would otherwise hold up for every
     session.
 
@@ -626,15 +640,34 @@ def check_in_root(path: Path, root: Path | None) -> None:
     if root is None:
         return
     try:
-        inside = path.resolve().is_relative_to(root)
+        # Refuse another drive or network share before reading anything there: on
+        # Windows, reading \\host\share would sign in to that host as the app's user.
+        inside = os.path.normcase(path.drive) == os.path.normcase(
+            root.drive
+        ) and _in_folder(path.resolve(), root)
     except (OSError, RuntimeError):
         # E.g. a loop of links, which Python 3.12 reports as RuntimeError.
         inside = False
     if not inside:
         raise ValueError(
-            f"The app can only use files and folders in {root}, not links from there "
-            "to other places."
+            f"The app can only use files and folders in {root}; links from there to "
+            "other places are not allowed."
         )
+
+
+def _in_folder(path: Path, folder: Path) -> bool:
+    # Whether a path, with its links resolved, is in a folder. One folder can have
+    # several names, e.g. in other letter cases on macOS and Windows, so where the
+    # names differ compare the folders themselves. Links are not followed, so that a
+    # link swapped in outside the folder after the path was resolved is not taken for it.
+    if path.parts[: len(folder.parts)] == folder.parts:
+        return True
+    folder_stat = folder.stat()
+    for parent in (path, *path.parents):
+        with contextlib.suppress(OSError):
+            if os.path.samestat(parent.lstat(), folder_stat):
+                return True
+    return False
 
 
 def check_save_folder(folder: Path) -> None:

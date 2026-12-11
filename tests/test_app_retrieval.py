@@ -641,8 +641,8 @@ def test_save_folder_root(monkeypatch, tmp_path, make_link):
         dialog._longitude.value, dialog._latitude.value = 1, 52
         dialog._save_to.value = "folder"
         refused = (
-            f"The app can only use files and folders in {root}, not links from there "
-            "to other places."
+            f"The app can only use files and folders in {root}; links from there to "
+            "other places are not allowed."
         )
         checked = []
         with patch.object(retrieval, "check_save_folder", side_effect=checked.append):

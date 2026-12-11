@@ -6,7 +6,7 @@ import base64
 import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest.mock import patch
 
 import numpy as np
@@ -196,8 +196,12 @@ def test_dialog_command_windows(
     assert f"$dialog.{selection}" in script
     assert "$owner.Dispose()" in script
     # The folder to start in is read from the environment, rather than written here.
-    start = "SelectedPath" if folders else "InitialDirectory"
-    assert f"$dialog.{start} = $env:CLIMEPI_DIALOG_FOLDER" in script
+    assert "$dialog.InitialDirectory = $env:CLIMEPI_DIALOG_FOLDER" in script
+    if folders:
+        # The folder dialog of PowerShell 7 opens the parent of SelectedPath, so that is
+        # set only where there is no InitialDirectory (Windows PowerShell).
+        assert "$dialog.PSObject.Properties['InitialDirectory']" in script
+        assert "$dialog.SelectedPath = $env:CLIMEPI_DIALOG_FOLDER" in script
 
 
 @pytest.mark.parametrize(
@@ -353,6 +357,16 @@ def test_choose_paths_windows_fallback(tmp_path, monkeypatch):
         with pytest.raises(OSError):
             local_files.choose_paths(False)
         mock_run.assert_called_once()
+        # A PowerShell that cannot start is passed over too.
+        mock_run.reset_mock()
+        mock_run.return_value = None
+        mock_run.side_effect = [PermissionError("Blocked by policy"), chosen]
+        assert local_files.choose_paths(True) == [Path("D:\\data")]
+        assert mock_run.call_count == 2
+        mock_run.reset_mock()
+        mock_run.side_effect = [failed, PermissionError("Blocked by policy")]
+        with pytest.raises(PermissionError, match="Blocked by policy"):
+            local_files.choose_paths(True)
 
 
 def test_folder_field_choose(tmp_path):
@@ -457,8 +471,8 @@ def test_check_in_root(tmp_path):
             local_files.check_in_root(path, root)
         messages.add(str(info.value))
     assert messages == {
-        f"The app can only use files and folders in {root}, not links from there to "
-        "other places."
+        f"The app can only use files and folders in {root}; links from there to "
+        "other places are not allowed."
     }
     # Links that cannot be followed, such as a loop, are refused.
     for error in (OSError, RuntimeError):
@@ -499,6 +513,54 @@ def test_check_in_root_links(tmp_path, make_link):
     assert len(messages) == 1
     local_files.check_in_root(root / "inside.nc", root)
     local_files.check_in_root(tmp_path / "into" / "a.nc", root)
+
+
+def test_check_in_root_same_folder(tmp_path, make_link):
+    """
+    Test that check_in_root compares folders where their names differ.
+
+    A folder given by another name, such as a link to it, is the same folder.
+    """
+    folder = tmp_path / "folder"
+    (folder / "data").mkdir(parents=True)
+    root = tmp_path / "root"
+    make_link(root, folder)
+    for path in (folder, folder / "data", folder / "missing.nc"):
+        local_files.check_in_root(path, root)
+    for path in (tmp_path, tmp_path / "missing" / "a.nc"):
+        with pytest.raises(ValueError, match="The app can only use files and folders"):
+            local_files.check_in_root(path, root)
+    with pytest.raises(ValueError, match="The app can only use files and folders"):
+        local_files.check_in_root(folder, tmp_path / "missing")
+
+
+def test_check_in_root_letter_case(tmp_path):
+    """
+    Test that check_in_root accepts a folder named in another letter case.
+
+    On file systems that ignore letter case (as usual on macOS and Windows), the
+    folder given in another case is the same folder.
+    """
+    (tmp_path / "Data").mkdir()
+    root = (tmp_path / "data").resolve()
+    if not root.is_dir():
+        pytest.skip("The file system keeps letter case apart.")
+    local_files.check_in_root(tmp_path / "Data" / "a.nc", root)
+    with pytest.raises(ValueError, match="The app can only use files and folders"):
+        local_files.check_in_root(tmp_path / "a.nc", root)
+
+
+def test_check_in_root_other_drive():
+    """
+    Test that check_in_root refuses a path on another drive without reading it.
+
+    On Windows, reading a network share would sign in to its host as the app's user.
+    The paths here cannot be read on any system, so reading them would fail the test.
+    """
+    root = PureWindowsPath("C:\\data")
+    for text in ("\\\\host\\share\\a.nc", "D:\\a.nc", "\\\\?\\C:\\data\\a.nc"):
+        with pytest.raises(ValueError, match="The app can only use files and folders"):
+            local_files.check_in_root(PureWindowsPath(text), root)
 
 
 def test_check_save_folder(tmp_path):
@@ -668,7 +730,7 @@ def test_local_files_root(folder, tmp_path, monkeypatch):
         )
         refused = (
             f"Could not open the data: The app can only use files and folders in "
-            f"{root}, not links from there to other places."
+            f"{root}; links from there to other places are not allowed."
         )
         for text in (
             "../outside.csv",

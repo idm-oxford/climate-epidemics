@@ -338,8 +338,8 @@ def test_data_export_root(tmp_path):
         form._folder.value = ".."
         _run_async(form._move())
         assert host.messages[-1] == (
-            f"The app can only use files and folders in {tmp_path}, not links from "
-            "there to other places.",
+            f"The app can only use files and folders in {tmp_path}; links from there "
+            "to other places are not allowed.",
             "warning",
         )
         assert not checked

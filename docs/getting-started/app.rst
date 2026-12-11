@@ -34,12 +34,13 @@ a curated set of datasets, also pass ``local_files_root``:
 App users can then only open files in that folder and its subfolders, and only save or
 export retrieved data there (without ``enable_climate_download``, nothing is written).
 Links are followed before paths are checked, so a link in the folder cannot reach
-outside it, and the app's messages do not reveal what exists outside it. Paths entered
-in the app are taken from the folder, and the file dialogs start there. Anyone who can
-open the app can still read every file in the folder that you can, so combine it with a
-password on a shared computer. Someone who can change the folder's contents outside the
-app could swap a folder for a link between the app checking a path and using it, so
-offer a folder that app users cannot change otherwise.
+outside it, and the app's messages do not reveal what exists outside it. Paths on other
+drives or network shares are refused without being read. Paths entered in the app are
+taken from the folder, and the file dialogs start there. Anyone who can open the app
+can still read every file in the folder that you can, so combine it with a password on
+a shared computer. Someone who can change the folder's contents outside the app could
+swap a folder for a link after the app has checked a path, while the app still reads
+the files there, so offer a folder that app users cannot change otherwise.
 
 The app lists example datasets and models by short names, given by the ``"name"``
 entries of ``climdata.EXAMPLES`` and ``epimod.EXAMPLES``; code and downloaded notebooks
