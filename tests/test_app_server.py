@@ -413,6 +413,17 @@ def test_run_app_opts(
         assert "Closing Dask client" not in captured.out
 
 
+@patch("climepi.app._server.pn.serve", autospec=True)
+def test_run_app_interrupted(mock_serve, capsys):
+    """Test that Ctrl+C stops the run_app method without a KeyboardInterrupt."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    server = mock_serve.return_value
+    server.io_loop.start.side_effect = lambda: signal.raise_signal(signal.SIGINT)
+    assert app_server.run_app() is server
+    server.io_loop.start.assert_called_once_with()
+    assert "Stopping app" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize(
     "options",
     [
