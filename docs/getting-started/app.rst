@@ -171,8 +171,5 @@ import the script that started the app, so a script must call
     if __name__ == "__main__":
         app.run_app(dask_distributed=True)
 
-Starting the cluster separately with ``python -m climepi.app.cluster``, as earlier
-versions of climepi required, is no longer needed.
-
 We welcome requests to improve the application or provide more advanced configuration
 options (see :doc:`/development/contributing`).
