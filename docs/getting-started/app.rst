@@ -67,7 +67,8 @@ year fields), and a point, place name, or bounding box. Longitudes run from -180
 (east positive, west negative) for every source; a box crossing the antimeridian has a
 west longitude above its east one (e.g. 170 and -170). You can also select scenarios,
 models, and realizations where applicable. Select **Find** next to a place name to see
-the address and coordinates found, with a link to a map, before retrieving data. While
+the address and coordinates found, with a link to a map, before retrieving data (each
+place field finds up to five places a minute, one at a time). While
 data are retrieved, the app shows each step with the time taken and, where it can be
 measured, how much of the step is done; select **Cancel** to stop at the next step.
 
@@ -132,7 +133,8 @@ plotted group in its own color rather than by source of uncertainty, the color r
 maps (by default a range that leaves out Antarctica on the climate data tab, and the
 full range on the suitability tab), ocean and lake masks, or the axis range. **Download
 plot data** saves the data passed to the plotting function, as a CSV table or (for
-maps) a NetCDF file.
+maps) a NetCDF file; while the file is made, the button shows that it is busy and
+ignores further clicks.
 
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can
