@@ -5,10 +5,11 @@ import os
 import secrets
 import signal
 import sys
+import tempfile
 import traceback
 import warnings
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import current_thread, main_thread
 from typing import Any, Callable, Literal, overload
@@ -64,9 +65,11 @@ def run_app(
         starts (which needs the ``cryptography`` package), so other users of the
         machine cannot connect to it. Its dashboard, whose address is shown in the
         app's output, listens on ``127.0.0.1`` only and has no password, so other
-        users of the machine can see the progress of computations there, but cannot
-        run code. The worker processes import the script that started the app, so a
-        script must call ``run_app`` under ``if __name__ == "__main__":``.
+        users of the machine can see there the progress of computations, the code
+        running and the workers' logs, but cannot run code. The workers keep their
+        files in a new folder that only the app's user can open. The worker processes
+        import the script that started the app, so a script must call ``run_app``
+        under ``if __name__ == "__main__":``.
     enable_climate_download: bool
         Enable retrieving climate data from the sources supported by
         :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
@@ -195,7 +198,12 @@ def run_app(
         kwargs_serve.pop("start", None)  # remove start from kwargs
     else:
         kwargs_serve["start"] = False  # don't start until later
-    server = pn.serve({"/climepi_app": session}, **kwargs_serve)
+    try:
+        server = pn.serve({"/climepi_app": session}, **kwargs_serve)
+    except BaseException:
+        # E.g. the port is in use: stop the Dask cluster rather than leave it running.
+        _close_dask()
+        raise
 
     _set_shutdown(server, threaded=threaded)
 
@@ -203,9 +211,12 @@ def run_app(
 
     if start and not threaded:
         server.start()
-        # Ctrl+C has already closed the sessions (see _set_shutdown), so stop quietly.
-        with suppress(KeyboardInterrupt):
+        try:
             server.io_loop.start()
+        except KeyboardInterrupt:
+            # Ctrl+C has closed the sessions (see _set_shutdown). Stop the server too,
+            # freeing its port, and return without a traceback.
+            server.stop()
     return server
 
 
@@ -314,18 +325,29 @@ def _setup_dask(dask_distributed: bool) -> None:
             "cryptography, or run the app without the distributed scheduler."
         ) from exc
     logger.info("Starting a Dask local cluster")
-    with _ignoring_interrupts():
-        cluster = LocalCluster(
-            host="127.0.0.1", security=security, dashboard_address="127.0.0.1:0"
-        )
+    # The scheduler and workers keep their files (e.g. data spilled to disk) in a
+    # folder only this user can open. By default they would share one in the system's
+    # temporary folder, which another user could make first and then change the files
+    # in, and Dask adds each process's folder to the paths Python imports modules from.
+    directory = tempfile.TemporaryDirectory(
+        prefix="climepi-dask-", ignore_cleanup_errors=True
+    )
+    pn.state.cache["dask_directory"] = directory
     try:
+        with _ignoring_interrupts():
+            cluster = LocalCluster(
+                host="127.0.0.1",
+                security=security,
+                dashboard_address="127.0.0.1:0",
+                local_directory=directory.name,
+                scheduler_kwargs={"local_directory": directory.name},
+            )
+        pn.state.cache["dask_cluster"] = cluster
         # The client uses the cluster's credentials.
-        client = Client(cluster)
+        pn.state.cache["dask_client"] = Client(cluster)
     except BaseException:
-        cluster.close()
+        _close_dask()
         raise
-    pn.state.cache["dask_cluster"] = cluster
-    pn.state.cache["dask_client"] = client
     logger.info(
         "Dask local cluster started, with its dashboard at %s", cluster.dashboard_link
     )
@@ -416,16 +438,27 @@ def _shutdown() -> None:
     for session_id in session_ids:
         _cleanup_session(session_id=session_id)
     pn.state.cache.pop("controllers", None)
-    client = pn.state.cache.pop("dask_client", None)
-    if client is not None:
-        logger.info("Closing Dask client")
-        client.cancel(client.futures, force=True)
-        client.close()
-    cluster = pn.state.cache.pop("dask_cluster", None)
-    if cluster is not None:
-        logger.info("Stopping the Dask local cluster")
-        cluster.close()
+    _close_dask()
     logger.info("Stopping app")
+
+
+def _close_dask() -> None:
+    # Close the Dask client, then stop the Dask cluster and remove its folder, if the
+    # app started them. Each step runs even if one before it fails.
+    logger = get_logger(name="stop")
+    with ExitStack() as steps:  # runs the steps added last first
+        directory = pn.state.cache.pop("dask_directory", None)
+        if directory is not None:
+            steps.callback(directory.cleanup)
+        cluster = pn.state.cache.pop("dask_cluster", None)
+        if cluster is not None:
+            steps.callback(cluster.close)
+            steps.callback(logger.info, "Stopping the Dask local cluster")
+        client = pn.state.cache.pop("dask_client", None)
+        if client is not None:
+            steps.callback(client.close)
+            steps.callback(client.cancel, client.futures, force=True)
+            steps.callback(logger.info, "Closing Dask client")
 
 
 @overload
@@ -435,13 +468,21 @@ def _set_shutdown(
     server: pn.io.threads.StoppableThread, threaded: Literal[True]
 ) -> None: ...
 def _set_shutdown(server, threaded):
-    # Close the sessions when the server stops or the process is interrupted.
+    # Close the sessions when the server stops or the process is interrupted, once.
     original_stop = server.stop
+    closed = False
+
+    def _shutdown_once() -> None:
+        # Close the sessions, unless they are closed already.
+        nonlocal closed
+        if not closed:
+            closed = True
+            _shutdown()
 
     def _stop() -> None:
         # Close the sessions before stopping the server.
         if not threaded or server.is_alive():
-            _shutdown()
+            _shutdown_once()
         return original_stop()
 
     server.stop = _stop
@@ -451,8 +492,12 @@ def _set_shutdown(server, threaded):
     original_sigint = signal.getsignal(signal.SIGINT)
     original_sigterm = signal.getsignal(signal.SIGTERM)
 
-    signal.signal(signal.SIGINT, _extend_signal_handler(original_sigint, _shutdown))
-    signal.signal(signal.SIGTERM, _extend_signal_handler(original_sigterm, _shutdown))
+    signal.signal(
+        signal.SIGINT, _extend_signal_handler(original_sigint, _shutdown_once)
+    )
+    signal.signal(
+        signal.SIGTERM, _extend_signal_handler(original_sigterm, _shutdown_once)
+    )
 
 
 def _extend_signal_handler(

@@ -1,5 +1,6 @@
 """Unit tests for the _server module of the app subpackage."""
 
+import os
 import re
 import runpy
 import signal
@@ -415,13 +416,35 @@ def test_run_app_opts(
 
 @patch("climepi.app._server.pn.serve", autospec=True)
 def test_run_app_interrupted(mock_serve, capsys):
-    """Test that Ctrl+C stops the run_app method without a KeyboardInterrupt."""
+    """
+    Test that Ctrl+C stops the run_app method without a KeyboardInterrupt.
+
+    The sessions are closed once, and the server is stopped, freeing its port.
+    """
     signal.signal(signal.SIGINT, signal.default_int_handler)
     server = mock_serve.return_value
+    original_stop = server.stop
     server.io_loop.start.side_effect = lambda: signal.raise_signal(signal.SIGINT)
     assert app_server.run_app() is server
     server.io_loop.start.assert_called_once_with()
-    assert "Stopping app" in capsys.readouterr().out
+    original_stop.assert_called_once_with()
+    assert capsys.readouterr().out.count("Stopping app") == 1
+
+
+@patch("climepi.app._server.pn.serve", autospec=True)
+@patch("climepi.app._server.Client", autospec=True)
+@patch("climepi.app._server.LocalCluster", autospec=True)
+@patch("climepi.app._server.Security", autospec=True)
+def test_run_app_serve_failure(_mock_security, mock_cluster, mock_client, mock_serve):
+    """Test that the Dask cluster is stopped if the app cannot be served."""
+    mock_client.return_value.futures = {}
+    mock_serve.side_effect = OSError("Address already in use")
+    with pytest.raises(OSError, match="Address already in use"):
+        app_server.run_app(dask_distributed=True)
+    mock_cluster.return_value.close.assert_called_once_with()
+    directory = Path(mock_cluster.call_args.kwargs["local_directory"])
+    assert not directory.exists()
+    assert pn.state.cache == {}
 
 
 @pytest.mark.parametrize(
@@ -704,11 +727,18 @@ def test_setup_dask(mock_security, mock_cluster, mock_client, capsys):
     mock_cluster.side_effect = start_cluster
     mock_cluster.return_value.dashboard_link = "http://127.0.0.1:8787/status"
     app_server._setup_dask(dask_distributed=True)
+    directory = Path(pn.state.cache["dask_directory"].name)
     mock_cluster.assert_called_once_with(
         host="127.0.0.1",
         security=mock_security.temporary.return_value,
         dashboard_address="127.0.0.1:0",
+        local_directory=str(directory),
+        scheduler_kwargs={"local_directory": str(directory)},
     )
+    # The cluster's files are kept in a new folder that only this user can open.
+    assert directory.name.startswith("climepi-dask-")
+    if os.name == "posix":
+        assert directory.stat().st_mode & 0o777 == 0o700
     assert handlers == [signal.SIG_IGN]
     assert signal.getsignal(signal.SIGINT) is handler
     mock_client.assert_called_once_with(mock_cluster.return_value)
@@ -718,6 +748,10 @@ def test_setup_dask(mock_security, mock_cluster, mock_client, capsys):
         "Dask local cluster started, with its dashboard at "
         "http://127.0.0.1:8787/status" in capsys.readouterr().out
     )
+    mock_client.return_value.futures = {}
+    app_server._close_dask()
+    assert not directory.exists()
+    assert pn.state.cache == {}
 
 
 @patch("climepi.app._server.LocalCluster", autospec=True)
@@ -741,8 +775,16 @@ def test_setup_dask_client_failure(_mock_security, mock_cluster, mock_client):
     with pytest.raises(OSError, match="refused"):
         app_server._setup_dask(dask_distributed=True)
     mock_cluster.return_value.close.assert_called_once()
-    assert "dask_cluster" not in pn.state.cache
-    assert "dask_client" not in pn.state.cache
+    assert not Path(mock_cluster.call_args.kwargs["local_directory"]).exists()
+    assert pn.state.cache == {}
+    # The workers' folder is removed if the cluster cannot start.
+    mock_cluster.reset_mock()
+    mock_cluster.side_effect = OSError("no workers")
+    with pytest.raises(OSError, match="no workers"):
+        app_server._setup_dask(dask_distributed=True)
+    mock_cluster.return_value.close.assert_not_called()
+    assert not Path(mock_cluster.call_args.kwargs["local_directory"]).exists()
+    assert pn.state.cache == {}
 
 
 def test_setup_dask_cluster():
@@ -763,9 +805,15 @@ def test_setup_dask_cluster():
         assert cluster.dashboard_link.startswith("http://127.0.0.1:")
         client = pn.state.cache["dask_client"]
         assert client.submit(sum, [1, 2]).result() == 3
+        # The scheduler and the workers keep their files in the cluster's own folder.
+        directory = Path(pn.state.cache["dask_directory"].name)
+        [worker] = cluster.workers.values()
+        assert Path(worker.local_directory).is_relative_to(directory)
+        assert Path(cluster.scheduler.local_directory).is_relative_to(directory)
     finally:
         app_server._shutdown()
     assert "dask_cluster" not in pn.state.cache
+    assert not directory.exists()
 
 
 def test_ignoring_interrupts_outside_main_thread():
@@ -883,20 +931,36 @@ def test_shutdown(capsys):
     scheduler = MagicMock()
     pn.state.cache["dask_client"] = scheduler.client
     pn.state.cache["dask_cluster"] = scheduler.cluster
+    pn.state.cache["dask_directory"] = scheduler.directory
     app_server._shutdown()
     mock_controller1.close.assert_called_once()
     mock_controller2.close.assert_called_once()
-    # The client's work is canceled, and it is closed, before the cluster stops.
+    # The client's work is canceled, and it is closed, before the cluster stops and
+    # its folder is removed.
     assert scheduler.mock_calls == [
         call.client.cancel(scheduler.client.futures, force=True),
         call.client.close(),
         call.cluster.close(),
+        call.directory.cleanup(),
     ]
     captured = capsys.readouterr()
     assert captured.out.count("Session closed") == 2
     assert "Closing Dask client" in captured.out
     assert "Stopping the Dask local cluster" in captured.out
     assert "Stopping app" in captured.out
+    assert pn.state.cache == {}
+
+
+def test_close_dask_failure():
+    """Test that the Dask cluster is stopped, and its folder removed, if a step fails."""
+    scheduler = MagicMock()
+    scheduler.client.close.side_effect = OSError("closed already")
+    pn.state.cache["dask_client"] = scheduler.client
+    pn.state.cache["dask_cluster"] = scheduler.cluster
+    pn.state.cache["dask_directory"] = scheduler.directory
+    with pytest.raises(OSError, match="closed already"):
+        app_server._close_dask()
+    assert scheduler.mock_calls[-2:] == [call.cluster.close(), call.directory.cleanup()]
     assert pn.state.cache == {}
 
 
@@ -948,10 +1012,17 @@ def test_set_shutdown(mock_shutdown, mock_signal):
 
     mock_signal.SIGINT("some signum", "some frame")
     mock_original_sigint.assert_called_once_with("some signum", "some frame")
-    assert mock_shutdown.call_count == 2
     mock_signal.SIGTERM("another signum", "another frame")
     mock_original_sigterm.assert_called_once_with("another signum", "another frame")
-    assert mock_shutdown.call_count == 3
+    # The sessions are closed once, here when the server stopped.
+    mock_shutdown.assert_called_once()
+    # Interrupted first, the server then stops without closing them again.
+    other = MagicMock()
+    app_server._set_shutdown(other, threaded=False)
+    mock_signal.SIGINT("some signum", "some frame")
+    assert mock_shutdown.call_count == 2
+    other.stop()
+    assert mock_shutdown.call_count == 2
 
 
 @patch("climepi.app._server.signal", autospec=True)
