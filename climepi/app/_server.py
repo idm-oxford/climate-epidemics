@@ -8,7 +8,7 @@ import sys
 import traceback
 import warnings
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import current_thread, main_thread
 from typing import Any, Callable, Literal, overload
@@ -121,6 +121,8 @@ def run_app(
     -------
     panel.io.server.Server or panel.io.threads.StoppableThread
         The server or thread running the app (return value of :func:`panel.serve()`).
+        Unless ``threaded`` or ``start=False`` is passed, this is returned once the app
+        has been stopped with Ctrl+C.
     """
     if enable_custom_clim_dataset or custom_clim_data_dir is not None:
         # The replacement opens files from any folder, so callers must choose it.
@@ -201,7 +203,9 @@ def run_app(
 
     if start and not threaded:
         server.start()
-        server.io_loop.start()
+        # Ctrl+C has already closed the sessions (see _set_shutdown), so stop quietly.
+        with suppress(KeyboardInterrupt):
+            server.io_loop.start()
     return server
 
 
