@@ -537,8 +537,8 @@ class LargeFileDownload(pn.widgets.FileDownload):
     make_file = param.Callable(
         default=None,
         allow_refs=False,
-        doc="Async function returning the file as a file-like object, or None if "
-        "there is no file to download.",
+        doc="Async function returning the file's name and the file, as a file-like "
+        "object.",
     )
 
     # The function stays on the server.
@@ -558,17 +558,26 @@ class LargeFileDownload(pn.widgets.FileDownload):
         self.callback = None if self.make_file is None or self.loading else self._make
 
     async def _make(self) -> Any:
-        # Make the file with the function set when the download started. Loading,
-        # unlike disabled, does not stop the browser receiving the file, and it ends
-        # before Panel sends the file.
+        # Make the file with the function set when the download started, and name it
+        # as that function does (the function may have been replaced meanwhile).
+        # Loading, unlike disabled, does not stop the browser receiving the file, and
+        # it ends before Panel sends the file.
         make_file = self.make_file
         assert make_file is not None  # see _offer
         self.param.update(callback=None, loading=True)
         try:
-            return await make_file()
+            name, file = await make_file()
+            self.filename = name
+            return file
         finally:
             self.loading = False
             self._offer()
+
+    async def _async_sync_data(self) -> None:
+        # Ignore clicks that Panel queued before the file being made took the callback
+        # away (several quick clicks can be queued before the first is handled).
+        if self.callback is not None:
+            await super()._async_sync_data()
 
     @param.depends("data", watch=True)
     def _release_data(self) -> None:

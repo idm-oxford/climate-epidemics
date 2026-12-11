@@ -880,10 +880,11 @@ class _Plotter:
         return PlotRecipe(layers, combine="+", post=post)
 
 
-async def _plot_data_file(plotter: _Plotter) -> io.BytesIO:
+async def _plot_data_file(plotter: _Plotter) -> tuple[str, io.BytesIO]:
     # Save the data of a plot in a file for a download, on a worker thread so that the
-    # session's other callbacks run meanwhile.
-    return io.BytesIO(await asyncio.to_thread(plotter.data_file))
+    # session's other callbacks run meanwhile, and name the file.
+    data = await asyncio.to_thread(plotter.data_file)
+    return plotter.data_file_name, io.BytesIO(data)
 
 
 class _PlotController(param.Parameterized):
@@ -1373,8 +1374,6 @@ class _PlotController(param.Parameterized):
         self.param.group_colors.precedence = 1 if groups else -1
         self.display_controls.visible = shown in ("map", "time series")
         self.data_download.visible = shown is not None
-        if self._plotter is not None:
-            self.data_download.filename = self._plotter.data_file_name
 
     @param.depends("plot_type", watch=True)
     def _update_variable_param_choices(self) -> None:
