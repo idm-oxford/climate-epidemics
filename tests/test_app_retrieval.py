@@ -24,12 +24,6 @@ from climepi.climdata._isimip import SubsetPendingError
 from climepi.testing.fixtures import generate_dataset
 
 
-def _run_async(coroutine):
-    # Playwright keeps its own loop running in the main thread.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, coroutine).result()
-
-
 def _export_now(files, folder, done):
     # Move retrieved files at once, as the app does when no dataset uses them.
     files.export(folder)
@@ -179,7 +173,7 @@ def _fake_source(monkeypatch, getter_class, find=None):
         monkeypatch.setattr(getter_class, name, method)
 
 
-def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
+def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch, run_async):
     """Save the requested data as climdata does and keep them while in use."""
     provider_started = threading.Event()
     finish_provider = threading.Event()
@@ -224,7 +218,7 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
             finish_provider.set()
             await task
 
-    _run_async(retrieve())
+    run_async(retrieve())
     # The address found is shown so the user can check it is the intended place.
     assert dialog._status.value == f"Climate data ready. Location found: {address}."
     assert not dialog._prepare.disabled
@@ -272,7 +266,9 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch):
     assert not directory.exists()
 
 
-def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypatch):
+def test_retry_after_provider_failure_and_retire_unused_subset(
+    dialog, monkeypatch, run_async
+):
     """Allow a provider retry and release the files when an adoption is rejected."""
 
     def time_out(self, **_kwargs):
@@ -284,7 +280,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
     dialog._source.value = "isimip"
     dialog._longitude.value = 1
     dialog._latitude.value = 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value.endswith(
         "Check progress at:\nhttps://files.isimip.org/api/v2/1"
     )
@@ -292,7 +288,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
 
     monkeypatch.undo()
     _fake_source(monkeypatch, retrieval._base.ISIMIPDataGetter)
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value == "Climate data ready."
     assert dialog._result is not None
     directory = dialog._result.paths[0].parent
@@ -308,7 +304,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(dialog, monkeypat
     assert not directory.exists()
 
 
-def test_downloaded_data_saved_without_question(dialog, monkeypatch):
+def test_downloaded_data_saved_without_question(dialog, monkeypatch, run_async):
     """
     Test that data from a source that cannot be opened remotely are saved by get_data.
 
@@ -325,7 +321,7 @@ def test_downloaded_data_saved_without_question(dialog, monkeypatch):
     ) as save:
         dialog._source.value = "isimip"
         dialog._latitude.value, dialog._longitude.value = 52, 1
-        _run_async(dialog._retrieve())
+        run_async(dialog._retrieve())
     save.assert_called_once()
     assert dialog._status.value == (
         "Climate data ready. Plots of data this large may be slow."
@@ -335,12 +331,14 @@ def test_downloaded_data_saved_without_question(dialog, monkeypatch):
         assert isinstance(dataset.time_bnds.data, np.ndarray)
 
 
-def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
+def test_editing_selection_invalidates_previous_download(
+    dialog, monkeypatch, run_async
+):
     """A failed replacement request cannot export the old selection."""
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     dialog._longitude.value = 1
     dialog._latitude.value = 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._result is not None
     previous_directory = dialog._result.paths[0].parent
     assert dialog._actions.visible
@@ -353,21 +351,21 @@ def test_editing_selection_invalidates_previous_download(dialog, monkeypatch):
         raise RuntimeError("source unavailable")
 
     monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", fail)
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert "Climate retrieval failed" in dialog._status.value
     assert dialog._result is None
     assert not dialog._export_button.visible
     assert not dialog._actions.visible
 
 
-def test_subset_too_large_for_disk(dialog, monkeypatch):
+def test_subset_too_large_for_disk(dialog, monkeypatch, run_async):
     """A selection larger than the free disk space is refused before it is saved."""
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     monkeypatch.setattr(
         retrieval.shutil, "disk_usage", lambda _path: SimpleNamespace(free=8)
     )
     dialog._longitude.value, dialog._latitude.value = 1, 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value.startswith("This selection is about 0 MB, more than")
     assert "free for temporary files" in dialog._status.value
     assert dialog._status.tone == "warning"
@@ -376,7 +374,7 @@ def test_subset_too_large_for_disk(dialog, monkeypatch):
 
 
 @pytest.mark.parametrize("answer", ["continue", "cancel"])
-def test_large_subset_waits_for_user(dialog, monkeypatch, answer):
+def test_large_subset_waits_for_user(dialog, monkeypatch, answer, run_async):
     """A large selection waits for the user to continue or cancel before saving."""
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     monkeypatch.setattr(retrieval, "_LARGE_SUBSET_BYTES", 8)
@@ -401,7 +399,7 @@ def test_large_subset_waits_for_user(dialog, monkeypatch, answer):
         assert not dialog._continue.visible
         await task
 
-    _run_async(retrieve())
+    run_async(retrieve())
     if answer == "continue":
         assert dialog._status.value == (
             "Climate data ready. Plots of data this large may be slow."
@@ -412,7 +410,7 @@ def test_large_subset_waits_for_user(dialog, monkeypatch, answer):
         assert dialog._result is None
 
 
-def test_save_to_folder(dialog, monkeypatch, tmp_path):
+def test_save_to_folder(dialog, monkeypatch, tmp_path, run_async):
     """
     Test saving data to a folder, where they are kept and opened again.
 
@@ -426,7 +424,7 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
     dialog._save_to.value = "folder"
     assert dialog._folder_fields.visible
     dialog._folder.value = f' "{tmp_path}" '
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value == f"Climate data saved to {tmp_path}."
     result = dialog._result
     assert result.directory is None
@@ -453,7 +451,7 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
         dataset.close()
         dialog._longitude.value = 2
         dialog._longitude.value = 1
-        _run_async(dialog._retrieve())
+        run_async(dialog._retrieve())
     find.assert_not_called()
     assert (
         dialog._status.value == f"Opened the climate data already saved in {tmp_path}."
@@ -464,7 +462,9 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("answer", ["continue", "cancel"])
-def test_save_to_folder_with_other_files(dialog, monkeypatch, tmp_path, answer):
+def test_save_to_folder_with_other_files(
+    dialog, monkeypatch, tmp_path, answer, run_async
+):
     """Test asking before saving data in a folder with other files in it."""
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     (tmp_path / "notes.txt").write_text("other files")
@@ -495,7 +495,7 @@ def test_save_to_folder_with_other_files(dialog, monkeypatch, tmp_path, answer):
         autospec=True,
         side_effect=retrieval._base.LENS2DataGetter._find_remote_data,
     ) as find:
-        _run_async(retrieve())
+        run_async(retrieve())
     names = sorted(child.name for child in tmp_path.iterdir())
     if answer == "continue":
         assert dialog._status.value == f"Climate data saved to {tmp_path}."
@@ -534,7 +534,7 @@ def test_check_folder_questions(tmp_path):
     ]
 
 
-def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path):
+def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path, run_async):
     """A retrieval that fails while saving to a folder leaves no partial file."""
 
     def fail(*_args, **_kwargs):
@@ -545,7 +545,7 @@ def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path):
     dialog._longitude.value, dialog._latitude.value = 1, 52
     dialog._save_to.value = "folder"
     dialog._folder.value = str(tmp_path)
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.tone == "danger"
     # Windows cannot remove a partial file that the stopped write still holds open,
     # but it is never named as complete data.
@@ -559,7 +559,9 @@ def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path):
     "folder,message",
     [("  ", "Enter or choose a folder"), ("missing", "There is no folder at")],
 )
-def test_save_folder_validation(dialog, monkeypatch, tmp_path, folder, message):
+def test_save_folder_validation(
+    dialog, monkeypatch, tmp_path, folder, message, run_async
+):
     """
     Test that a missing or empty folder is explained before retrieving.
 
@@ -578,7 +580,7 @@ def test_save_folder_validation(dialog, monkeypatch, tmp_path, folder, message):
         return check(path)
 
     with patch.object(retrieval, "check_save_folder", side_effect=record):
-        _run_async(dialog._retrieve())
+        run_async(dialog._retrieve())
     assert dialog._status.value.startswith(message)
     assert dialog._status.tone == "warning"
     assert all(thread.name.startswith("asyncio") for thread in threads)
@@ -616,18 +618,18 @@ def test_save_to_folder_needs_local_files(tmp_path):
     dialog.close()
 
 
-def test_unwritable_save_folder(dialog, tmp_path):
+def test_unwritable_save_folder(dialog, tmp_path, run_async):
     """Test that a folder the app cannot write to is explained before retrieving."""
     dialog._longitude.value, dialog._latitude.value = 1, 52
     dialog._save_to.value = "folder"
     dialog._folder.value = str(tmp_path)
     with patch.object(local_files.os, "access", return_value=False):
-        _run_async(dialog._retrieve())
+        run_async(dialog._retrieve())
     assert dialog._status.value == f"The app cannot save files in {tmp_path}."
     assert dialog._status.tone == "warning"
 
 
-def test_retrieval_os_error_explained(dialog, monkeypatch):
+def test_retrieval_os_error_explained(dialog, monkeypatch, run_async):
     """Test that a failure to read or write data (e.g. a full disk) is explained."""
 
     def fail(self, **_kwargs):
@@ -635,14 +637,14 @@ def test_retrieval_os_error_explained(dialog, monkeypatch):
 
     monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", fail)
     dialog._longitude.value, dialog._latitude.value = 1, 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value == (
         "The data could not be retrieved or saved: [Errno 28] No space left on device"
     )
     assert dialog._status.tone == "danger"
 
 
-def test_place_search_unavailable(dialog, monkeypatch):
+def test_place_search_unavailable(dialog, monkeypatch, run_async):
     """Test that an unavailable place search is explained."""
 
     def geocode(_name, **_kwargs):
@@ -651,7 +653,7 @@ def test_place_search_unavailable(dialog, monkeypatch):
     monkeypatch.setattr(app_components, "geocode", geocode)
     dialog._geometry.value = "place"
     dialog._place.value = "Oxford"
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value.startswith("The place search is unavailable")
 
 
@@ -697,12 +699,12 @@ def test_retrieval_progress_confirm():
         progress.confirm("Too late?")
 
 
-def test_use_result_explains_rejected_subset(dialog, monkeypatch):
+def test_use_result_explains_rejected_subset(dialog, monkeypatch, run_async):
     """The app's reason for rejecting a subset is shown to the user."""
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     dialog._longitude.value = 1
     dialog._latitude.value = 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._result is not None
     directory = dialog._result.paths[0].parent
 
@@ -719,7 +721,7 @@ def test_use_result_explains_rejected_subset(dialog, monkeypatch):
     assert not directory.exists()
 
 
-def test_use_result_in_background(dialog, monkeypatch):
+def test_use_result_in_background(dialog, monkeypatch, run_async):
     """
     Test using retrieved data, which the app opens in the background.
 
@@ -728,7 +730,7 @@ def test_use_result_in_background(dialog, monkeypatch):
     """
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     dialog._longitude.value, dialog._latitude.value = 1, 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     pending = []
     dialog._on_open = lambda files, done: pending.append(done)
     locked = (dialog._prepare, dialog._use, dialog._longitude, dialog._export_button)
@@ -738,7 +740,7 @@ def test_use_result_in_background(dialog, monkeypatch):
     assert all(widget.disabled for widget in locked)
     # Nothing else starts meanwhile.
     dialog._use_result()
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert len(pending) == 1
     pending.pop()(ValueError("Climate data must have a nonempty time coordinate."))
     assert dialog._status.value == (
@@ -753,7 +755,7 @@ def test_use_result_in_background(dialog, monkeypatch):
     assert dialog._status.value == ""
 
 
-def test_request_validation(dialog):
+def test_request_validation(dialog, run_async):
     """Test that incomplete requests are explained before anything is retrieved."""
     dialog._latitude.value, dialog._longitude.value = 52, 1
     dialog._scenarios.value = []
@@ -768,7 +770,7 @@ def test_request_validation(dialog):
     dialog._place.value = "  "
     with pytest.raises(ValueError, match="Enter a place name"):
         dialog._request()
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value == "Enter a place name."
     assert dialog._status.tone == "warning"
     dialog._use_result()  # nothing has been retrieved yet
@@ -782,7 +784,9 @@ def test_request_validation(dialog):
         (False, xr.Dataset({"temperature": ("time", [])}), "contain no data"),
     ],
 )
-def test_unavailable_subset(dialog, monkeypatch, geocode_error, data, message):
+def test_unavailable_subset(
+    dialog, monkeypatch, geocode_error, data, message, run_async
+):
     """Test that a place that cannot be found, or an empty subset, is explained."""
 
     def geocode(_name, **_kwargs):
@@ -796,13 +800,13 @@ def test_unavailable_subset(dialog, monkeypatch, geocode_error, data, message):
     )
     dialog._geometry.value = "place"
     dialog._place.value = "Nowhere"
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert message in dialog._status.value
     assert dialog._result is None
 
 
 @pytest.mark.parametrize("canceled", [True, False])
-def test_close_during_retrieval(dialog, monkeypatch, canceled):
+def test_close_during_retrieval(dialog, monkeypatch, canceled, run_async):
     """Test that closing the session cancels a retrieval, or removes its subset."""
     started, release = threading.Event(), threading.Event()
     outcomes = []
@@ -833,7 +837,7 @@ def test_close_during_retrieval(dialog, monkeypatch, canceled):
         release.set()
         await task
 
-    _run_async(retrieve())
+    run_async(retrieve())
     assert dialog._result is None
     if canceled:
         assert outcomes == ["canceled"]
@@ -841,7 +845,7 @@ def test_close_during_retrieval(dialog, monkeypatch, canceled):
         assert not outcomes[0].exists()
 
 
-def test_cancel_retrieval(dialog, monkeypatch):
+def test_cancel_retrieval(dialog, monkeypatch, run_async):
     """Test canceling a retrieval at its next step, and removing its files."""
     started, release = threading.Event(), threading.Event()
     directories = []
@@ -866,7 +870,7 @@ def test_cancel_retrieval(dialog, monkeypatch):
         release.set()
         await task
 
-    _run_async(retrieve())
+    run_async(retrieve())
     assert dialog._status.value == "Retrieval canceled."
     assert dialog._result is None
     assert not dialog._prepare.disabled and not dialog._cancel.visible
@@ -909,18 +913,18 @@ def test_out_of_range_entries_explained(dialog):
         dialog._request()
 
 
-def test_stale_message_replaced(dialog):
+def test_stale_message_replaced(dialog, run_async):
     """
     Test that a message about the previous selection stays until the next click.
 
     A field changes when it loses focus, as the next click starts, so clearing the
     message then would move the button clicked.
     """
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value.startswith("Enter latitude")
     dialog._geometry.value = "place"
     assert dialog._status.value.startswith("Enter latitude")
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value == "Enter a place name."
 
 
@@ -970,7 +974,7 @@ def test_request_area(subset, area):
     assert request.name == f"LENS2 · {area} · 2020 · monthly"
 
 
-def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
+def test_export_retrieved_data(dialog, monkeypatch, tmp_path, run_async):
     """
     Test exporting data retrieved to the temporary folder.
 
@@ -979,7 +983,7 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
     """
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     dialog._longitude.value, dialog._latitude.value = 1, 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     result = dialog._result
     directory = result.paths[0].parent
     names = [path.name for path in result.paths]
@@ -996,7 +1000,7 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
             ]
         )
         # Nothing else starts while the files are moved.
-        _run_async(dialog._retrieve())
+        run_async(dialog._retrieve())
         dialog._use_result()
         _export_now(files, folder, done)
 
@@ -1004,7 +1008,7 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
     received = []
     dialog._on_open = _receive(received)
     dialog._export._folder.value = str(tmp_path)
-    dialog._export._button.clicks += 1
+    run_async(dialog._export._move())
     assert locked == [[True, True, True]]
     assert received == []
     assert not any(
@@ -1028,7 +1032,9 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("form_shown", [False, True])
-def test_editing_field_keeps_footer_in_place(dialog, monkeypatch, tmp_path, form_shown):
+def test_editing_field_keeps_footer_in_place(
+    dialog, monkeypatch, tmp_path, form_shown, run_async
+):
     """
     Test that editing a field after a result keeps the footer's widgets in place.
 
@@ -1038,7 +1044,7 @@ def test_editing_field_keeps_footer_in_place(dialog, monkeypatch, tmp_path, form
     """
     _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
     dialog._longitude.value, dialog._latitude.value = 1, 52
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     directory = dialog._result.paths[0].parent
     if form_shown:
         dialog._show_export()
@@ -1068,7 +1074,7 @@ def test_editing_field_keeps_footer_in_place(dialog, monkeypatch, tmp_path, form
     assert dialog._export._button.disabled
     assert list(tmp_path.iterdir()) == []
 
-    _run_async(dialog._retrieve())
+    run_async(dialog._retrieve())
     assert dialog._status.value == "Climate data ready."
     assert not dialog._export.panel.visible
     assert dialog._export_button.visible and not dialog._export_button.disabled

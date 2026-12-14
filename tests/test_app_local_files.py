@@ -1,10 +1,8 @@
 """Unit tests for opening climate data files saved on the app's machine."""
 
 import re
-import asyncio
 import base64
 import os
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,12 +14,6 @@ import xarray.testing as xrt
 
 from climepi.app import _local_files as local_files
 from climepi.testing.fixtures import generate_dataset
-
-
-def _run_async(coroutine):
-    # Playwright keeps its own loop running in the main thread.
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        return executor.submit(asyncio.run, coroutine).result()
 
 
 @pytest.fixture
@@ -231,7 +223,7 @@ def test_windows_picker_cancellation_and_failure():
             local_files.choose_paths(False)
 
 
-def test_folder_field_choose(tmp_path):
+def test_folder_field_choose(tmp_path, run_async):
     """Test choosing a folder in the system's dialog, or explaining if none shows."""
     field = local_files.FolderField(label="Folder")
     during = []
@@ -242,19 +234,19 @@ def test_folder_field_choose(tmp_path):
         return [tmp_path]
 
     with patch.object(local_files, "choose_paths", side_effect=choose):
-        _run_async(field._choose())
+        run_async(field._choose())
     assert during == [(True, True, True)]
     assert not field._button.disabled
     assert not field._message.visible
     assert field.value == field._input.value == str(tmp_path)
     with patch.object(local_files, "choose_paths", return_value=[]):
-        _run_async(field._choose())
+        run_async(field._choose())
     assert field.value == str(tmp_path)
     assert not field._message.visible
     field.disabled = True
     assert field._input.disabled
     with patch.object(local_files, "choose_paths", side_effect=FileNotFoundError):
-        _run_async(field._choose())
+        run_async(field._choose())
     # A locked field stays locked.
     assert field._button.disabled
     assert field._message.visible
@@ -329,7 +321,7 @@ def test_data_name(paths, expected):
     assert local_files._data_name([Path(path) for path in paths]) == expected
 
 
-def test_local_files_choose_folder(dialog, folder):
+def test_local_files_choose_folder(dialog, folder, run_async):
     """Test that a folder chosen in the file dialog is opened where it is."""
     path, ds = folder
     during = []
@@ -340,7 +332,7 @@ def test_local_files_choose_folder(dialog, folder):
 
     dialog.modal.show()
     with patch.object(local_files, "choose_paths", side_effect=choose):
-        _run_async(dialog._choose_folders())
+        run_async(dialog._choose_folders())
     assert during == [(True, True, True)]
     assert not dialog.choosing
     assert not dialog._choose_files_button.disabled
@@ -359,28 +351,28 @@ def test_local_files_choose_folder(dialog, folder):
     ]
 
 
-def test_local_files_choose_files(dialog, folder):
+def test_local_files_choose_files(dialog, folder, run_async):
     """Test that files chosen in the file dialog are opened, or nothing if none."""
     path, _ds = folder
     files = [path / "temperature.nc", path / "precipitation.nc"]
     with patch.object(local_files, "choose_paths", return_value=[]) as mock_choose:
-        _run_async(dialog._choose_files())
+        run_async(dialog._choose_files())
     mock_choose.assert_called_once_with(False)
     assert dialog._status.value == ""
     assert not dialog.received
 
     with patch.object(local_files, "choose_paths", return_value=files):
-        _run_async(dialog._choose_files())
+        run_async(dialog._choose_files())
     [(_dataset, name, _source)] = dialog.received
     assert name == "temperature.nc and precipitation.nc"
 
 
-def test_local_files_no_dialog(dialog):
+def test_local_files_no_dialog(dialog, run_async):
     """Test that the dialog suggests entering a path if no file dialog shows."""
     with patch.object(
         local_files, "choose_paths", side_effect=FileNotFoundError("zenity")
     ):
-        _run_async(dialog._choose_files())
+        run_async(dialog._choose_files())
     assert not dialog.choosing
     assert dialog._status.value == (
         "The app could not show a file dialog on this computer. Enter a path instead."
