@@ -69,9 +69,9 @@ year fields), and a point, place name, or bounding box. Longitudes run from -180
 west longitude above its east one (e.g. 170 and -170). You can also select scenarios,
 models, and realizations where applicable. Select **Find** next to a place name to see
 the address and coordinates found, with a link to a map, before retrieving data (each
-place field finds up to five places a minute, one at a time). While
-data are retrieved, the app shows each step with the time taken and, where it can be
-measured, how much of the step is done; select **Cancel** to stop at the next step.
+place field finds one place at a time). While data are retrieved, the app shows each
+step with the time taken and, where it can be measured, how much of the step is done;
+select **Cancel** to stop at the next step.
 
 The data are saved as :func:`~climepi.climdata.get_climate_data` saves them, in one
 NetCDF file per scenario, model and realization. Under **Save to**, choose whether to

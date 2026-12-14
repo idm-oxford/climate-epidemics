@@ -238,37 +238,6 @@ def test_place_finder_one_search_at_a_time(run_async):
     assert finder._input.disabled and finder._button.disabled
 
 
-def test_place_finder_search_limit(run_async):
-    """
-    Test that a PlaceFinder finds a few places a minute at most.
-
-    The geocoder that every session shares finds one place a second, so a search over
-    the limit is refused, with how long to wait.
-    """
-    finder = app_components.PlaceFinder(label="Place name")
-    _type_place(finder, "Oxford")
-    point = SimpleNamespace(latitude=51.752, longitude=-1.2577, address="Oxford")
-    with (
-        patch.object(app_components, "time", autospec=True) as mock_time,
-        patch.object(app_components, "geocode", return_value=point) as mock_geocode,
-    ):
-        for now in range(5):
-            mock_time.monotonic.return_value = now
-            run_async(finder._find())
-        assert mock_geocode.call_count == 5
-        for now, wait in ((10, "50 seconds"), (59.5, "1 second")):
-            mock_time.monotonic.return_value = now
-            run_async(finder._find())
-            assert finder._result.object == (
-                f"You can find up to 5 places a minute. Try again in {wait}."
-            )
-        assert mock_geocode.call_count == 5
-        mock_time.monotonic.return_value = 60
-        run_async(finder._find())
-        assert mock_geocode.call_count == 6
-        assert "Found: Oxford" in finder._result.object
-
-
 def test_large_file_download_one_at_a_time(run_async):
     """
     Test that a LargeFileDownload makes one file at a time.

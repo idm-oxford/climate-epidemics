@@ -3,10 +3,7 @@
 import asyncio
 import html
 import logging
-import math
 import re
-import time
-from collections import deque
 from collections.abc import Iterable, Mapping
 from typing import Any, ClassVar
 from urllib.parse import urlparse
@@ -26,9 +23,6 @@ _LOGGER = logging.getLogger(__name__)
 _DRAG_SELECT = "_vendor/dragselect/ds.esm.min.js"
 # Notes on incomplete periods left out name this many of them.
 _MAX_LISTED_PERIODS = 5
-# Each place field finds this many places a minute at most, since the geocoder, which
-# every session shares, finds one place a second (see climepi._geocoding).
-_PLACE_SEARCHES_PER_MINUTE = 5
 
 HEADING_CSS = """
     h2 {
@@ -415,9 +409,8 @@ class PlaceFinder(CompositeWidget):
         **params: Any,
     ) -> None:
         super().__init__(**params)
-        # Whether a search is running, and when the latest searches started.
+        # Whether a search is running.
         self._searching = False
-        self._search_times: deque[float] = deque(maxlen=_PLACE_SEARCHES_PER_MINUTE)
         self._input = pn.widgets.TextInput(
             label=self.label,
             placeholder=placeholder,
@@ -475,23 +468,14 @@ class PlaceFinder(CompositeWidget):
 
     async def _find(self, _event: Any = None) -> None:
         # Look up the entered name and show the place found, unless the name has
-        # changed in the meantime. Find and Enter do nothing while a search runs, and
-        # searches over the limit are refused, since searches queue for the geocoder
-        # that every session shares.
+        # changed in the meantime. Find and Enter do nothing while a search runs, since
+        # searches queue for the geocoder that every session shares.
         if self._searching:
             return
         query = (self._input.value_input or "").strip()
         if not query:
             self._show("Enter a place name to find it.")
             return
-        wait = self._wait_to_search()
-        if wait:
-            self._show(
-                f"You can find up to {_PLACE_SEARCHES_PER_MINUTE} places a minute. "
-                f"Try again in {wait} second{'' if wait == 1 else 's'}."
-            )
-            return
-        self._search_times.append(time.monotonic())
         self._searching = self._button.loading = True
         self._update_disabled()
         try:
@@ -517,13 +501,6 @@ class PlaceFinder(CompositeWidget):
             self._update_disabled()
         if (self._input.value_input or "").strip() == query:
             self._show(message)
-
-    def _wait_to_search(self) -> int:
-        # Return the whole seconds until another search is allowed (0 if it is now).
-        times = self._search_times
-        if len(times) < _PLACE_SEARCHES_PER_MINUTE:
-            return 0
-        return max(0, math.ceil(times[0] + 60 - time.monotonic()))
 
 
 class LargeFileDownload(pn.widgets.FileDownload):
