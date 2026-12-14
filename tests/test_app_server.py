@@ -16,6 +16,11 @@ from threading import Event
 from unittest.mock import DEFAULT, MagicMock, call, patch
 
 import dask
+
+# Build Matplotlib's font cache, if it is not built yet, before the browser tests run
+# (first, see conftest.py). The app's first page would otherwise build it while it
+# loads, which on a fresh CI runner can take longer than the page's timeout.
+import matplotlib.font_manager  # noqa: F401
 import panel as pn
 import pytest
 from dask.distributed import LocalCluster
