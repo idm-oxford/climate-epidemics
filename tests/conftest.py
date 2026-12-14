@@ -4,6 +4,7 @@ import asyncio
 import queue
 from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, TypeVar
 from unittest.mock import patch
 
@@ -78,6 +79,23 @@ def run_async() -> Callable[[Coroutine[Any, Any, _T]], _T]:
             return executor.submit(asyncio.run, coroutine).result()
 
     return run
+
+
+@pytest.fixture
+def make_link() -> Callable[[Path, Path], None]:
+    """
+    Return a function making a symbolic link, which skips the test if it cannot.
+
+    Windows only lets some users make symbolic links.
+    """
+
+    def make(link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError as exc:
+            pytest.skip(f"Symbolic links cannot be made here ({exc}).")
+
+    return make
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
