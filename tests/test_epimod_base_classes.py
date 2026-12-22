@@ -288,6 +288,28 @@ class TestSuitabilityModel:
         assert result.kdims[0].pprint_label == "Temperature (°C)"
         assert result.vdims[0].pprint_label == "hello there (general kenobi)"
 
+    def test_plot_suitability_threshold(self):
+        """Test that plot_suitability marks a threshold on temperature-only plots."""
+        suitability_table = xr.Dataset(
+            {"suitability": (("temperature", "precipitation"), [[0, 0.5], [0.75, 1]])},
+            coords={"temperature": [0, 1], "precipitation": [0, 1]},
+        )
+        model = epimod.SuitabilityModel(
+            suitability_table=suitability_table.isel(precipitation=0)
+        )
+        result = model.plot_suitability(suitability_threshold=0.4, title="Title")
+        assert isinstance(result, hv.Overlay)
+        curve, line = result
+        assert isinstance(curve, hv.Curve)
+        assert curve.opts.get("plot").kwargs["title"] == "Title"
+        assert isinstance(line, hv.HLine)
+        assert line.data == 0.4
+        assert line.opts.get("style").kwargs["line_dash"] == "dashed"
+        # The threshold is ignored if suitability also depends on precipitation.
+        model = epimod.SuitabilityModel(suitability_table=suitability_table)
+        result = model.plot_suitability(suitability_threshold=0.4)
+        assert isinstance(result, hv.Image)
+
     def test_plot_suitability_temp_precip_table(self):
         """Test plot_suitability with a temp/precip-dependent suitability table."""
         suitability_table = xr.Dataset(

@@ -12,6 +12,7 @@ import panel as pn
 import pytest
 import xarray as xr
 import xarray.testing as xrt
+import holoviews as hv
 import holoviews.testing as hvt
 from geopy.location import Location
 
@@ -403,6 +404,44 @@ class TestController:
             == "Custom model: suitable from 15 to 30 °C"
         )
 
+    @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+    @patch.dict("climepi.app._controller.epimod.EXAMPLES", {"model": {}})
+    def test_epi_model_plot_view_threshold(self, mock_get_example_model):
+        """
+        Test that the threshold is marked on the suitability chart, and in notebooks.
+
+        It is marked only if it is above zero and the model output uses it.
+        """
+        mock_get_example_model.return_value = epimod.SuitabilityModel(
+            suitability_table=xr.Dataset(
+                {"suitability": ("temperature", [0.1, 0.9, 0.3])},
+                coords={"temperature": [10, 20, 30]},
+            )
+        )
+        controller = app_controller.Controller(epi_model_example_names=["model"])
+        view_panel = pn.panel(controller.epi_model_plot_view)
+
+        def check_threshold(threshold):
+            plot = view_panel._pane[0].object
+            notebook_text = controller._notebook_file().read().decode()
+            if threshold is None:
+                assert isinstance(plot, hv.Curve)
+                assert "suitability_threshold" not in notebook_text
+            else:
+                assert [line.data for line in plot.traverse(specs=[hv.HLine])] == [
+                    threshold
+                ]
+                assert f"suitability_threshold={threshold}" in notebook_text
+
+        check_threshold(None)
+        controller.suitability_threshold = 0.5
+        check_threshold(0.5)
+        controller.suitability_threshold = 0.6
+        check_threshold(0.6)
+        controller.epi_output_choice = "Suitability values"
+        check_threshold(None)
+        controller.close()
+
     @patch(
         "climepi.app._controller.climdata.get_example_dataset",
         autospec=True,
@@ -735,6 +774,10 @@ class TestController:
 
         # A failed rerun leaves the previous projection available.
         previous_path = controller._ds_epi_path
+        # Reset the threshold first, as Panel cannot update a throttled slider after an
+        # error raised by an event (which happens only here, as the app's operations
+        # otherwise run in the background).
+        controller.suitability_threshold = 0
         controller.epi_output_choice = "Suitability values"
         controller.epi_example_name = "model3"
         with pytest.raises(AttributeError, match="'str' object has no attribute 'run'"):
@@ -1226,6 +1269,7 @@ class TestController:
         assert controller.suitability_threshold == 0
         assert controller.param.suitability_threshold.precedence == 1
         assert controller.param.suitability_threshold.bounds == (0, 0.9)
+        assert controller.param.suitability_threshold.step == 0.001
 
         controller.epi_output_choice = "Suitability values"
         assert controller.param.suitability_threshold.precedence == -1
@@ -1240,6 +1284,31 @@ class TestController:
             ValueError, match="Unrecognized epidemiological model output choice"
         ):
             controller.epi_output_choice = "Some unsupported option"
+
+    @pytest.mark.parametrize(
+        "max_suitability,step", [(1, 0.01), (0.008, 1e-5), (0.3, 0.001), (250, 1)]
+    )
+    @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+    @patch.dict("climepi.app._controller.epimod.EXAMPLES", {"model": {}})
+    def test_suitability_threshold_step(
+        self, mock_get_example_model, max_suitability, step
+    ):
+        """Test that the threshold slider's step suits the range of the model."""
+        mock_get_example_model.return_value = epimod.SuitabilityModel(
+            suitability_table=xr.Dataset(
+                {"suitability": ("temperature", [0, max_suitability])},
+                coords={"temperature": [10, 20]},
+            )
+        )
+        controller = app_controller.Controller(epi_model_example_names=["model"])
+        assert controller.param.suitability_threshold.step == step
+        slider = next(
+            slider
+            for slider in controller.data_controls.select(pn.widgets.FloatSlider)
+            if slider.label == "Suitability threshold"
+        )
+        assert (slider.end, slider.step) == (max_suitability, step)
+        controller.close()
 
     @patch(
         "climepi.app._controller.climdata.get_example_dataset",

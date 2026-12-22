@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import math
 import os
 import pathlib
 import tempfile
@@ -297,7 +298,12 @@ class Controller(param.Parameterized):
             "epi_example_doc": help_widget,
             "epi_temperature_range": {"label": "Suitable temperature range (°C)"},
             "epi_output_choice": {"label": "Model output"},
-            "suitability_threshold": {"label": "Suitability threshold"},
+            "suitability_threshold": {
+                "label": "Suitability threshold",
+                "throttled": True,
+                # Show as many decimals as there are, since models' ranges vary.
+                "format": "0[.][00000000]",
+            },
             "epi_model_run_initiator": self._action_button("Run model"),
         }
         climate_section = control_section(
@@ -365,7 +371,14 @@ class Controller(param.Parameterized):
             sizing_mode="stretch_width",
         )
 
-    @param.depends("_get_epi_model")
+    @property
+    def _threshold_used(self) -> float:
+        # The suitability threshold, or zero if the model output does not use it.
+        if self.epi_output_choice == _YEARLY_PORTION:
+            return self.suitability_threshold
+        return 0
+
+    @param.depends("_get_epi_model", "epi_output_choice", "suitability_threshold")
     def epi_model_plot_view(self) -> pn.Row:
         """Return the epidemiological model plot."""
         epi_model = self._epi_model
@@ -385,7 +398,12 @@ class Controller(param.Parameterized):
             low, high = self.epi_temperature_range
             title = f"Custom model: suitable from {low:g} to {high:g} °C"
         try:
-            plot = epi_model.plot_suitability(responsive=True, height=340, title=title)
+            plot = epi_model.plot_suitability(
+                suitability_threshold=self._threshold_used or None,
+                responsive=True,
+                height=340,
+                title=title,
+            )
             view = pn.Row(plot, sizing_mode="stretch_width")
         except Exception as exc:
             view = pn.Row(f"Error generating plot: {exc}")
@@ -735,7 +753,7 @@ class Controller(param.Parameterized):
         run = EpiRun(
             self._model_spec,
             return_yearly_portion_suitable=self.epi_output_choice == _YEARLY_PORTION,
-            suitability_threshold=self.suitability_threshold,
+            suitability_threshold=self._threshold_used,
         )
 
         def discard(ds_epi: xr.Dataset) -> None:
@@ -793,6 +811,7 @@ class Controller(param.Parameterized):
             climate=self._clim_source,
             climate_plot=self.clim_plot_controller.plot_record,
             model=self._model_spec,
+            suitability_threshold=self._threshold_used,
             run=self._epi_run,
             suitability_plot=self.epi_plot_controller.plot_record,
         )
@@ -892,9 +911,11 @@ class Controller(param.Parameterized):
             ):
                 self.param.suitability_threshold.precedence = -1
             else:
-                self.param.suitability_threshold.bounds = (
-                    0,
-                    epi_model.get_max_suitability(),
+                max_suitability = epi_model.get_max_suitability()
+                self.param.suitability_threshold.bounds = (0, max_suitability)
+                # Between 100 and 1000 steps, each a power of ten (0.01 up to 1).
+                self.param.suitability_threshold.step = 10.0 ** (
+                    math.floor(math.log10(max_suitability)) - 2
                 )
                 self.param.suitability_threshold.precedence = 1
         else:

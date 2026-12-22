@@ -224,6 +224,7 @@ def session_notebook(
     model: ModelSpec,
     run: EpiRun | None,
     suitability_plot: PlotRecord | None,
+    suitability_threshold: float = 0,
 ) -> str:
     """
     Write a Jupyter notebook reproducing the steps carried out in an app session.
@@ -240,6 +241,9 @@ def session_notebook(
         The model run, if any.
     suitability_plot : PlotRecord, optional
         How the suitability plot shown was made, if any.
+    suitability_threshold : float, optional
+        Suitability threshold marked on the plot of the model if above 0 (if a run is
+        given, its threshold is marked instead). Default is 0.
 
     Returns
     -------
@@ -273,10 +277,17 @@ def session_notebook(
                     climate_plot.code("ds_clim", "ds_clim_plot", "climate_plot")
                 ),
             ]
-    model = run.model if run is not None else model
+    if run is not None:
+        model, suitability_threshold = run.model, run.suitability_threshold
+    plot_model = Call(
+        "plot_suitability",
+        kwargs={"suitability_threshold": suitability_threshold}
+        if suitability_threshold
+        else {},
+    )
     cells += [
         v4.new_markdown_cell("## Suitability model"),
-        v4.new_code_cell(model.code() + "\nsuitability_model.plot_suitability()"),
+        v4.new_code_cell(f"{model.code()}\nsuitability_model{plot_model.code()}"),
     ]
     if climate is not None and run is not None:
         cells += [

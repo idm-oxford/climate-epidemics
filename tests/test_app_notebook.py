@@ -181,6 +181,7 @@ def test_session_notebook_steps():
     )
     # The model run is shown, rather than the model selected since.
     assert "SuitabilityModel(temperature_range=(1, 2))" in cells[3]
+    assert cells[3].endswith("\nsuitability_model.plot_suitability()")
     assert cells[4].endswith("\nds_suitability")
     assert cells[5].startswith("ds_suitability_plot = ds_suitability.compute()")
 
@@ -193,6 +194,24 @@ def test_session_notebook_steps():
         suitability_plot=None,
     )
     assert len(_code_cells(text)) == 3
+
+
+@pytest.mark.parametrize("with_run", [False, True])
+def test_session_notebook_threshold(with_run):
+    """Test that the threshold of the run, or else the app, is marked on the plot."""
+    model = notebook.ModelSpec(example_name="model")
+    text = notebook.session_notebook(
+        climate=None,
+        climate_plot=None,
+        model=model,
+        run=notebook.EpiRun(model, True, 0.2) if with_run else None,
+        suitability_plot=None,
+        suitability_threshold=0.3,
+    )
+    threshold = 0.2 if with_run else 0.3
+    assert _code_cells(text)[-1].endswith(
+        f"\nsuitability_model.plot_suitability(suitability_threshold={threshold})"
+    )
 
 
 def test_imports_for_local_files():

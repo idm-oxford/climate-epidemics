@@ -284,12 +284,18 @@ class SuitabilityModel(EpiModel):
             )
         return ds_epi
 
-    def plot_suitability(self, **kwargs: Any) -> param.Parameterized:
+    def plot_suitability(
+        self, *, suitability_threshold: float | None = None, **kwargs: Any
+    ) -> param.Parameterized:
         """
         Plot suitability against temperature and (if relevant) precipitation.
 
         Parameters
         ----------
+        suitability_threshold : float, optional
+            Suitability threshold to mark with a dashed line. Ignored if suitability
+            depends on precipitation as well as temperature. Default is ``None`` (no
+            line).
         **kwargs: dict, optional
             Additional keyword arguments to pass to the plotting function
             (:meth:`hvplot.hvPlot.line()` for temperature-only suitability, or
@@ -301,6 +307,7 @@ class SuitabilityModel(EpiModel):
         :mod:`holoviews` object
             The suitability plot.
         """
+        import holoviews as hv
         import hvplot.xarray  # noqa (registers DataArray.hvplot accessor)
 
         suitability_table = self.suitability_table
@@ -330,7 +337,12 @@ class SuitabilityModel(EpiModel):
             suitability_table = suitability_table.astype(int)
         if "precipitation" not in suitability_table.dims:
             kwargs_hvplot = {"x": "temperature", **kwargs}
-            return suitability_table[suitability_var_name].hvplot.line(**kwargs_hvplot)
+            plot = suitability_table[suitability_var_name].hvplot.line(**kwargs_hvplot)
+            if suitability_threshold is None:
+                return plot
+            return plot * hv.HLine(suitability_threshold).opts(
+                color="gray", line_dash="dashed"
+            )
         kwargs_hvplot = {
             "x": "temperature",
             "y": "precipitation",

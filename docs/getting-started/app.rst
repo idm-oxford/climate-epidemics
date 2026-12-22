@@ -165,6 +165,10 @@ variance decomposition, it gives the variance from each source and its fraction 
 total, as calculated by
 :meth:`~climepi.ClimEpiDatasetAccessor.variance_decomposition`.
 
+If a model has a range of suitability values, **Suitability threshold** sets the value
+above which conditions count as suitable for the portion of each year. A dashed line
+marks it on the model's suitability curve.
+
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can
 reproduce and extend them in Python. The notebook opens retrieved data from the folder
