@@ -25,6 +25,12 @@ _TABLE_COORD_ATTRS = {
     "temperature": {"long_name": "Temperature", "units": "°C"},
     "precipitation": {"long_name": "Precipitation", "units": "mm/day"},
 }
+# Names that climate data use for coordinates and their bounds, so that a suitability
+# variable cannot have them.
+_CLIMATE_COORDS = {
+    *("time", "lat", "lon", "location", "scenario", "model", "realization"),
+    *("time_bnds", "lat_bnds", "lon_bnds"),
+}
 
 
 class EpiModel:
@@ -169,7 +175,8 @@ class SuitabilityModel(EpiModel):
         A CSV file should have a 'temperature' column, a 'precipitation' column if
         suitability also depends on precipitation, and one column of suitability values.
         The name of that column can be anything, and is used to name the suitability
-        variable and label plots. There should be one row for each temperature, or for
+        variable and label plots (names of climate data coordinates, such as 'model',
+        have '_suitability' added). There should be one row for each temperature, or for
         each combination of temperature and precipitation, in any order.
 
         Parameters
@@ -192,6 +199,13 @@ class SuitabilityModel(EpiModel):
                 suitability_table = ds.load()
         else:
             suitability_table = _read_csv_table(data)
+        suitability_table = suitability_table.rename(
+            {
+                name: f"{name}_suitability"
+                for name in suitability_table.data_vars
+                if name in _CLIMATE_COORDS
+            }
+        )
         _grid_step(suitability_table, "temperature")
         if "precipitation" in suitability_table.dims:
             _grid_step(suitability_table, "precipitation")
@@ -387,7 +401,7 @@ class SuitabilityModel(EpiModel):
             "temperature", ...
         )
         table_suitability_vals = da_suitability_table.values
-        table_temp_vals = da_suitability_table["temperature"].values
+        table_temp_vals = da_suitability_table["temperature"].values.astype(float)
         table_temp_delta = _grid_step(self.suitability_table, "temperature")
 
         temp_inds = (temperature - table_temp_vals[0]) / table_temp_delta
@@ -432,9 +446,9 @@ class SuitabilityModel(EpiModel):
             "temperature", "precipitation", ...
         )
         table_suitability_vals = da_suitability_table.values
-        table_temp_vals = da_suitability_table["temperature"].values
+        table_temp_vals = da_suitability_table["temperature"].values.astype(float)
         table_temp_delta = _grid_step(self.suitability_table, "temperature")
-        table_precip_vals = da_suitability_table["precipitation"].values
+        table_precip_vals = da_suitability_table["precipitation"].values.astype(float)
         table_precip_delta = _grid_step(self.suitability_table, "precipitation")
 
         temp_inds = (temperature - table_temp_vals[0]) / table_temp_delta
@@ -676,9 +690,12 @@ def _grid_step(suitability_table: xr.Dataset, dim: str) -> float:
     # after checking that they are equally spaced.
     if dim not in suitability_table.indexes:
         raise ValueError(f"The suitability table must have {dim} values.")
-    steps = np.diff(suitability_table[dim].values)
+    # Differences between unsigned integers could not be negative.
+    values = suitability_table[dim].values.astype(float)
+    steps = np.diff(values)
     if (
         not steps.size
+        or not np.isfinite(values).all()
         or steps[0] == 0
         or not np.all(np.isclose(steps, steps[0], rtol=1e-3, atol=0))
     ):

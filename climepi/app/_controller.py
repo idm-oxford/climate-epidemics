@@ -53,6 +53,7 @@ from climepi.app._summary import (
     summarize_climate,
     units_key,
 )
+from climepi.utils import _NETCDF_SIGNATURES
 
 _EXAMPLE_LOAD_LOCK = Lock()
 _EXAMPLE_DATA = "Example dataset"
@@ -64,6 +65,7 @@ _YEARLY_PORTION = "Suitable portion of each year"
 _SUITABILITY = "Suitability values"
 _MODEL_FILE = "Custom model from file"
 _MAX_MODEL_FILE_MB = 20
+_MAX_MODEL_TABLE_MB = 100  # once decompressed
 _MODEL_FILE_HELP = (
     "A NetCDF file saved by climepi, or a CSV file with a temperature column (°C), "
     "optionally a precipitation column (mm/day), and one column of suitability values, "
@@ -125,7 +127,18 @@ def _get_epi_model_func(
 
 def _read_model_file(data: bytes) -> epimod.SuitabilityModel:
     # Load a suitability model from an uploaded file, refusing those that the app
-    # cannot plot and run.
+    # cannot plot and run, or that could use up the server's memory.
+    if len(data) > _MAX_MODEL_FILE_MB * 1024**2:
+        # The upload also checks this, but in the browser.
+        raise ValueError(f"The file is larger than {_MAX_MODEL_FILE_MB} MB.")
+    if data.startswith(_NETCDF_SIGNATURES):
+        # Without indexes, no values are loaded, not even those of coordinates.
+        with xr.open_dataset(io.BytesIO(data), create_default_indexes=False) as ds:
+            if ds.nbytes > _MAX_MODEL_TABLE_MB * 1024**2:
+                raise ValueError(
+                    f"The file has more than {_MAX_MODEL_TABLE_MB} MB of values once "
+                    "decompressed."
+                )
     epi_model = epimod.SuitabilityModel.from_file(io.BytesIO(data))
     assert epi_model.suitability_table is not None
     da_suitability = epi_model.suitability_table[epi_model._suitability_var_name]

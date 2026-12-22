@@ -4,7 +4,7 @@ import hashlib
 import json
 import pathlib
 import tempfile
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import dask
 import netCDF4  # noqa (avoids warning https://github.com/pydata/xarray/issues/7259)
@@ -202,6 +202,39 @@ def test_read_model_file(tmp_path):
     ]:
         with pytest.raises(ValueError, match=message):
             read(refused)
+
+
+@pytest.mark.parametrize("large", ["suitability", "temperature"])
+def test_read_model_file_too_large(large, monkeypatch):
+    """
+    Test that _read_model_file refuses large files before loading them.
+
+    A small file can have many values, of suitability or its coordinates, as they are
+    compressed.
+    """
+    sizes = {"temperature": 2, "sample": 2}
+    sizes["temperature" if large == "temperature" else "sample"] = 200_000
+    table = xr.Dataset(
+        {"suitability": (list(sizes), np.zeros(list(sizes.values()), dtype="int8"))},
+        coords={"temperature": np.zeros(sizes["temperature"])},
+    )
+    contents = bytes(
+        table.to_netcdf(
+            engine="h5netcdf",
+            encoding={name: {"zlib": True} for name in table.variables},
+        )
+    )
+    assert len(contents) < 50_000
+    from_file = MagicMock()
+    monkeypatch.setattr(epimod.SuitabilityModel, "from_file", from_file)
+    monkeypatch.setattr(app_controller, "_MAX_MODEL_TABLE_MB", 0.2)
+    with pytest.raises(ValueError, match="more than 0.2 MB of values once decompr"):
+        app_controller._read_model_file(contents)
+    monkeypatch.setattr(app_controller, "_MAX_MODEL_FILE_MB", 0.001)
+    for data in (contents, b"temperature,a\n" + b"1,2\n" * 1000):
+        with pytest.raises(ValueError, match="larger than 0.001 MB"):
+            app_controller._read_model_file(data)
+    from_file.assert_not_called()
 
 
 @patch("climepi.app._controller._compute_to_file_reopen", autospec=True)

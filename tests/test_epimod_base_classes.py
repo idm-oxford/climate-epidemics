@@ -240,6 +240,7 @@ class TestSuitabilityModel:
             ([0], "regular grid of at least two {dim} values"),
             ([1, 1, 1], "regular grid of at least two {dim} values"),
             ([0, 1, 1.5], "regular grid of at least two {dim} values"),
+            ([0, np.inf], "regular grid of at least two {dim} values"),
         ],
     )
     def test_run_table_grid_errors(self, dims, dim, vals, message):
@@ -468,6 +469,36 @@ class TestSuitabilityModel:
         model.to_netcdf(tmp_path / "model.nc")
         reloaded = epimod.SuitabilityModel.from_file(tmp_path / "model.nc")
         xrt.assert_identical(reloaded.suitability_table, model.suitability_table)
+
+    @pytest.mark.parametrize("name", ["time", "model"])
+    def test_from_file_climate_coord_name(self, name):
+        """Test using a file whose suitability has the name of a climate coordinate."""
+        contents = f"temperature,{name}\n10,0\n20,0.5\n".encode()
+        model = epimod.SuitabilityModel.from_file(io.BytesIO(contents))
+        ds_clim = xr.Dataset(
+            {"temperature": (("model", "time"), [[11, 19]])},
+            coords={"model": ["a"], "time": [0, 1]},
+        )
+        ds_epi = model.run(ds_clim)
+        assert list(ds_epi.data_vars) == [f"{name}_suitability"]
+        npt.assert_equal(ds_epi[f"{name}_suitability"].values, [[0, 0.5]])
+        xrt.assert_equal(ds_epi.coords.to_dataset(), ds_clim.coords.to_dataset())
+
+    def test_run_unsigned_integer_table(self):
+        """Test a table with decreasing coordinates of an unsigned integer type."""
+        coord = np.array([30, 20, 10], dtype="uint16")
+        temperature = [9, 10, 20, 31]
+        ds_clim = xr.Dataset(
+            {"temperature": ("time", temperature), "precipitation": ("time", [20] * 4)}
+        )
+        for dims in (["temperature"], ["temperature", "precipitation"]):
+            suitability = np.arange(3).reshape([3] + [1] * (len(dims) - 1))
+            table = xr.Dataset(
+                {"risk": (dims, np.broadcast_to(suitability, [3] * len(dims)))},
+                coords={dim: coord for dim in dims},
+            )
+            ds_epi = epimod.SuitabilityModel(suitability_table=table).run(ds_clim)
+            npt.assert_equal(ds_epi["risk"].values, [2, 2, 1, 0])
 
     def test_netcdf_round_trip_not_finite(self, tmp_path):
         """Test that a NetCDF file can have missing or infinite suitability values."""
