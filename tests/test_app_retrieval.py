@@ -18,8 +18,8 @@ from climepi import climdata
 from climepi.app import _components as app_components
 from climepi.app import _local_files as local_files
 from climepi.app import _retrieval as retrieval
-from climepi.climdata import _data_getter_class as data_getter_class
-from climepi.climdata._data_getter_class import ClimateDataGetter
+from climepi.climdata import _data_request_class as data_request_class
+from climepi.climdata._data_request_class import ClimateDataRequest
 from climepi.climdata._isimip import SubsetPendingError
 from climepi.testing.fixtures import generate_dataset
 
@@ -107,11 +107,11 @@ def test_source_selection_and_year_constraints(dialog):
 def test_unlisted_source_details():
     """A data source without display details is shown under its identifier."""
 
-    class _NewDataGetter(ClimateDataGetter):
+    class _NewDataRequest(ClimateDataRequest):
         data_source = "new"
 
-    assert retrieval._source_details(_NewDataGetter).name == "NEW"
-    assert retrieval._source_information(_NewDataGetter) == ""
+    assert retrieval._source_details(_NewDataRequest).name == "NEW"
+    assert retrieval._source_information(_NewDataRequest) == ""
 
 
 def test_climate_geometry_validation(dialog):
@@ -148,10 +148,10 @@ def test_climate_geometry_validation(dialog):
     assert "lon_range" not in dialog._request().subset
 
 
-def _fake_source(monkeypatch, getter_class, find=None):
+def _fake_source(monkeypatch, request_class, find=None):
     # Make retrievals from a source give small data, saved and opened as climdata
     # saves and opens them, without contacting the source. If given, find is called
-    # with the data getter when it looks for the data.
+    # with the data request when it looks for the data.
     def find_remote_data(self):
         if find is not None:
             find(self)
@@ -170,7 +170,7 @@ def _fake_source(monkeypatch, getter_class, find=None):
         ("_open_temp_data", lambda self: None),
         ("_process_data", lambda self: None),
     ]:
-        monkeypatch.setattr(getter_class, name, method)
+        monkeypatch.setattr(request_class, name, method)
 
 
 def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch, run_async):
@@ -181,13 +181,13 @@ def test_retrieve_named_subset_and_keep_adopted_file(dialog, monkeypatch, run_as
     # A name that is not a safe file name, or safe to show as HTML.
     location = "../../<b>Oxford</b>, United Kingdom"
 
-    def find(getter):
-        captured.update(getter._subset)
-        getter._report_progress("Finding data on the server...")
+    def find(request):
+        captured.update(request._subset)
+        request._report_progress("Finding data on the server...")
         provider_started.set()
         assert finish_provider.wait(10)
 
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter, find)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest, find)
     address = "Oxford, Oxfordshire, England, United Kingdom"
     monkeypatch.setattr(
         app_components,
@@ -276,7 +276,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(
             "source still processing", ["https://files.isimip.org/api/v2/1"]
         )
 
-    monkeypatch.setattr(retrieval._base.ISIMIPDataGetter, "get_data", time_out)
+    monkeypatch.setattr(retrieval._base.ISIMIPDataRequest, "get_data", time_out)
     dialog._source.value = "isimip"
     dialog._longitude.value = 1
     dialog._latitude.value = 52
@@ -287,7 +287,7 @@ def test_retry_after_provider_failure_and_retire_unused_subset(
     assert not dialog._prepare.disabled
 
     monkeypatch.undo()
-    _fake_source(monkeypatch, retrieval._base.ISIMIPDataGetter)
+    _fake_source(monkeypatch, retrieval._base.ISIMIPDataRequest)
     run_async(dialog._retrieve())
     assert dialog._status.value == "Climate data ready."
     assert dialog._result is not None
@@ -311,13 +311,13 @@ def test_downloaded_data_saved_without_question(dialog, monkeypatch, run_async):
     They are downloaded before their size is known, so large data are not questioned
     but noted.
     """
-    _fake_source(monkeypatch, retrieval._base.ISIMIPDataGetter)
+    _fake_source(monkeypatch, retrieval._base.ISIMIPDataRequest)
     monkeypatch.setattr(retrieval, "_LARGE_SUBSET_BYTES", 8)
     with patch.object(
-        retrieval._base.ISIMIPDataGetter,
+        retrieval._base.ISIMIPDataRequest,
         "_save_processed_data",
         autospec=True,
-        side_effect=retrieval._base.ISIMIPDataGetter._save_processed_data,
+        side_effect=retrieval._base.ISIMIPDataRequest._save_processed_data,
     ) as save:
         dialog._source.value = "isimip"
         dialog._latitude.value, dialog._longitude.value = 52, 1
@@ -335,7 +335,7 @@ def test_editing_selection_invalidates_previous_download(
     dialog, monkeypatch, run_async
 ):
     """A failed replacement request cannot export the old selection."""
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     dialog._longitude.value = 1
     dialog._latitude.value = 52
     run_async(dialog._retrieve())
@@ -350,7 +350,7 @@ def test_editing_selection_invalidates_previous_download(
     def fail(self, **_kwargs):
         raise RuntimeError("source unavailable")
 
-    monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", fail)
+    monkeypatch.setattr(retrieval._base.LENS2DataRequest, "get_data", fail)
     run_async(dialog._retrieve())
     assert "Climate retrieval failed" in dialog._status.value
     assert dialog._result is None
@@ -360,7 +360,7 @@ def test_editing_selection_invalidates_previous_download(
 
 def test_subset_too_large_for_disk(dialog, monkeypatch, run_async):
     """A selection larger than the free disk space is refused before it is saved."""
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     monkeypatch.setattr(
         retrieval.shutil, "disk_usage", lambda _path: SimpleNamespace(free=8)
     )
@@ -376,7 +376,7 @@ def test_subset_too_large_for_disk(dialog, monkeypatch, run_async):
 @pytest.mark.parametrize("answer", ["continue", "cancel"])
 def test_large_subset_waits_for_user(dialog, monkeypatch, answer, run_async):
     """A large selection waits for the user to continue or cancel before saving."""
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     monkeypatch.setattr(retrieval, "_LARGE_SUBSET_BYTES", 8)
     dialog._longitude.value, dialog._latitude.value = 1, 52
 
@@ -417,7 +417,7 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path, run_async):
     The data are saved as get_climate_data saves them, so that it opens them rather
     than retrieving them again, as does a retrieval of the same selection.
     """
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     (tmp_path / ".DS_Store").write_text("hidden files are ignored")
     dialog._longitude.value, dialog._latitude.value = 1, 52
     assert not dialog._folder_fields.visible
@@ -441,7 +441,7 @@ def test_save_to_folder(dialog, monkeypatch, tmp_path, run_async):
     dialog._use_result()
     [(dataset, _files)] = received
     with patch.object(
-        retrieval._base.LENS2DataGetter, "_find_remote_data", autospec=True
+        retrieval._base.LENS2DataRequest, "_find_remote_data", autospec=True
     ) as find:
         # The notebook's code opens the saved files, as does retrieving them again.
         with climdata.get_climate_data(
@@ -466,7 +466,7 @@ def test_save_to_folder_with_other_files(
     dialog, monkeypatch, tmp_path, answer, run_async
 ):
     """Test asking before saving data in a folder with other files in it."""
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     (tmp_path / "notes.txt").write_text("other files")
     dialog._longitude.value, dialog._latitude.value = 1, 52
     dialog._realizations.value = [0, 1]
@@ -490,10 +490,10 @@ def test_save_to_folder_with_other_files(
         await task
 
     with patch.object(
-        retrieval._base.LENS2DataGetter,
+        retrieval._base.LENS2DataRequest,
         "_find_remote_data",
         autospec=True,
-        side_effect=retrieval._base.LENS2DataGetter._find_remote_data,
+        side_effect=retrieval._base.LENS2DataRequest._find_remote_data,
     ) as find:
         run_async(retrieve())
     names = sorted(child.name for child in tmp_path.iterdir())
@@ -540,8 +540,8 @@ def test_failed_save_to_folder_leaves_no_file(dialog, monkeypatch, tmp_path, run
     def fail(*_args, **_kwargs):
         raise RuntimeError("Connection lost")
 
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
-    monkeypatch.setattr(data_getter_class, "_compute_with_progress", fail)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
+    monkeypatch.setattr(data_request_class, "_compute_with_progress", fail)
     dialog._longitude.value, dialog._latitude.value = 1, 52
     dialog._save_to.value = "folder"
     dialog._folder.value = str(tmp_path)
@@ -631,7 +631,7 @@ def test_save_folder_root(monkeypatch, tmp_path, make_link, run_async):
     (tmp_path / "outside").mkdir()
     (tmp_path / "outside" / "data.nc").write_text("other data")
     found = []
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter, found.append)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest, found.append)
     dialog = retrieval.ClimateDownload(
         lambda *_: None, allow_folders=True, on_export=_export_now, root=root
     )
@@ -691,7 +691,7 @@ def test_retrieval_os_error_explained(dialog, monkeypatch, run_async):
     def fail(self, **_kwargs):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", fail)
+    monkeypatch.setattr(retrieval._base.LENS2DataRequest, "get_data", fail)
     dialog._longitude.value, dialog._latitude.value = 1, 52
     run_async(dialog._retrieve())
     assert dialog._status.value == (
@@ -757,7 +757,7 @@ def test_retrieval_progress_confirm():
 
 def test_use_result_explains_rejected_subset(dialog, monkeypatch, run_async):
     """The app's reason for rejecting a subset is shown to the user."""
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     dialog._longitude.value = 1
     dialog._latitude.value = 52
     run_async(dialog._retrieve())
@@ -784,7 +784,7 @@ def test_use_result_in_background(dialog, monkeypatch, run_async):
     The selection, and so the files, are kept until the app uses or refuses the data,
     and the dialog closes once they are used.
     """
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     dialog._longitude.value, dialog._latitude.value = 1, 52
     run_async(dialog._retrieve())
     pending = []
@@ -852,7 +852,7 @@ def test_unavailable_subset(
 
     monkeypatch.setattr(app_components, "geocode", geocode)
     monkeypatch.setattr(
-        retrieval._base.LENS2DataGetter, "get_data", lambda self, **_kwargs: data
+        retrieval._base.LENS2DataRequest, "get_data", lambda self, **_kwargs: data
     )
     dialog._geometry.value = "place"
     dialog._place.value = "Nowhere"
@@ -883,7 +883,7 @@ def test_close_during_retrieval(dialog, monkeypatch, canceled, run_async):
         return result
 
     monkeypatch.setattr(retrieval, "_prepare_download", prepare_download)
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     dialog._latitude.value, dialog._longitude.value = 52, 1
 
     async def retrieve():
@@ -912,7 +912,7 @@ def test_cancel_retrieval(dialog, monkeypatch, run_async):
         assert release.wait(10)
         self._report_progress("Downloading data...", 0.5)
 
-    monkeypatch.setattr(retrieval._base.LENS2DataGetter, "get_data", get_data)
+    monkeypatch.setattr(retrieval._base.LENS2DataRequest, "get_data", get_data)
     dialog._latitude.value, dialog._longitude.value = 52, 1
     dialog._cancel_retrieval()  # nothing to cancel
 
@@ -1024,7 +1024,7 @@ def test_points_named_by_coordinates(dialog):
 def test_request_area(subset, area):
     """Test describing the area of a request, used to name its data."""
     request = retrieval._SubsetRequest(
-        retrieval._base.LENS2DataGetter, "monthly", {"years": [2020], **subset}
+        retrieval._base.LENS2DataRequest, "monthly", {"years": [2020], **subset}
     )
     assert request.area == area
     assert request.name == f"LENS2 · {area} · 2020 · monthly"
@@ -1037,7 +1037,7 @@ def test_export_retrieved_data(dialog, monkeypatch, tmp_path, run_async):
     The files are moved to the folder, where the app opens them, and the dialog is
     locked while they are moved.
     """
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     dialog._longitude.value, dialog._latitude.value = 1, 52
     run_async(dialog._retrieve())
     result = dialog._result
@@ -1098,7 +1098,7 @@ def test_editing_field_keeps_footer_in_place(
     keeps its height, which would otherwise move the button clicked. The actions for
     the previous result are disabled, and cleared once Retrieve data is selected.
     """
-    _fake_source(monkeypatch, retrieval._base.LENS2DataGetter)
+    _fake_source(monkeypatch, retrieval._base.LENS2DataRequest)
     dialog._longitude.value, dialog._latitude.value = 1, 52
     run_async(dialog._retrieve())
     directory = dialog._result.paths[0].parent

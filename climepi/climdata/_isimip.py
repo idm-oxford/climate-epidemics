@@ -17,7 +17,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
 from climepi._xcdat import BoundsAccessor  # noqa
-from climepi.climdata._data_getter_class import ClimateDataGetter
+from climepi.climdata._data_request_class import ClimateDataRequest
 from climepi.climdata._utils import _standardize_names_and_units
 
 
@@ -38,7 +38,7 @@ class SubsetPendingError(TimeoutError):
         self.job_urls = job_urls
 
 
-class ISIMIPDataGetter(ClimateDataGetter):
+class ISIMIPDataRequest(ClimateDataRequest):
     """
     Class for accessing and downloading ISIMIP data.
 
@@ -56,7 +56,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
     (i.e., the `download` option in the `get_data` method must be set to `True` (the
     default value), or an error will be raised).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -365,7 +365,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
         super()._process_data()
 
 
-class ISIMIP3aDataGetter(ISIMIPDataGetter):
+class ISIMIP3aDataRequest(ISIMIPDataRequest):
     """Class for accessing and downloading ISIMIP3a GSWP3-W5E5 historical data."""
 
     data_source = "isimip3a"
@@ -378,7 +378,7 @@ class ISIMIP3aDataGetter(ISIMIPDataGetter):
     _scenario_file_index = 1
 
 
-class ISIMIP4aDataGetter(ISIMIPDataGetter):
+class ISIMIP4aDataRequest(ISIMIPDataRequest):
     """Class for accessing and downloading ISIMIP4a GSWP3-ERA5 historical data."""
 
     data_source = "isimip4a"
@@ -391,7 +391,7 @@ class ISIMIP4aDataGetter(ISIMIPDataGetter):
     _scenario_file_index = 1
 
 
-class ISIMIP4bDataGetter(ISIMIPDataGetter):
+class ISIMIP4bDataRequest(ISIMIPDataRequest):
     """Class for accessing and downloading ISIMIP4b CMIP7 projection data."""
 
     data_source = "isimip4b"

@@ -36,7 +36,7 @@ from climepi.app._downloads import DataExport, ExportData, RetrievedData
 from climepi.app._local_files import FolderField, check_in_root, check_save_folder
 from climepi.app._notebook import RetrievedSource
 from climepi.climdata import _base
-from climepi.climdata._data_getter_class import ClimateDataGetter, SubsetPartial
+from climepi.climdata._data_request_class import ClimateDataRequest, SubsetPartial
 from climepi.climdata._isimip import SubsetPendingError
 
 _LOG = logging.getLogger(__name__)
@@ -131,14 +131,14 @@ _SOURCE_DETAILS = {
 }
 
 
-def _source_details(source: type[ClimateDataGetter]) -> _SourceDetails:
+def _source_details(source: type[ClimateDataRequest]) -> _SourceDetails:
     # Get how a data source is presented, defaulting to its identifier.
     return _SOURCE_DETAILS.get(
         source.data_source, _SourceDetails(source.data_source.upper())
     )
 
 
-def _source_information(source: type[ClimateDataGetter]) -> str:
+def _source_information(source: type[ClimateDataRequest]) -> str:
     # Describe a data source, linking to its website.
     details = _source_details(source)
     if not details.url:
@@ -157,7 +157,7 @@ def _row(*items: Any) -> pn.FlexBox:
 class _SubsetRequest:
     """A request for a subset of a data source, as entered in the dialog."""
 
-    source: type[ClimateDataGetter]
+    source: type[ClimateDataRequest]
     frequency: Literal["daily", "monthly", "yearly"]
     subset: SubsetPartial
     place: str | None = None
@@ -316,7 +316,7 @@ def _prepare_download(
     else:
         save_dir, place = request.folder, f"in {request.folder}"
     try:
-        getter = _base._get_data_getter(
+        data_request = _base._get_data_request(
             data_source,
             frequency=request.frequency,
             subset=subset,
@@ -326,15 +326,15 @@ def _prepare_download(
         )
         if saved:
             progress.report("Opening the data already saved in the folder...")
-        elif getter.remote_open_possible:
-            with getter.get_data(download=False) as data:
+        elif data_request.remote_open_possible:
+            with data_request.get_data(download=False) as data:
                 _check_not_empty(data)
                 _check_size(data.nbytes, save_dir, place, progress)
                 # Save the data opened remotely straight to the save directory, which
                 # is when they are downloaded. get_data would first copy them to a
                 # temporary directory on the system drive.
-                getter._save_processed_data()
-        with getter.get_data() as data:
+                data_request._save_processed_data()
+        with data_request.get_data() as data:
             _check_not_empty(data)
             large = data.nbytes > _LARGE_SUBSET_BYTES
     except BaseException:
@@ -348,7 +348,7 @@ def _prepare_download(
         save_dir=None if request.folder is None else str(request.folder),
     )
     return RetrievedData(
-        [save_dir / file_name for file_name in getter.file_names],
+        [save_dir / file_name for file_name in data_request.file_names],
         request.name,
         source,
         address,
@@ -444,7 +444,7 @@ class ClimateDownload:
         self._on_open = on_open
         self._allow_folders = allow_folders
         self._root = root
-        self._sources = _base._data_getter_classes()
+        self._sources = _base._data_request_classes()
         self._result: RetrievedData | None = None
         self._progress: _RetrievalProgress | None = None
         self._working = False
@@ -454,8 +454,8 @@ class ClimateDownload:
         self._source = pn.widgets.Select(
             label="Data source",
             options={
-                _source_details(getter).name: key
-                for key, getter in self._sources.items()
+                _source_details(source).name: key
+                for key, source in self._sources.items()
             },
         )
         self._frequency = pn.widgets.Select(

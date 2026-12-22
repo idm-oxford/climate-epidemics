@@ -1,7 +1,7 @@
 """
 Unit tests for the the _cesm.py module of the climdata subpackage.
 
-The CESMDataGetter class is tested.
+The CESMDataRequest class is tested.
 """
 
 import pathlib
@@ -23,26 +23,26 @@ import xarray as xr
 import xarray.testing as xrt
 
 from climepi.climdata._cesm import (
-    ARISEDataGetter,
-    CESMDataGetter,
-    GLENSDataGetter,
-    LENS2DataGetter,
+    ARISEDataRequest,
+    CESMDataRequest,
+    GLENSDataRequest,
+    LENS2DataRequest,
     _preprocess_arise_dataset,
     _preprocess_glens_dataset,
 )
 from climepi.testing.fixtures import generate_dataset
 
 
-class TestCESMDataGetter:
-    """Class for testing the CESMDataGetter class."""
+class TestCESMDataRequest:
+    """Class for testing the CESMDataRequest class."""
 
     def test_find_remote_data(self):
-        """Test the _find_remote_data method of the CESMDataGetter class."""
+        """Test the _find_remote_data method of the CESMDataRequest class."""
         with pytest.raises(
             NotImplementedError,
             match=r"Method _find_remote_data must be implemented in a sub\(sub\)class.",
         ):
-            CESMDataGetter()._find_remote_data()
+            CESMDataRequest()._find_remote_data()
 
     @pytest.mark.parametrize("year_mode", ["single", "multiple"])
     @pytest.mark.parametrize(
@@ -50,7 +50,7 @@ class TestCESMDataGetter:
         ["single_named", "multiple_named", "grid_lon_0_360", "grid_lon_180_180"],
     )
     def test_subset_remote_data(self, year_mode, location_mode):
-        """Test the _subset_remote_data method of the CESMDataGetter class."""
+        """Test the _subset_remote_data method of the CESMDataRequest class."""
         time_lb = xr.date_range(
             start="2001-01-01", periods=36, freq="MS", use_cftime=True
         )
@@ -116,12 +116,12 @@ class TestCESMDataGetter:
             "lat_range": lat_range,
             "lon_range": lon_range,
         }
-        data_getter = CESMDataGetter(frequency="monthly", subset=subset)
-        data_getter._ds = ds_all
-        data_getter._subset_remote_data()
+        request = CESMDataRequest(frequency="monthly", subset=subset)
+        request._ds = ds_all
+        request._subset_remote_data()
         if location_mode in ["grid_lon_0_360", "grid_lon_180_180"]:
             xrt.assert_identical(
-                data_getter._ds,
+                request._ds,
                 ds_all.isel(
                     time=time_inds_expected,
                     lat=lat_inds_expected,
@@ -130,7 +130,7 @@ class TestCESMDataGetter:
             )
         else:
             xrt.assert_identical(
-                data_getter._ds,
+                request._ds,
                 ds_all.isel(time=time_inds_expected).climepi.sel_geo(
                     np.atleast_1d(locations).tolist()
                 ),
@@ -138,7 +138,7 @@ class TestCESMDataGetter:
 
     def test_download_remote_data(self, tmp_path):
         """
-        Unit test for the _download_remote_data method of the CESMDataGetter class.
+        Unit test for the _download_remote_data method of the CESMDataRequest class.
 
         A dask-backed local dataset stands in for the remote data. The progress of
         writing it to the temporary file should be reported.
@@ -147,11 +147,11 @@ class TestCESMDataGetter:
             data_vars={"chris": xr.DataArray(np.random.rand(6), dims=["ball"])}
         )
         progress = MagicMock()
-        data_getter = CESMDataGetter(progress=progress)
-        data_getter._temp_save_dir = tmp_path
-        data_getter._ds = ds.chunk(ball=2)
-        data_getter._download_remote_data()
-        assert data_getter._temp_file_names == ["temp_data.nc"]
+        request = CESMDataRequest(progress=progress)
+        request._temp_save_dir = tmp_path
+        request._ds = ds.chunk(ball=2)
+        request._download_remote_data()
+        assert request._temp_file_names == ["temp_data.nc"]
         xrt.assert_identical(xr.load_dataset(tmp_path / "temp_data.nc"), ds)
         calls = [call.args for call in progress.call_args_list]
         assert calls[:2] == [("Downloading data...", None), ("Downloading data...", 0)]
@@ -159,7 +159,7 @@ class TestCESMDataGetter:
 
     def test_open_temp_data(self):
         """
-        Unit test for the _open_temp_data method of the CESMDataGetter class.
+        Unit test for the _open_temp_data method of the CESMDataRequest class.
 
         Checks that chunking is applied as expected (chunks size 1 for any present of
         member_id, model, scenario, and location, and a single chunk per file division
@@ -201,26 +201,26 @@ class TestCESMDataGetter:
             temp_save_dir = pathlib.Path(_temp_dir)
             ds.to_netcdf(temp_save_dir / "temp_data.nc")
 
-            data_getter = CESMDataGetter()
-            data_getter._ds = ds
-            data_getter._temp_save_dir = temp_save_dir
-            data_getter._temp_file_names = ["temp_data.nc"]
-            data_getter._open_temp_data()
-            xrt.assert_identical(data_getter._ds, ds)
-            xrt.assert_identical(data_getter._ds_temp, ds)
-            assert data_getter._ds.chunks.mapping == {
+            request = CESMDataRequest()
+            request._ds = ds
+            request._temp_save_dir = temp_save_dir
+            request._temp_file_names = ["temp_data.nc"]
+            request._open_temp_data()
+            xrt.assert_identical(request._ds, ds)
+            xrt.assert_identical(request._ds_temp, ds)
+            assert request._ds.chunks.mapping == {
                 "time": (12,),
                 "member_id": (1, 1, 1, 1),
             }
             assert (
-                "nbnd" in data_getter._ds_temp.chunks
+                "nbnd" in request._ds_temp.chunks
             )  # time_bnds chunked in _ds_temp but not in _ds
-            data_getter._ds_temp.close()
+            request._ds_temp.close()
 
     @pytest.mark.parametrize("frequency", ["monthly", "yearly"])
     @pytest.mark.parametrize("ds_unprocessed_has_time_bnds", [True, False])
     def test_process_data(self, frequency, ds_unprocessed_has_time_bnds):
-        """Test the _process_data method of the CESMDataGetter class."""
+        """Test the _process_data method of the CESMDataRequest class."""
         time_lb = xr.date_range(
             start="2001-01-01",
             periods=36,
@@ -265,14 +265,12 @@ class TestCESMDataGetter:
                 **({"time_bnds": time_bnds_in} if ds_unprocessed_has_time_bnds else {}),
             },
         )
-        data_getter = CESMDataGetter(
-            frequency=frequency, subset={"realizations": [0, 1]}
-        )
-        data_getter.available_models = ["cesm"]
-        data_getter.available_scenarios = ["some_scenario"]
-        data_getter._ds = ds_unprocessed
-        data_getter._process_data()
-        ds_processed = data_getter._ds
+        request = CESMDataRequest(frequency=frequency, subset={"realizations": [0, 1]})
+        request.available_models = ["cesm"]
+        request.available_scenarios = ["some_scenario"]
+        request._ds = ds_unprocessed
+        request._process_data()
+        ds_processed = request._ds
         # Check changes in dimensions/coords
         npt.assert_equal(
             ds_processed.temperature.dims,
@@ -336,8 +334,8 @@ class TestCESMDataGetter:
         )
 
 
-class TestLENS2DataGetter:
-    """Class for testing the LENS2DataGetter class."""
+class TestLENS2DataRequest:
+    """Class for testing the LENS2DataRequest class."""
 
     @patch.object(intake, "open_esm_datastore", autospec=True)
     @pytest.mark.parametrize("frequency", ["daily", "monthly", "yearly"])
@@ -388,7 +386,7 @@ class TestLENS2DataGetter:
             for assumption in ["cmip6", "smbb"]
         }
 
-        data_getter = LENS2DataGetter(frequency=frequency)
+        request = LENS2DataRequest(frequency=frequency)
 
         with patch.object(
             intake_esm.core.esm_datastore,
@@ -396,7 +394,7 @@ class TestLENS2DataGetter:
             return_value=mock_to_dataset_dict_return_value,
             autospec=True,
         ) as mock_to_dataset_dict:
-            data_getter._find_remote_data()
+            request._find_remote_data()
 
         mock_open_esm_datastore.assert_called_once_with(
             "https://raw.githubusercontent.com/NCAR/cesm2-le-aws"
@@ -423,11 +421,11 @@ class TestLENS2DataGetter:
             },
             "progressbar": False,
         }
-        xrt.assert_identical(data_getter._ds, ds)
+        xrt.assert_identical(request._ds, ds)
 
     def test_subset_remote_data(self):
         """
-        Test the _subset_remote_data method of the LENS2DataGetter class.
+        Test the _subset_remote_data method of the LENS2DataRequest class.
 
         Checks that the method correctly implments realization subsetting, in addition
         to the time and spatial subsetting implemented in the parent class.
@@ -469,11 +467,11 @@ class TestLENS2DataGetter:
             "lat_range": lat_range,
             "lon_range": lon_range,
         }
-        data_getter = LENS2DataGetter(frequency="monthly", subset=subset)
-        data_getter._ds = ds_all
-        data_getter._subset_remote_data()
+        request = LENS2DataRequest(frequency="monthly", subset=subset)
+        request._ds = ds_all
+        request._subset_remote_data()
         xrt.assert_identical(
-            data_getter._ds,
+            request._ds,
             ds_all.isel(
                 time=time_inds_expected,
                 lat=lat_inds_expected,
@@ -493,8 +491,8 @@ def arise_catalogs() -> dict[str, intake_esm.esm_datastore]:
     }
 
 
-class TestARISEDataGetter:
-    """Class for testing the ARISEDataGetter class."""
+class TestARISEDataRequest:
+    """Class for testing the ARISEDataRequest class."""
 
     @patch("climepi.climdata._cesm._get_data_version", return_value="main")
     @patch.object(xr, "open_mfdataset", autospec=True)
@@ -508,18 +506,18 @@ class TestARISEDataGetter:
         frequency,
         arise_catalogs,
     ):
-        """Test the _find_remote_data method of the ARISEDataGetter class."""
+        """Test the _find_remote_data method of the ARISEDataRequest class."""
         catalogs_by_url = {
             f"https://raw.githubusercontent.com/idm-oxford/climate-epidemics/"
             f"main/data/catalogs/{name}": catalog
             for name, catalog in arise_catalogs.items()
         }
         mock_open_esm_datastore.side_effect = catalogs_by_url.__getitem__
-        data_getter = ARISEDataGetter(
+        request = ARISEDataRequest(
             frequency=frequency,
             subset={"years": [2044, 2045, 2046], "realizations": [1, 5]},
         )
-        data_getter._find_remote_data()
+        request._find_remote_data()
         urls_expected = [
             "s3://ncar-cesm2-arise/CESM2-WACCM-SSP245/metadata/fsspec/"
             "b.e21.BWSSP245cmip6.f09_g17.CMIP6-SSP2-4.5-WACCM."
@@ -551,13 +549,13 @@ class TestARISEDataGetter:
     def test_find_remote_data_errors(self):
         """Test cases where _find_remote_data should raise an error."""
         with pytest.raises(ValueError, match="Frequency hourly is not supported."):
-            data_getter = ARISEDataGetter(frequency="hourly")
-            data_getter._find_remote_data()
+            request = ARISEDataRequest(frequency="hourly")
+            request._find_remote_data()
         with pytest.raises(ValueError, match="Scenario overcast is not supported."):
-            data_getter = ARISEDataGetter(
+            request = ARISEDataRequest(
                 frequency="monthly", subset={"scenarios": ["overcast"]}
             )
-            data_getter._find_remote_data()
+            request._find_remote_data()
 
 
 @pytest.mark.parametrize("frequency", ["daily", "monthly"])
@@ -614,16 +612,16 @@ def test_preprocess_arise_dataset(frequency, scenario):
         )
 
 
-class TestGLENSDataGetter:
-    """Class for testing the GLENSDataGetter class."""
+class TestGLENSDataRequest:
+    """Class for testing the GLENSDataRequest class."""
 
-    @patch.object(GLENSDataGetter, "_open_local_data", autospec=True)
-    @patch.object(GLENSDataGetter, "_find_remote_data", autospec=True)
-    @patch.object(GLENSDataGetter, "_subset_remote_data", autospec=True)
-    @patch.object(GLENSDataGetter, "_download_remote_data", autospec=True)
-    @patch.object(GLENSDataGetter, "_open_temp_data", autospec=True)
-    @patch.object(GLENSDataGetter, "_process_data", autospec=True)
-    @patch.object(GLENSDataGetter, "_save_processed_data", autospec=True)
+    @patch.object(GLENSDataRequest, "_open_local_data", autospec=True)
+    @patch.object(GLENSDataRequest, "_find_remote_data", autospec=True)
+    @patch.object(GLENSDataRequest, "_subset_remote_data", autospec=True)
+    @patch.object(GLENSDataRequest, "_download_remote_data", autospec=True)
+    @patch.object(GLENSDataRequest, "_open_temp_data", autospec=True)
+    @patch.object(GLENSDataRequest, "_process_data", autospec=True)
+    @patch.object(GLENSDataRequest, "_save_processed_data", autospec=True)
     @pytest.mark.parametrize("single_scenario", [True, False])
     @pytest.mark.parametrize("already_downloaded", [True, False])
     def test_get_data(
@@ -662,12 +660,12 @@ class TestGLENSDataGetter:
             temp_dirs.append(pathlib.Path(mkdtemp(*args, **kwargs)))
             return str(temp_dirs[-1])
 
-        data_getter = GLENSDataGetter(
+        request = GLENSDataRequest(
             frequency="monthly",
             subset={"scenarios": ["rcp85"]} if single_scenario else None,
         )
         with patch.object(tempfile, "mkdtemp", side_effect=_mock_mkdtemp):
-            data_getter.get_data()
+            request.get_data()
         assert len(temp_dirs) == (
             0 if already_downloaded else mock_process_data.call_count
         )
@@ -688,7 +686,7 @@ class TestGLENSDataGetter:
     @patch.object(xr, "open_mfdataset", autospec=True)
     @patch.object(xr, "combine_by_coords", autospec=True)
     @patch.object(siphon.catalog, "TDSCatalog")
-    @patch.object(GLENSDataGetter, "_wait", autospec=True)
+    @patch.object(GLENSDataRequest, "_wait", autospec=True)
     @pytest.mark.parametrize("frequency", ["daily", "monthly"])
     @pytest.mark.parametrize("scenario", ["rcp85", "sai"])
     def test_find_remote_data(
@@ -700,7 +698,7 @@ class TestGLENSDataGetter:
         frequency,
         scenario,
     ):
-        """Test the _find_remote_data method of the GLENSDataGetter class."""
+        """Test the _find_remote_data method of the GLENSDataRequest class."""
         data_vars = (
             ["TREFHT", "PRECT"]
             if frequency == "daily"
@@ -738,7 +736,7 @@ class TestGLENSDataGetter:
 
         mock_catalog.side_effect = _mock_catalog
 
-        data_getter = GLENSDataGetter(
+        request = GLENSDataRequest(
             frequency=frequency,
             subset={
                 "years": [2029, 2030],
@@ -746,7 +744,7 @@ class TestGLENSDataGetter:
                 "scenarios": [scenario],
             },
         )
-        data_getter._find_remote_data()
+        request._find_remote_data()
 
         # Two retries due to HTTPError, each waiting 10 seconds
         assert mock_wait.call_count == 2
@@ -778,37 +776,37 @@ class TestGLENSDataGetter:
         ]
         mock_open_mfdataset.assert_not_called()
         mock_combine_by_coords.assert_not_called()
-        assert data_getter._ds is None
-        assert sorted(data_getter._urls) == sorted(urls_expected)
+        assert request._ds is None
+        assert sorted(request._urls) == sorted(urls_expected)
 
     @patch.object(
         siphon.catalog, "TDSCatalog", side_effect=requests.exceptions.HTTPError
     )
-    @patch.object(GLENSDataGetter, "_wait", autospec=True)
+    @patch.object(GLENSDataRequest, "_wait", autospec=True)
     def test_find_remote_data_stops_retrying(self, mock_wait, mock_catalog):
         """Return control to the caller when the GLENS catalog stays unavailable."""
-        data_getter = GLENSDataGetter(subset={"scenarios": ["rcp85"]})
+        request = GLENSDataRequest(subset={"scenarios": ["rcp85"]})
         with pytest.raises(requests.exceptions.HTTPError):
-            data_getter._find_remote_data()
+            request._find_remote_data()
         assert mock_catalog.call_count == 3
         assert mock_wait.call_count == 2
 
     def test_interrupted_download_removes_scenario_scratch(self, monkeypatch, tmp_path):
-        """The child getter cleans up partial data for a multi-scenario request."""
+        """The child request cleans up partial data for a multi-scenario request."""
         scratch_dirs = []
 
-        def interrupt(getter):
-            scratch_dirs.append(getter._temp_save_dir)
-            (getter._temp_save_dir / "partial.nc").touch()
+        def interrupt(request):
+            scratch_dirs.append(request._temp_save_dir)
+            (request._temp_save_dir / "partial.nc").touch()
             raise OSError("interrupted")
 
-        monkeypatch.setattr(GLENSDataGetter, "_find_remote_data", lambda self: None)
-        monkeypatch.setattr(GLENSDataGetter, "_download_remote_data", interrupt)
-        getter = GLENSDataGetter(
+        monkeypatch.setattr(GLENSDataRequest, "_find_remote_data", lambda self: None)
+        monkeypatch.setattr(GLENSDataRequest, "_download_remote_data", interrupt)
+        request = GLENSDataRequest(
             subset={"years": [2020], "realizations": [0]}, save_dir=tmp_path
         )
         with pytest.raises(OSError, match="interrupted"):
-            getter.get_data()
+            request.get_data()
         assert len(scratch_dirs) == 1
         assert not scratch_dirs[0].exists()
 
@@ -817,40 +815,40 @@ class TestGLENSDataGetter:
         """
         Test the progress reported by the get_data method for several scenarios.
 
-        The data getter for each scenario should report its progress, naming the
-        scenario, through the callback given to the original data getter (or by
+        The data request for each scenario should report its progress, naming the
+        scenario, through the callback given to the original data request (or by
         default in the console, which should show where the data were saved once).
         """
         saved = set()
 
-        def _open_local_data(getter, **kwargs):
-            if not saved.issuperset(getter._subset["scenarios"]):
+        def _open_local_data(request, **kwargs):
+            if not saved.issuperset(request._subset["scenarios"]):
                 raise FileNotFoundError
-            getter._ds = MagicMock()
+            request._ds = MagicMock()
 
-        def _download_remote_data(getter):
-            getter._report_progress("Downloading file 1 of 1...", 0.5)
+        def _download_remote_data(request):
+            request._report_progress("Downloading file 1 of 1...", 0.5)
 
-        def _save_processed_data(getter):
-            getter._report_progress("Saving formatted data...", 1)
-            saved.update(getter._subset["scenarios"])
+        def _save_processed_data(request):
+            request._report_progress("Saving formatted data...", 1)
+            saved.update(request._subset["scenarios"])
 
         for name, method in [
             ("_open_local_data", _open_local_data),
-            ("_find_remote_data", lambda getter: None),
+            ("_find_remote_data", lambda request: None),
             ("_download_remote_data", _download_remote_data),
-            ("_open_temp_data", lambda getter: None),
-            ("_process_data", lambda getter: None),
+            ("_open_temp_data", lambda request: None),
+            ("_process_data", lambda request: None),
             ("_save_processed_data", _save_processed_data),
         ]:
-            monkeypatch.setattr(GLENSDataGetter, name, method)
+            monkeypatch.setattr(GLENSDataRequest, name, method)
         progress = MagicMock() if use_callback else None
-        getter = GLENSDataGetter(
+        request = GLENSDataRequest(
             subset={"years": [2020], "realizations": [0]},
             save_dir=tmp_path,
             progress=progress,
         )
-        getter.get_data()
+        request.get_data()
         steps = [
             (f"Scenario {scenario} ({number} of 2): {message}", fraction)
             for number, scenario in enumerate(["rcp85", "sai"], start=1)
@@ -875,27 +873,27 @@ class TestGLENSDataGetter:
         with pytest.raises(
             ValueError, match="can only convert an array of size 1 to a Python scalar"
         ):
-            data_getter = GLENSDataGetter(frequency="daily")
-            data_getter._find_remote_data()
+            request = GLENSDataRequest(frequency="daily")
+            request._find_remote_data()
         with pytest.raises(ValueError, match="Frequency hourly is not supported."):
-            data_getter = GLENSDataGetter(
+            request = GLENSDataRequest(
                 frequency="hourly", subset={"scenarios": ["rcp85"]}
             )
-            data_getter._find_remote_data()
+            request._find_remote_data()
         with pytest.raises(ValueError, match="Scenario overcast is not supported."):
-            data_getter = GLENSDataGetter(
+            request = GLENSDataRequest(
                 frequency="monthly", subset={"scenarios": ["overcast"]}
             )
-            data_getter._find_remote_data()
+            request._find_remote_data()
 
-    @patch.object(CESMDataGetter, "_subset_remote_data", autospec=True)
+    @patch.object(CESMDataRequest, "_subset_remote_data", autospec=True)
     def test_subset_remote_data(self, mock_parent_subset):
         """Test the _subset_remote_data function."""
-        data_getter = GLENSDataGetter(frequency="daily")
-        data_getter._subset_remote_data()
+        request = GLENSDataRequest(frequency="daily")
+        request._subset_remote_data()
         mock_parent_subset.assert_not_called()
 
-    @patch.object(CESMDataGetter, "_download_remote_data", autospec=True)
+    @patch.object(CESMDataRequest, "_download_remote_data", autospec=True)
     @patch.object(pooch, "create", autospec=True)
     def test_download_remote_data(self, mock_pooch_create, mock_parent_download):
         """
@@ -904,18 +902,18 @@ class TestGLENSDataGetter:
         The parent method should be overriden if full_download is False.
         """
         progress = MagicMock()
-        data_getter = GLENSDataGetter(frequency="daily", progress=progress)
-        data_getter._urls = [
+        request = GLENSDataRequest(frequency="daily", progress=progress)
+        request._urls = [
             "some/url.edu/path/file1.nc",
             "some/url.edu/path/file2.nc",
             "other/url.edu/another/path/file3.nc",
         ]
         temp_save_dir = pathlib.Path("some_dir")
-        data_getter._temp_save_dir = temp_save_dir
+        request._temp_save_dir = temp_save_dir
         mock_pooch_create.return_value.fetch.side_effect = lambda name, **kwargs: (
             temp_save_dir / name
         )
-        data_getter._download_remote_data()
+        request._download_remote_data()
         mock_parent_download.assert_not_called()
         assert mock_pooch_create.call_count == 3
         # Each file is counted in the progress reported.
@@ -943,26 +941,26 @@ class TestGLENSDataGetter:
             },
         ]:
             mock_pooch_create.assert_any_call(**kwargs)
-        assert data_getter._temp_file_names == [
+        assert request._temp_file_names == [
             "file1.nc",
             "file2.nc",
             "file3.nc",
         ]
 
-    @patch.object(CESMDataGetter, "_open_temp_data", autospec=True)
+    @patch.object(CESMDataRequest, "_open_temp_data", autospec=True)
     def test_open_temp_data(self, mock_parent_open_temp_data):
         """Test the _open_temp_data function."""
-        data_getter = GLENSDataGetter(frequency="daily")
-        data_getter._open_temp_data()
+        request = GLENSDataRequest(frequency="daily")
+        request._open_temp_data()
         mock_parent_open_temp_data.assert_called_once()
         assert "preprocess" in mock_parent_open_temp_data.call_args.kwargs
 
-    @patch.object(CESMDataGetter, "_subset_remote_data", autospec=True)
-    @patch.object(CESMDataGetter, "_process_data", autospec=True)
+    @patch.object(CESMDataRequest, "_subset_remote_data", autospec=True)
+    @patch.object(CESMDataRequest, "_process_data", autospec=True)
     def test_process_data(self, mock_parent_process_data, mock_parent_subset_data):
         """Test the _process_data function."""
-        data_getter = GLENSDataGetter(frequency="daily")
-        data_getter._process_data()
+        request = GLENSDataRequest(frequency="daily")
+        request._process_data()
         mock_parent_subset_data.assert_called_once()
         mock_parent_process_data.assert_called_once()
 

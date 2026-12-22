@@ -6,17 +6,17 @@ from typing import Any, Literal
 
 import xarray as xr
 
-from climepi.climdata._cesm import ARISEDataGetter, GLENSDataGetter, LENS2DataGetter
-from climepi.climdata._data_getter_class import (
-    ClimateDataGetter,
+from climepi.climdata._cesm import ARISEDataRequest, GLENSDataRequest, LENS2DataRequest
+from climepi.climdata._data_request_class import (
+    ClimateDataRequest,
     SubsetPartial,
 )
-from climepi.climdata._era5 import ERA5DataGetter
+from climepi.climdata._era5 import ERA5DataRequest
 from climepi.climdata._isimip import (
-    ISIMIP3aDataGetter,
-    ISIMIP4aDataGetter,
-    ISIMIP4bDataGetter,
-    ISIMIPDataGetter,
+    ISIMIP3aDataRequest,
+    ISIMIP4aDataRequest,
+    ISIMIP4bDataRequest,
+    ISIMIPDataRequest,
 )
 
 ClimateDataSource = Literal[
@@ -251,7 +251,7 @@ def get_climate_data(
     xarray.Dataset
         Formatted climate dataset.
     """
-    data_getter = _get_data_getter(
+    request = _get_data_request(
         data_source=data_source,
         frequency=frequency,
         subset=subset,
@@ -260,9 +260,7 @@ def get_climate_data(
         max_subset_wait_time=max_subset_wait_time,
         subset_method=subset_method,
     )
-    ds_clim = data_getter.get_data(
-        download=download, force_remake=force_remake, **kwargs
-    )
+    ds_clim = request.get_data(download=download, force_remake=force_remake, **kwargs)
     return ds_clim
 
 
@@ -299,31 +297,31 @@ def get_climate_data_file_names(
     list of str
         List of file names of formatted climate data files.
     """
-    data_getter = _get_data_getter(
+    request = _get_data_request(
         data_source=data_source,
         frequency=frequency,
         subset=subset,
     )
-    file_names = data_getter.file_names
+    file_names = request.file_names
     return file_names
 
 
-def _data_getter_classes() -> dict[str, type[ClimateDataGetter]]:
-    # Map each supported data source to its data getter class, in the order the
+def _data_request_classes() -> dict[str, type[ClimateDataRequest]]:
+    # Map each supported data source to its data request class, in the order the
     # sources are listed to users.
     return {
-        "lens2": LENS2DataGetter,
-        "arise": ARISEDataGetter,
-        "glens": GLENSDataGetter,
-        "isimip": ISIMIPDataGetter,
-        "isimip3a": ISIMIP3aDataGetter,
-        "isimip4a": ISIMIP4aDataGetter,
-        "isimip4b": ISIMIP4bDataGetter,
-        "era5": ERA5DataGetter,
+        "lens2": LENS2DataRequest,
+        "arise": ARISEDataRequest,
+        "glens": GLENSDataRequest,
+        "isimip": ISIMIPDataRequest,
+        "isimip3a": ISIMIP3aDataRequest,
+        "isimip4a": ISIMIP4aDataRequest,
+        "isimip4b": ISIMIP4bDataRequest,
+        "era5": ERA5DataRequest,
     }
 
 
-def _get_data_getter(
+def _get_data_request(
     data_source: ClimateDataSource,
     *args: Any,
     subset_check_interval: float = 10,
@@ -331,11 +329,11 @@ def _get_data_getter(
     subset_method: Literal["remote", "local"] = "remote",
     progress: Callable[[str, float | None], None] | None = None,
     **kwargs: Any,
-) -> ClimateDataGetter:
-    # Create a data getter for the data source. The progress callback (see
-    # ClimateDataGetter) is passed to the data getter of every source.
-    data_getter_classes = _data_getter_classes()
-    if data_source not in data_getter_classes:
+) -> ClimateDataRequest:
+    # Create a data request for the data source. The progress callback (see
+    # ClimateDataRequest) is passed to the data request of every source.
+    data_request_classes = _data_request_classes()
+    if data_source not in data_request_classes:
         raise ValueError(f"Data source '{data_source}' not supported.")
     if data_source.startswith("isimip"):
         kwargs.update(
@@ -345,4 +343,4 @@ def _get_data_getter(
         )
     elif subset_method != "remote":
         raise ValueError("subset_method is only available for ISIMIP data sources.")
-    return data_getter_classes[data_source](*args, progress=progress, **kwargs)
+    return data_request_classes[data_source](*args, progress=progress, **kwargs)

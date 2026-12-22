@@ -1,7 +1,7 @@
 """
 Unit tests for the _era5 module of the climdata subpackage.
 
-The ERA5DataGetter class is tested.
+The ERA5DataRequest class is tested.
 """
 
 from unittest.mock import patch
@@ -12,7 +12,7 @@ import pytest
 import xarray as xr
 
 from climepi import climdata
-from climepi.climdata._era5 import ERA5DataGetter, _open_icechunk_archive
+from climepi.climdata._era5 import ERA5DataRequest, _open_icechunk_archive
 
 
 @pytest.fixture
@@ -142,9 +142,9 @@ def test_era5_cache(era5_archive, tmp_path, frequency, count):
     ],
 )
 def test_init_unavailable(kwargs, match):
-    """Test the __init__ method of the ERA5DataGetter class with unavailable options."""
+    """Test the __init__ method of the ERA5DataRequest class with invalid options."""
     with pytest.raises(ValueError, match=match):
-        ERA5DataGetter(**kwargs)
+        ERA5DataRequest(**kwargs)
 
 
 def test_era5_missing_hours(era5_archive, tmp_path):

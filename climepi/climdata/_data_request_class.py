@@ -57,7 +57,7 @@ class SubsetPartial(TypedDict, total=False):
     lat_range: tuple[float, float] | None
 
 
-class ClimateDataGetter:
+class ClimateDataRequest:
     """
     Class for accessing and downloading climate data.
 
@@ -689,7 +689,7 @@ class ClimateDataGetter:
         return ds
 
 
-class RemoteDatasetGetter(ClimateDataGetter):
+class RemoteDatasetRequest(ClimateDataRequest):
     """Shared download method for remotely opened datasets."""
 
     def _download_remote_data(self) -> None:

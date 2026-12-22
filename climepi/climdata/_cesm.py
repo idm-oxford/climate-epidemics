@@ -15,17 +15,17 @@ from requests import HTTPError
 
 from climepi._core import ClimEpiDatasetAccessor  # noqa
 from climepi._xcdat import BoundsAccessor, center_times  # noqa
-from climepi.climdata._data_getter_class import RemoteDatasetGetter, SubsetPartial
+from climepi.climdata._data_request_class import RemoteDatasetRequest, SubsetPartial
 from climepi.climdata._utils import _get_data_version, _standardize_names_and_units
 
 
-class CESMDataGetter(RemoteDatasetGetter):
+class CESMDataRequest(RemoteDatasetRequest):
     """
     Generic class for accessing and downloading CESM data from AWS servers.
 
     Subclasses should be created for data from specific CESM experiments (e.g. LENS2).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -110,7 +110,7 @@ class CESMDataGetter(RemoteDatasetGetter):
         super()._process_data()
 
 
-class LENS2DataGetter(CESMDataGetter):
+class LENS2DataRequest(CESMDataRequest):
     """
     Class for accessing and downloading CESM2 LENS data.
 
@@ -123,7 +123,7 @@ class LENS2DataGetter(CESMDataGetter):
     stored data can be lazily opened as an xarray dataset and processed without
     downloading (`download=False` option in the `get_data` method).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -181,7 +181,7 @@ class LENS2DataGetter(CESMDataGetter):
         super()._subset_remote_data()
 
 
-class ARISEDataGetter(CESMDataGetter):
+class ARISEDataRequest(CESMDataRequest):
     """
     Class for accessing and downloading CESM2 ARISE data.
 
@@ -197,7 +197,7 @@ class ARISEDataGetter(CESMDataGetter):
     as an xarray dataset and processed without downloading (`download=False` option in
     the `get_data` method).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -304,7 +304,7 @@ class ARISEDataGetter(CESMDataGetter):
         self._ds = ds_in
 
 
-class GLENSDataGetter(CESMDataGetter):
+class GLENSDataRequest(CESMDataRequest):
     """Class for downloading CESM1 GLENS data from the UCAR server."""
 
     available_models = ["cesm1"]
@@ -341,13 +341,13 @@ class GLENSDataGetter(CESMDataGetter):
             return super().get_data(*args, **{**kwargs, "download": False})
         except ValueError:
             pass
-        # Retrieve each scenario with a separate data getter, which reports its
+        # Retrieve each scenario with a separate data request, which reports its
         # progress through this one with the scenario named.
         final_message = None
         try:
             for number, scenario in enumerate(scenarios, start=1):
                 subset: SubsetPartial = {**self._subset, "scenarios": [scenario]}
-                data_getter_curr = type(self)(
+                request_curr = type(self)(
                     frequency=self._frequency,
                     subset=subset,
                     save_dir=self._save_dir,
@@ -357,7 +357,7 @@ class GLENSDataGetter(CESMDataGetter):
                         f"Scenario {scenario} ({number} of {len(scenarios)})",
                     ),
                 )
-                data_getter_curr.get_data(*args, **kwargs).close()
+                request_curr.get_data(*args, **kwargs).close()
             final_message = f"Formatted data saved to '{self._save_dir}'."
         finally:
             self._end_progress(final_message)
