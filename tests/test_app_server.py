@@ -868,7 +868,7 @@ def test_ignoring_interrupts_outside_main_thread():
 @pytest.mark.parametrize("limited", [False, True])
 def test_open_local_files(port, page, tmp_path, limited):
     """
-    Test opening a folder of NetCDF files where it is saved and using it.
+    Test opening a folder of NetCDF files where it is saved, and removing the data.
 
     The dialog starts in the folder that local files are limited to, if any.
     """
@@ -903,6 +903,16 @@ def test_open_local_files(port, page, tmp_path, limited):
         expect(page.get_by_role("button", name="Choose folder")).to_be_hidden()
         controller = next(iter(pn.state.cache["controllers"].values()))
         assert set(controller._ds_clim.data_vars) >= {"temperature", "precipitation"}
+        # Only the session's own data can be removed, which leaves their files.
+        remove = page.get_by_role("button", name="Remove dataset")
+        expect(page.get_by_text("Plotting: london", exact=True)).to_be_visible()
+        remove.click()
+        expect(
+            page.get_by_role("status").filter(has_text="Data removed: london")
+        ).to_be_visible()
+        expect(remove).to_be_hidden()
+        expect(page.get_by_label("Climate data option")).to_be_hidden()
+        expect(page.get_by_text("Plotting: london", exact=True)).to_be_hidden()
     assert sorted(path.name for path in folder.iterdir()) == [
         "README.txt",
         "precipitation.nc",

@@ -109,7 +109,9 @@ def status_tone(message: str) -> str:
     text = message.strip().lower()
     # Check outcomes first, since a success message can name a dataset whose name
     # contains, e.g., "error".
-    if text.startswith(("data loaded", "model run complete", "plot generated")):
+    if text.startswith(
+        ("data loaded", "data removed", "model run complete", "plot generated")
+    ):
         return "success"
     if any(word in text for word in ("failed", "error", "need to")):
         return "danger"

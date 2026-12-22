@@ -124,8 +124,13 @@ file with a time series for one place: a column of dates named ``date`` or ``tim
 2001-02-28), a ``temperature`` column in °C and, optionally, a ``precipitation``
 column in mm/day.
 The app reads the files where they are and does not copy or change them. Retrieved and
-local data stay available under **Climate data option** for the rest of the session.
-The hosted app offers the example datasets.
+local data stay available under **Climate data option** until you remove them or the
+session ends. The hosted app offers the example datasets.
+
+To remove retrieved or local data from the session, select them under **Climate data
+option**, then **Remove dataset**. If the data are in use, their plots and model output
+are cleared too. Retrieved data in the temporary folder are deleted, which frees disk
+space, while your own files, and data saved or exported to a folder, are kept.
 
 In **Plot settings**, tick the scenarios, models and realizations to plot (drag over
 the boxes to tick or clear several at once). Several of them can be shown together, in

@@ -1180,6 +1180,21 @@ class ClimateDownload:
         for widget in (*self._inputs, self._prepare, self._use):
             widget.disabled = locked
 
+    def discard(self, files: RetrievedData) -> None:
+        """
+        Stop offering retrieved data that have been removed from the app.
+
+        Files in a temporary folder are removed once the datasets using them are closed.
+
+        Parameters
+        ----------
+        files : RetrievedData
+            The files of the data removed.
+        """
+        # Files other than those offered have already been retired.
+        if files is self._result:
+            self._clear_result()
+
     def close(self) -> None:
         """Stop any retrieval, and release the session's files once unused."""
         self._closed = True

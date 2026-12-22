@@ -52,6 +52,7 @@ def test_example_label():
         ("Loading data...", "info"),
         ("Data loaded: ISIMIP cities, 2030–2100 (daily)", "success"),
         ("Data loaded: error_analysis.nc", "success"),
+        ("Data removed: error_analysis.nc", "success"),
         ("Data load failed: missing file", "danger"),
         ("Need to load climate data", "danger"),
         ("Model has not been run", "neutral"),

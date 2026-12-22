@@ -145,6 +145,7 @@ class Controller(param.Parameterized):
     clim_example_name = param.ObjectSelector(precedence=1)
     clim_example_doc = param.String(precedence=1)
     clim_data_load_initiator = param.Event(default=False, precedence=1)
+    clim_data_remove_initiator = param.Event(default=False, precedence=-1)
     clim_data_loaded = param.Boolean(default=False, precedence=-1)
     clim_data_status = param.String(default="Data not loaded", precedence=1)
     epi_model_option = param.ObjectSelector(
@@ -256,15 +257,15 @@ class Controller(param.Parameterized):
         self.data_controls = self._build_controls()
         self._get_epi_model()
 
-    def _action_button(self, label: str) -> pn.widgets.Button:
+    def _action_button(self, label: str, **options: Any) -> pn.widgets.Button:
         # A button starting an operation, unavailable while one runs.
-        return pn.widgets.Button(
-            label=label,
-            color="primary",
-            margin=(6, 0),
-            sizing_mode="stretch_width",
-            disabled=self._task.param.busy,
-        )
+        defaults = {
+            "color": "primary",
+            "margin": (6, 0),
+            "sizing_mode": "stretch_width",
+            "disabled": self._task.param.busy,
+        }
+        return pn.widgets.Button(label=label, **(defaults | options))
 
     def _build_controls(self) -> pn.Column:
         # Lay out the sidebar's climate data, model and notebook sections.
@@ -279,6 +280,9 @@ class Controller(param.Parameterized):
             "clim_example_name": {"label": "Example dataset"},
             "clim_example_doc": help_widget,
             "clim_data_load_initiator": self._action_button("Load data"),
+            "clim_data_remove_initiator": self._action_button(
+                "Remove dataset", color="danger", variant="outline"
+            ),
         }
         model_widgets = {
             "epi_model_option": {"label": "Model option"},
@@ -565,10 +569,11 @@ class Controller(param.Parameterized):
         # Choose the climate data option, and the name, of retrieved or local data:
         # those of earlier data from the same source, which they replace, or else ones
         # not yet used, numbered if need be (e.g. "Local: data.nc (2)").
+        for option, own in self._own_climate.items():
+            if own.source == source:
+                return option, own.name
         label, number = name, 1
-        while (
-            own := self._own_climate.get(f"{kind}: {label}")
-        ) is not None and own.source != source:
+        while f"{kind}: {label}" in self._own_climate:
             number += 1
             label = f"{name} ({number})"
         return f"{kind}: {label}", label
@@ -588,6 +593,34 @@ class Controller(param.Parameterized):
         self.clim_data_status = f"Data loaded: {own.name}"
         self.clim_data_loaded = True
         self._update_notebook_download()
+
+    @param.depends("clim_data_remove_initiator", watch=True)
+    def _remove_clim_data(self) -> None:
+        # Remove the retrieved or local dataset selected from the session, with its
+        # plots and model output if it is in use. Only temporary files are deleted.
+        option = self.clim_data_option
+        if self._task.busy or option not in self._own_climate:
+            return
+        own = self._own_climate.pop(option)
+        # Select another option before taking this one off the list.
+        self.clim_data_option = _EXAMPLE_DATA
+        selector = self.param.clim_data_option
+        selector.objects = [other for other in selector.objects if other != option]
+        if not self._own_climate:
+            selector.precedence = -1
+        if self._ds_clim is own.dataset:
+            self.clim_plot_controller.initialize()
+            self.epi_plot_controller.initialize()
+            self._clear_epi_output()
+            self._ds_clim = self._clim_source = None
+            self._clim_name = ""
+            self._update_notebook_download()
+        self._close_if_unused(own.dataset)
+        if own.files is not None:
+            assert self.climate_download is not None
+            self.climate_download.discard(own.files)
+        # Switching the option reverts the load status, so set it afterwards.
+        self.clim_data_status = f"Data removed: {own.name}"
 
     def _close_if_unused(self, dataset: xr.Dataset | None) -> None:
         # Retrieved and local datasets stay open so they can be selected again.
@@ -764,14 +797,16 @@ class Controller(param.Parameterized):
 
     @param.depends("clim_data_option", "clim_example_name", watch=True)
     def _update_clim_example_name_doc(self) -> None:
-        # Name and details of the climate dataset.
+        # Name and details of the climate dataset, or a button to remove the user's own.
         if self.clim_data_option == _EXAMPLE_DATA:
+            self.param.clim_data_remove_initiator.precedence = -1
             self.param.clim_example_name.precedence = 1
             self.clim_example_doc = linkify(
                 str(climdata.EXAMPLES[self.clim_example_name].get("doc", ""))
             )
             self.param.clim_example_doc.precedence = 1
         else:
+            self.param.clim_data_remove_initiator.precedence = 1
             self.param.clim_example_name.precedence = -1
             self.param.clim_example_doc.precedence = -1
 
