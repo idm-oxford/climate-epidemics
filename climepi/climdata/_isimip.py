@@ -130,6 +130,7 @@ class ISIMIPDataRequest(ClimateDataRequest):
         coverage: dict[tuple[str, str, str], set[int]] = {}
         with _request_session() as session:
             while url is not None:
+                self._report_progress("Finding data on the server...")
                 response = session.get(url, params=params, timeout=30)
                 response.raise_for_status()
                 page = response.json()
@@ -238,6 +239,7 @@ class ISIMIPDataRequest(ClimateDataRequest):
             for operation in operations:
                 # The v2 server limits the number of files in a job.
                 for start in range(0, len(paths), 32):
+                    self._report_progress("Subsetting data...")
                     response = session.post(
                         files_api_url,
                         json={

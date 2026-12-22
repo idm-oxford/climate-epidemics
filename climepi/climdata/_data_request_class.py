@@ -1,3 +1,4 @@
+import copy
 import functools
 import itertools
 import os
@@ -237,7 +238,8 @@ class ClimateDataRequest:
             "lat_range": None,
         }
         if subset is not None:
-            subset_full.update(subset)
+            # Copy the subset, as changing it later must not change this request.
+            subset_full.update(copy.deepcopy(subset))
         pydantic.TypeAdapter(Subset).validate_python(subset_full)
         self._subset = subset_full
         self._ds: xr.Dataset | None = None

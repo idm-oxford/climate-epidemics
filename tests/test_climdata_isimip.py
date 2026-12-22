@@ -71,6 +71,10 @@ def test_init():
         ISIMIPDataRequest(subset_method="both")
 
 
+class Canceled(Exception):
+    """Exception raised by progress callbacks to cancel a retrieval in tests."""
+
+
 @patch("requests.Session", autospec=True)
 def test_find_remote_data(mock_session):
     """
@@ -120,6 +124,21 @@ def test_find_remote_data(mock_session):
     assert first.args == ("https://data.isimip.org/api/v1/files/",)
     assert first.kwargs["params"]["time_step"] == "daily"
     assert second.args == ("next_page",)
+
+
+@patch("requests.Session", autospec=True)
+def test_find_remote_data_canceled(mock_session):
+    """
+    Test canceling the _find_remote_data method of the ISIMIPDataRequest class.
+
+    An exception raised by the progress callback should stop it between result pages.
+    """
+    session = mock_session.return_value.__enter__.return_value
+    session.get.return_value.json.return_value = {"results": [], "next": "next_page"}
+    request = ISIMIPDataRequest(progress=MagicMock(side_effect=[None, Canceled]))
+    with pytest.raises(Canceled):
+        request._find_remote_data()
+    session.get.assert_called_once()
 
 
 @patch("requests.Session", autospec=True)
@@ -306,18 +325,15 @@ def test_estimate_size(mock_session, subset, subset_method, fraction):
     session.get.assert_called_once()
 
 
-class Canceled(Exception):
-    """Exception raised by progress callbacks to cancel a retrieval in tests."""
-
-
 @patch("requests.Session", autospec=True)
-@pytest.mark.parametrize("cancel", [False, True])
-def test_subset_remote_data_progress(mock_session, cancel):
+@pytest.mark.parametrize("last_report", [None, 2, 4])
+def test_subset_remote_data_progress(mock_session, last_report):
     """
     Test the progress reported by the _subset_remote_data method while jobs run.
 
     Each check should report how many jobs have finished, with the status URLs of the
-    pending jobs. An exception raised by the progress callback should stop the wait.
+    pending jobs. An exception raised by the progress callback should stop submitting
+    jobs, or stop the wait.
     """
     session = mock_session.return_value.__enter__.return_value
     job_urls = [f"https://files.isimip.org/api/v2/{i}" for i in range(3)]
@@ -344,7 +360,7 @@ def test_subset_remote_data_progress(mock_session, cancel):
 
     def _progress(message, fraction):
         messages.append(message)
-        if cancel:
+        if len(messages) == last_report:
             raise Canceled
 
     request = ISIMIPDataRequest(
@@ -353,14 +369,16 @@ def test_subset_remote_data_progress(mock_session, cancel):
         progress=_progress,
     )
     request._client_results = [{"path": "00"}]
-    if cancel:
+    if last_report is not None:
         with pytest.raises(Canceled):
             request._subset_remote_data()
+        assert session.post.call_count == min(last_report - 1, 3)
         session.get.assert_not_called()
     else:
         request._subset_remote_data()
         assert request._jobs == finished
     expected = [
+        *["Subsetting data..."] * 3,
         "Waiting for the ISIMIP server to subset the data (0 of 3 jobs finished). "
         f"Check progress at:\n{job_urls[0]}\n{job_urls[1]}\n{job_urls[2]}",
         "Waiting for the ISIMIP server to subset the data (1 of 3 jobs finished). "
@@ -368,7 +386,7 @@ def test_subset_remote_data_progress(mock_session, cancel):
         "Waiting for the ISIMIP server to subset the data (2 of 3 jobs finished). "
         f"Check progress at:\n{job_urls[2]}",
     ]
-    assert messages == (expected[:1] if cancel else expected)
+    assert messages == expected[:last_report]
 
 
 @pytest.mark.parametrize(

@@ -353,6 +353,18 @@ def test_save_and_open(tmp_path):
     assert path.stat().st_mtime_ns == modified
 
 
+def test_subset_copied():
+    """Test that changing the subset passed to a request does not change the request."""
+    subset = {"years": [2015], "scenarios": ["overcast"]}
+    request = ClimateDataRequest(
+        subset={**subset, "models": ["length"], "realizations": [1]}
+    )
+    subset["years"][0] = 2016
+    subset["scenarios"].append("sunny")
+    assert request._subset["years"] == [2015]
+    assert request._subset["scenarios"] == ["overcast"]
+
+
 def test_open_remote_copy(tmp_path):
     """
     Test that the open_remote method returns a separate dataset.

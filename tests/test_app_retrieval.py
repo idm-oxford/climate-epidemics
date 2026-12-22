@@ -723,6 +723,29 @@ def test_session_limit(limited_dialog, monkeypatch, run_async):
     assert dialog._status.value == "Climate data ready."
 
 
+@pytest.mark.parametrize("limit", ["size", "session_size"])
+def test_actual_size_limit(limited_dialog, monkeypatch, limit, run_async):
+    """
+    Test refusing data that are over a limit once saved, although estimated to be under.
+
+    ISIMIP only gives the size of compressed files. The files are removed.
+    """
+    dialog = limited_dialog
+    isimip = climdata.DATA_SOURCES["isimip"]
+    directories = []
+    _fake_source(
+        monkeypatch, isimip, lambda request: directories.append(request._save_dir)
+    )
+    monkeypatch.setattr(isimip, "_get_download_size", lambda self: 1)
+    dialog._source.value = "isimip"
+    dialog._limits = retrieval.RetrievalLimits(**{limit: 8})
+    run_async(dialog._retrieve())
+    assert "this app's limit of 0 MB per " in dialog._status.value
+    assert dialog._status.tone == "warning"
+    assert dialog._result is None
+    assert len(directories) == 1 and not directories[0].exists()
+
+
 def test_size_on_disk_unavailable_file(tmp_path):
     """Test that files that cannot be read (e.g. being removed) are not counted."""
     path = tmp_path / "data.nc"
@@ -756,19 +779,21 @@ def test_simultaneous_limit(limited_dialog, dialog, monkeypatch, run_async):
     assert limited_dialog._status.value == "Climate data ready."
 
 
+@pytest.mark.parametrize("step", ["_find_remote_data", "open"])
 @pytest.mark.parametrize("reason", ["time", "cancel", "error"])
 def test_stopped_retrieval_releases_slot(
-    limited_dialog, monkeypatch, reason, run_async
+    limited_dialog, monkeypatch, reason, step, run_async
 ):
     """
     Test stopping a retrieval at the time limit, or if it is canceled or fails.
 
+    It should be stopped even if this happens in the last step, opening the saved data.
     Its files are removed, and its slot is released (as the fixture checks).
     """
     dialog = limited_dialog
     directories = []
 
-    def find(request):
+    def run_step(request):
         directories.append(request._save_dir)
         assert not retrieval._RETRIEVAL_SLOTS.acquire(blocking=False)
         if reason == "time":
@@ -777,8 +802,11 @@ def test_stopped_retrieval_releases_slot(
             dialog._progress.cancel()
         else:
             raise RuntimeError("source unavailable")
+        return original(request)
 
-    _fake_source(monkeypatch, LENS2, find)
+    _fake_source(monkeypatch, LENS2)
+    original = getattr(LENS2, step)
+    monkeypatch.setattr(LENS2, step, run_step)
     with retrieval._RETRIEVAL_SLOTS:
         run_async(dialog._retrieve())
     message, tone = {

@@ -235,6 +235,12 @@ class _RetrievalProgress:
 
     def report(self, message: str, fraction: float | None = None) -> None:
         """Record the current step, or stop a retrieval canceled or out of time."""
+        self.check()
+        with self._lock:
+            self._step = (message, fraction)
+
+    def check(self) -> None:
+        """Stop a retrieval that has been canceled or is out of time."""
         with self._lock:
             if self._canceled:
                 raise _RetrievalCanceled
@@ -243,7 +249,6 @@ class _RetrievalProgress:
                     "The retrieval was stopped, as it took longer than this app's "
                     f"limit of {self._seconds / 60:.0f} minutes. {_CHOOSE_LESS}"
                 )
-            self._step = (message, fraction)
 
     def confirm(self, question: str) -> None:
         """Wait for the user to continue, or stop the retrieval if it is canceled."""
@@ -428,9 +433,17 @@ def _retrieve_subset(
                 else:
                     _check_limits(size, limits, _size_on_disk(earlier))
                 data_request.save()
+                if limits is not None:
+                    # Files can be larger than estimated, as some sources only give the
+                    # size of compressed files.
+                    actual = _size_on_disk([data_request])
+                    _check_limits(
+                        RetrievalSize(actual, actual), limits, _size_on_disk(earlier)
+                    )
         with data_request.open() as data:
             _check_not_empty(data)
             large = data.nbytes > _LARGE_SUBSET_BYTES
+        progress.check()
     except BaseException:
         if directory is not None:
             directory.cleanup()
@@ -539,8 +552,8 @@ def _check_limits(size: RetrievalSize, limits: RetrievalLimits, kept: int) -> No
         )
 
 
-def _size_on_disk(results: Iterable[RetrievedData]) -> int:
-    # Add up the sizes of the files of earlier retrievals that have not been removed.
+def _size_on_disk(results: Iterable[RetrievedData | ClimateDataRequest]) -> int:
+    # Add up the sizes of the files of retrievals that have not been removed.
     # Files may be removed meanwhile, as datasets can be closed on other threads (and
     # Windows denies access to files that are waiting to be removed).
     size = 0
