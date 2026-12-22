@@ -428,6 +428,18 @@ class ParameterizedSuitabilityModel(SuitabilityModel):
         self._check_suitability_table()
         return super().get_max_suitability()
 
+    def to_netcdf(self, *args: Any, **kwargs: Any) -> None:
+        """
+        Save the suitability table to a NetCDF file.
+
+        See the documentation for
+        :meth:`SuitabilityModel.to_netcdf() <climepi.epimod.SuitabilityModel.to_netcdf()>`
+        for details. The fitted parameters are not saved.
+        """
+        self._check_fitting()
+        self._check_suitability_table()
+        super().to_netcdf(*args, **kwargs)
+
     def _extract_data(self, data: pd.DataFrame):
         # Extracts temperature and trait data from the provided dataset.
         parameters = copy.deepcopy(self._parameters)

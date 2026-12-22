@@ -1,5 +1,7 @@
 """Unit tests for the _notebook module of the app subpackage."""
 
+from datetime import datetime, timezone
+from hashlib import sha256
 from unittest.mock import patch
 
 import nbformat
@@ -104,6 +106,12 @@ def test_model_spec():
     )
     model = _run(custom.code("model"), {"epimod": epimod})["model"]
     assert model.temperature_range == (15.0, 30.0)
+    assert example.note == custom.note == ""
+    uploaded = notebook.ModelSpec(file_name="curve.csv")
+    assert uploaded.code() == (
+        'suitability_model = epimod.SuitabilityModel.from_file("curve.csv")'
+    )
+    assert "`curve.csv`" in uploaded.note
 
 
 @patch.dict(epimod.EXAMPLES, {"unnamed": {}})
@@ -114,6 +122,8 @@ def test_model_spec_label():
     assert notebook.ModelSpec(example_name="unnamed").label == "unnamed"
     custom = notebook.ModelSpec(temperature_range=(15.0, 30.0))
     assert custom.label == "custom model suitable from 15 to 30 °C"
+    uploaded = notebook.ModelSpec(file_name="curve.csv")
+    assert uploaded.label == "custom model from curve.csv"
 
 
 @pytest.mark.parametrize(
@@ -161,7 +171,6 @@ def test_session_notebook_steps():
         'suitability_model = epimod.get_example_model("model")\n'
         "suitability_model.plot_suitability()",
     ]
-    assert f"climepi {climepi.__version__}" in text
 
     run = notebook.EpiRun(notebook.ModelSpec(temperature_range=(1, 2)), True)
     text = notebook.session_notebook(
@@ -181,6 +190,7 @@ def test_session_notebook_steps():
     )
     # The model run is shown, rather than the model selected since.
     assert "SuitabilityModel(temperature_range=(1, 2))" in cells[3]
+    assert cells[3].endswith("\nsuitability_model.plot_suitability()")
     assert cells[4].endswith("\nds_suitability")
     assert cells[5].startswith("ds_suitability_plot = ds_suitability.compute()")
 
@@ -193,6 +203,80 @@ def test_session_notebook_steps():
         suitability_plot=None,
     )
     assert len(_code_cells(text)) == 3
+
+
+def test_session_notebook_provenance():
+    """Test that a notebook ends with the details that its code does not show."""
+
+    def provenance(model, **kwargs):
+        with patch.object(notebook, "datetime", autospec=True) as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 1, 2, 3, 4)
+            text = notebook.session_notebook(
+                climate=None,
+                climate_plot=None,
+                model=model,
+                run=None,
+                suitability_plot=None,
+                **kwargs,
+            )
+        mock_datetime.now.assert_called_once_with(timezone.utc)
+        cell = nbformat.reads(text, as_version=4).cells[-1]
+        assert cell.cell_type == "markdown"
+        return cell.source.splitlines()
+
+    created = (
+        "- Created on 2026-01-02 at 03:04 UTC, using climepi " + climepi.__version__
+    )
+    assert provenance(notebook.ModelSpec(example_name="model")) == [
+        "## Provenance",
+        "",
+        created,
+    ]
+    assert provenance(
+        notebook.ModelSpec(file_name="curve.csv", file_sha256="abc"),
+        address="Oxford, England",
+        file_names=["a.nc", "b.nc"],
+    ) == [
+        "## Provenance",
+        "",
+        created,
+        "- Address found for the place name: Oxford, England",
+        "- Climate data files retrieved: `a.nc`, `b.nc`",
+        "- Suitability model file uploaded: `curve.csv` (SHA-256: `abc`)",
+    ]
+
+
+@pytest.mark.parametrize("with_run", [False, True])
+def test_session_notebook_threshold(with_run):
+    """Test that the threshold of the run, or else the app, is marked on the plot."""
+    model = notebook.ModelSpec(example_name="model")
+    text = notebook.session_notebook(
+        climate=None,
+        climate_plot=None,
+        model=model,
+        run=notebook.EpiRun(model, True, 0.2) if with_run else None,
+        suitability_plot=None,
+        suitability_threshold=0.3,
+    )
+    threshold = 0.2 if with_run else 0.3
+    assert _code_cells(text)[-1].endswith(
+        f"\nsuitability_model.plot_suitability(suitability_threshold={threshold})"
+    )
+
+
+@pytest.mark.parametrize("climate", [None, notebook.ExampleSource("data")])
+def test_session_notebook_without_model(climate):
+    """Test that a notebook leaves out the model if the app shows none."""
+    text = notebook.session_notebook(
+        climate=climate, climate_plot=None, model=None, run=None, suitability_plot=None
+    )
+    cells = _code_cells(text)
+    assert cells[0].splitlines()[1:] == (
+        [] if climate is None else ["from climepi import climdata"]
+    )
+    assert len(cells) == (1 if climate is None else 2)
+    assert "uitability model" not in text
+    assert "## Provenance" in text
 
 
 def test_imports_for_local_files():
@@ -248,3 +332,28 @@ def test_session_notebook_reproduces_app(mock_get_example_dataset):
         )
     finally:
         controller.close()
+
+
+def test_session_notebook_reproduces_uploaded_model(tmp_path, monkeypatch):
+    """Test that a notebook loads an uploaded model from the file saved beside it."""
+    data = b"temperature,risk\n10,0\n20,0.8\n30,0.4\n"
+    controller = app_controller.Controller()
+    try:
+        controller.epi_model_option = "Custom model from file"
+        controller._epi_model_upload.value = {"curve.csv": data}
+        controller.suitability_threshold = 0.5
+        text = controller._notebook_file().read().decode("utf-8")
+        expected = controller._epi_model
+    finally:
+        controller.close()
+    nb = nbformat.reads(text, as_version=4)
+    assert any("Save that file in the same folder" in cell.source for cell in nb.cells)
+    assert sha256(data).hexdigest() in nb.cells[-1].source
+    (tmp_path / "curve.csv").write_bytes(data)
+    monkeypatch.chdir(tmp_path)
+    cells = _code_cells(text)
+    assert "suitability_threshold=0.5" in cells[-1]
+    namespace = _run("\n".join(cells))
+    xrt.assert_identical(
+        namespace["suitability_model"].suitability_table, expected.suitability_table
+    )

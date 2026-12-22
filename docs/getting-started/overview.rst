@@ -182,8 +182,19 @@ Running the model on a climate dataset (either using :py:meth:`suitability_model
 below) will then yield a dataset with a Boolean data variable 'suitability' indicating
 whether or not each temperature value falls within the specified range).
 
-Methods are also provided for inferring temperature responses of vector and pathogen
-traits in order to construct suitability models in the
+A model can also be defined by a table of suitability values for different temperatures
+(in °C) and, optionally, precipitation values (in mm/day), which can be loaded from a
+NetCDF or CSV file. For example, for a CSV file ``suitability.csv`` with columns
+``temperature`` and ``suitability``, and one row for each of a series of equally spaced
+temperatures:
+
+.. code-block:: python
+
+    suitability_model = epimod.SuitabilityModel.from_file("suitability.csv")
+
+Methods are also provided for saving models as NetCDF files
+(:py:meth:`~climepi.epimod.SuitabilityModel.to_netcdf`), and for inferring temperature
+responses of vector and pathogen traits in order to construct suitability models in the
 :py:class:`~climepi.epimod.ParameterizedSuitabilityModel` class. See :doc:`/gallery` for
 detailed usage examples.
 

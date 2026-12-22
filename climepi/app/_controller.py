@@ -1,12 +1,15 @@
 """Session state and workflow (climate data, model and runs) of the climepi app."""
 
 import contextlib
+import html
 import io
+import math
 import os
 import pathlib
 import tempfile
 from collections.abc import Callable
 from functools import partial
+from hashlib import sha256
 from threading import Lock
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -50,6 +53,7 @@ from climepi.app._summary import (
     summarize_climate,
     units_key,
 )
+from climepi.utils import _NETCDF_SIGNATURES
 
 _EXAMPLE_LOAD_LOCK = Lock()
 _EXAMPLE_DATA = "Example dataset"
@@ -59,6 +63,29 @@ _RETRIEVED_DATA = "Retrieved"
 _LOCAL_DATA = "Local"
 _YEARLY_PORTION = "Suitable portion of each year"
 _SUITABILITY = "Suitability values"
+_MODEL_FILE = "Custom model from file"
+_MAX_MODEL_FILE_MB = 20
+_MAX_MODEL_TABLE_MB = 100  # once decompressed
+_MODEL_FILE_HELP = (
+    "A NetCDF file saved by climepi, or a CSV file with a temperature column (°C), "
+    "optionally a precipitation column (mm/day), and one column of suitability values, "
+    f"up to {_MAX_MODEL_FILE_MB} MB. Temperatures and precipitation must be equally "
+    "spaced."
+)
+# Leave room for the name of the file, shown once it is chosen. The page's styles for
+# inputs would otherwise hide it.
+_MODEL_FILE_CSS = """
+    .bk-input.filepond--root {
+        min-height: 76px;
+        margin-bottom: 0;
+        font-size: .9rem;
+    }
+"""
+# Style of the reason a file cannot be used, like an error's StatusMessage.
+_MODEL_FILE_ERROR_STYLE = (
+    "background: #fdecea; border-left: 3px solid #c0392b; border-radius: 6px; "
+    "color: #8a1c13; margin-bottom: 6px; padding: 6px 10px;"
+)
 
 
 class _OwnClimate(NamedTuple):
@@ -95,6 +122,44 @@ def _get_epi_model_func(
         raise ValueError(
             "Exactly one of example_name and temperature_range must be provided"
         )
+    return epi_model
+
+
+def _read_model_file(data: bytes) -> epimod.SuitabilityModel:
+    # Load a suitability model from an uploaded file, refusing those that the app
+    # cannot plot and run, or that could use up the server's memory.
+    if len(data) > _MAX_MODEL_FILE_MB * 1024**2:
+        # The upload also checks this, but in the browser.
+        raise ValueError(f"The file is larger than {_MAX_MODEL_FILE_MB} MB.")
+    if data.startswith(_NETCDF_SIGNATURES):
+        # Without indexes, no values are loaded, not even those of coordinates.
+        with xr.open_dataset(io.BytesIO(data), create_default_indexes=False) as ds:
+            if ds.nbytes > _MAX_MODEL_TABLE_MB * 1024**2:
+                raise ValueError(
+                    f"The file has more than {_MAX_MODEL_TABLE_MB} MB of values once "
+                    "decompressed."
+                )
+    epi_model = epimod.SuitabilityModel.from_file(io.BytesIO(data))
+    assert epi_model.suitability_table is not None
+    da_suitability = epi_model.suitability_table[epi_model._suitability_var_name]
+    for dim in da_suitability.dims:
+        if dim not in ("temperature", "precipitation"):
+            reduction = (
+                'average the samples using reduce(stat="mean")'
+                if dim == "sample"
+                else f"select one value of {dim}"
+            )
+            raise ValueError(
+                "Suitability can only depend on temperature and precipitation, not "
+                f"{dim}. In Python, {reduction}, then save the model using to_netcdf()."
+            )
+    units = da_suitability["temperature"].attrs.get("units")
+    if units_key(units) in KELVIN_UNITS:
+        raise ValueError(f"Temperatures must be in °C, but are in {units}.")
+    if not np.isfinite(da_suitability).all():
+        raise ValueError("Some suitability values are missing or infinite.")
+    if epi_model.get_max_suitability() <= 0:
+        raise ValueError("There are no suitability values above 0.")
     return epi_model
 
 
@@ -157,7 +222,11 @@ class Controller(param.Parameterized):
     clim_data_warning = param.String(precedence=1)
     epi_model_option = param.ObjectSelector(
         default="Example model",
-        objects=["Example model", "Custom temperature-dependent suitability model"],
+        objects=[
+            "Example model",
+            "Custom temperature-dependent suitability model",
+            _MODEL_FILE,
+        ],
         precedence=-1,
     )
     epi_example_name = param.ObjectSelector(precedence=1)
@@ -165,6 +234,9 @@ class Controller(param.Parameterized):
     epi_temperature_range = param.Range(
         default=(15, 30), bounds=(0, 50), step=0.25, precedence=-1
     )
+    # The name and contents of the uploaded file.
+    epi_model_file = param.Tuple(default=None, length=2, allow_None=True, precedence=-1)
+    epi_model_file_help = param.String(default=_MODEL_FILE_HELP, precedence=-1)
     epi_output_choice = param.ObjectSelector(
         objects=[_YEARLY_PORTION, _SUITABILITY],
         default=_YEARLY_PORTION,
@@ -232,7 +304,7 @@ class Controller(param.Parameterized):
         # shown, which a notebook reproduces.
         self._clim_source: ClimateSource | None = None
         self._clim_name = ""
-        self._model_spec = ModelSpec()
+        self._model_spec: ModelSpec | None = None
         self._epi_run: EpiRun | None = None
         self._temp_dir = tempfile.TemporaryDirectory(
             suffix="_climepi_app", ignore_cleanup_errors=True
@@ -291,13 +363,35 @@ class Controller(param.Parameterized):
                 "Remove dataset", color="danger", variant="outline"
             ),
         }
+        # This uploads files in parts, so that they can be larger than the server's
+        # limit on messages, and explains if they are too large. It is not limited to
+        # some file types, since browsers do not know the type of NetCDF files, and
+        # Windows can give CSV files that of Excel files.
+        self._epi_model_upload = pn.widgets.FileDropper(
+            label="Suitability model file",
+            max_file_size=f"{_MAX_MODEL_FILE_MB}MB",
+            previews=[],
+            visible=False,
+            margin=(6, 0),
+            sizing_mode="stretch_width",
+            stylesheets=[_MODEL_FILE_CSS],
+        )
+        self._epi_model_upload.param.watch(self._receive_epi_model_file, "value")
         model_widgets = {
             "epi_model_option": {"label": "Model option"},
             "epi_example_name": {"label": "Example model"},
             "epi_example_doc": help_widget,
             "epi_temperature_range": {"label": "Suitable temperature range (°C)"},
+        }
+        run_widgets = {
+            "epi_model_file_help": help_widget,
             "epi_output_choice": {"label": "Model output"},
-            "suitability_threshold": {"label": "Suitability threshold"},
+            "suitability_threshold": {
+                "label": "Suitability threshold",
+                "throttled": True,
+                # Show as many decimals as there are, since models' ranges vary.
+                "format": "0[.][00000000]",
+            },
             "epi_model_run_initiator": self._action_button("Run model"),
         }
         climate_section = control_section(
@@ -344,6 +438,8 @@ class Controller(param.Parameterized):
             control_section(
                 "Suitability model",
                 parameter_controls(self, model_widgets),
+                self._epi_model_upload,
+                parameter_controls(self, run_widgets),
                 StatusMessage(
                     value=self.param.epi_model_status,
                     margin=(6, 0, 0, 0),
@@ -365,11 +461,22 @@ class Controller(param.Parameterized):
             sizing_mode="stretch_width",
         )
 
-    @param.depends("_get_epi_model")
+    @property
+    def _threshold_used(self) -> float:
+        # The suitability threshold, or zero if the model output does not use it.
+        if self.epi_output_choice == _YEARLY_PORTION:
+            return self.suitability_threshold
+        return 0
+
+    @param.depends("_get_epi_model", "epi_output_choice", "suitability_threshold")
     def epi_model_plot_view(self) -> pn.Row:
         """Return the epidemiological model plot."""
         epi_model = self._epi_model
         if epi_model is None:
+            if self.epi_model_option == _MODEL_FILE:
+                return pn.Row(
+                    "Upload a suitability model file to see its suitability curve."
+                )
             if self.epi_model_option != "Example model":
                 low, high = self.epi_temperature_range
                 if not low < high:
@@ -381,11 +488,19 @@ class Controller(param.Parameterized):
             )
         if self.epi_model_option == "Example model":
             title = example_label(epimod.EXAMPLES, self.epi_example_name)
+        elif self.epi_model_option == _MODEL_FILE:
+            assert self.epi_model_file is not None  # the model is from the file
+            title = f"Custom model: {self.epi_model_file[0]}"
         else:
             low, high = self.epi_temperature_range
             title = f"Custom model: suitable from {low:g} to {high:g} °C"
         try:
-            plot = epi_model.plot_suitability(responsive=True, height=340, title=title)
+            plot = epi_model.plot_suitability(
+                suitability_threshold=self._threshold_used or None,
+                responsive=True,
+                height=340,
+                title=title,
+            )
             view = pn.Row(plot, sizing_mode="stretch_width")
         except Exception as exc:
             view = pn.Row(f"Error generating plot: {exc}")
@@ -569,18 +684,18 @@ class Controller(param.Parameterized):
 
         self._task.run(work, apply, done, discard=discard)
 
+    @property
+    def _files_in_use(self) -> RetrievedData | None:
+        # The files of the climate data in use, if they were retrieved.
+        for own in self._own_climate.values():
+            if own.dataset is self._ds_clim:
+                return own.files
+        return None
+
     def _update_notebook_download(self) -> None:
         # Offer to export the climate data in use before downloading a notebook if
         # they are kept for the session only.
-        files = next(
-            (
-                own.files
-                for own in self._own_climate.values()
-                if own.dataset is self._ds_clim
-            ),
-            None,
-        )
-        self.notebook_download.update(files)
+        self.notebook_download.update(self._files_in_use)
 
     def _load_local_climate(
         self,
@@ -662,11 +777,16 @@ class Controller(param.Parameterized):
             dataset.close()
 
     @param.depends(
-        "epi_model_option", "epi_example_name", "epi_temperature_range", watch=True
+        "epi_model_option",
+        "epi_example_name",
+        "epi_temperature_range",
+        "epi_model_file",
+        watch=True,
     )
     def _get_epi_model(self) -> None:
         # Get the suitability model selected, and what it is for notebooks.
         self._epi_model = None
+        self._model_spec = None
         if self.epi_model_option == "Example model":
             example_name = self.epi_example_name
             temperature_range = None
@@ -676,6 +796,9 @@ class Controller(param.Parameterized):
             if not temperature_range[0] < temperature_range[1]:
                 # A model suitable at no temperatures is refused.
                 return
+        elif self.epi_model_option == _MODEL_FILE:
+            self._get_uploaded_epi_model()
+            return
         else:
             self.epi_model_status = (
                 f"Unrecognized epidemiological model option: {self.epi_model_option}"
@@ -699,6 +822,45 @@ class Controller(param.Parameterized):
         )
         self._update_suitability_threshold()
 
+    def _receive_epi_model_file(self, _event: param.parameterized.Event) -> None:
+        # Use the file uploaded, or none if it was removed or is being replaced.
+        files = self._epi_model_upload.value
+        epi_model_file = None
+        if files:
+            # Panel keeps files that were not removed first, so take each as it arrives.
+            file_name, contents = files.popitem()
+            if isinstance(contents, str):
+                # Panel decodes text files if they are in UTF-8.
+                contents = contents.encode("utf-8")
+            epi_model_file = (file_name, contents)
+        if self.epi_model_option == _MODEL_FILE:
+            self.epi_model_file = epi_model_file
+        else:
+            # An upload that finishes after another option was selected must not affect
+            # that model. The file is read if its option is selected again.
+            with param.parameterized.discard_events(self):
+                self.epi_model_file = epi_model_file
+
+    def _get_uploaded_epi_model(self) -> None:
+        # Get the model in the uploaded file, if any, or explain why it cannot be used.
+        error = ""
+        if self.epi_model_file is not None:
+            file_name, contents = self.epi_model_file
+            try:
+                self._epi_model = _read_model_file(contents)
+            except Exception as exc:
+                error = (
+                    f'<div role="alert" style="{_MODEL_FILE_ERROR_STYLE}">'
+                    f"{html.escape(f'Could not use {file_name}. {exc}')}</div>"
+                )
+            else:
+                self._model_spec = ModelSpec(
+                    file_name=file_name,
+                    file_sha256=sha256(contents).hexdigest(),
+                )
+        self.epi_model_file_help = error + _MODEL_FILE_HELP
+        self._update_suitability_threshold()
+
     @param.depends("epi_model_run_initiator", watch=True)
     def _run_epi_model(self) -> None:
         # Run the suitability model on the climate data in the background.
@@ -708,8 +870,8 @@ class Controller(param.Parameterized):
         if not self.clim_data_loaded or ds_clim is None:
             self.epi_model_status = "Need to load climate data"
             return
-        epi_model = self._epi_model
-        if epi_model is None:
+        epi_model, model_spec = self._epi_model, self._model_spec
+        if epi_model is None or model_spec is None:
             self.epi_model_status = "Need to select a valid epidemiological model"
             return
         if "temperature" not in ds_clim.data_vars:
@@ -731,11 +893,11 @@ class Controller(param.Parameterized):
         if self._ds_epi is not None:
             save_path = save_path.with_name(f"ds_epi_{uuid4().hex}.nc")
         self.epi_model_status = "Running model..."
-        projection_name = f"{self._model_spec.label}, run on {self._clim_name}"
+        projection_name = f"{model_spec.label}, run on {self._clim_name}"
         run = EpiRun(
-            self._model_spec,
+            model_spec,
             return_yearly_portion_suitable=self.epi_output_choice == _YEARLY_PORTION,
-            suitability_threshold=self.suitability_threshold,
+            suitability_threshold=self._threshold_used,
         )
 
         def discard(ds_epi: xr.Dataset) -> None:
@@ -789,12 +951,16 @@ class Controller(param.Parameterized):
 
     def _notebook_file(self) -> io.BytesIO:
         # A notebook reproducing the data, model, run and plots shown.
+        files = self._files_in_use
         notebook = session_notebook(
             climate=self._clim_source,
             climate_plot=self.clim_plot_controller.plot_record,
             model=self._model_spec,
+            suitability_threshold=self._threshold_used,
             run=self._epi_run,
             suitability_plot=self.epi_plot_controller.plot_record,
+            address=files.address if files is not None else "",
+            file_names=[path.name for path in files.paths] if files is not None else [],
         )
         return io.BytesIO(notebook.encode("utf-8"))
 
@@ -819,6 +985,7 @@ class Controller(param.Parameterized):
         "epi_model_option",
         "epi_example_name",
         "epi_temperature_range",
+        "epi_model_file",
         "epi_output_choice",
         "suitability_threshold",
         watch=True,
@@ -857,17 +1024,22 @@ class Controller(param.Parameterized):
 
     @param.depends("epi_model_option", watch=True)
     def _update_epi_example_model_temperature_range_precedence(self) -> None:
-        # Update the example model and temperature range parameter precedence.
-        if self.epi_model_option == "Example model":
-            self.param.epi_example_name.precedence = 1
-            self.param.epi_temperature_range.precedence = -1
-        elif self.epi_model_option == "Custom temperature-dependent suitability model":
-            self.param.epi_example_name.precedence = -1
-            self.param.epi_temperature_range.precedence = 1
-        else:
+        # Show only the parameters of the model option selected.
+        option_parameters = {
+            "Example model": ["epi_example_name"],
+            "Custom temperature-dependent suitability model": ["epi_temperature_range"],
+            _MODEL_FILE: ["epi_model_file_help"],
+        }
+        if self.epi_model_option not in option_parameters:
             raise ValueError(
                 f"Unrecognized epidemiological model option: {self.epi_model_option}"
             )
+        for option, names in option_parameters.items():
+            for name in names:
+                self.param[name].precedence = (
+                    1 if option == self.epi_model_option else -1
+                )
+        self._epi_model_upload.visible = self.epi_model_option == _MODEL_FILE
 
     @param.depends("epi_output_choice", watch=True)
     def _update_suitability_threshold(self) -> None:
@@ -892,9 +1064,11 @@ class Controller(param.Parameterized):
             ):
                 self.param.suitability_threshold.precedence = -1
             else:
-                self.param.suitability_threshold.bounds = (
-                    0,
-                    epi_model.get_max_suitability(),
+                max_suitability = epi_model.get_max_suitability()
+                self.param.suitability_threshold.bounds = (0, max_suitability)
+                # Between 100 and 1000 steps, each a power of ten (0.01 up to 1).
+                self.param.suitability_threshold.step = 10.0 ** (
+                    math.floor(math.log10(max_suitability)) - 2
                 )
                 self.param.suitability_threshold.precedence = 1
         else:

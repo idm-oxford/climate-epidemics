@@ -27,11 +27,15 @@
 
    climepi.epimod.EpiModel.run
 
+   climepi.epimod.SuitabilityModel.from_file
+   climepi.epimod.SuitabilityModel.to_netcdf
    climepi.epimod.SuitabilityModel.run
    climepi.epimod.SuitabilityModel.plot_suitability
    climepi.epimod.SuitabilityModel.get_max_suitability
    climepi.epimod.SuitabilityModel.reduce
 
+   climepi.epimod.ParameterizedSuitabilityModel.from_file
+   climepi.epimod.ParameterizedSuitabilityModel.to_netcdf
    climepi.epimod.ParameterizedSuitabilityModel.run
    climepi.epimod.ParameterizedSuitabilityModel.plot_suitability
    climepi.epimod.ParameterizedSuitabilityModel.get_max_suitability

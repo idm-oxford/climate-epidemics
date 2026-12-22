@@ -5,14 +5,32 @@ Provides a base epidemiological model class and a subclass for temperature- and/
 rainfall-dependent suitability models.
 """
 
-from typing import Any, Literal
+import io
+import math
+import os
+import re
+from pathlib import Path
+from typing import Any, BinaryIO, Literal
 
 import numpy as np
+import pandas as pd
 import param
 import xarray as xr
 from numpy.typing import ArrayLike
 
-from climepi.utils import add_bnds_from_other
+from climepi.utils import _NETCDF_SIGNATURES, add_bnds_from_other
+
+# Coordinates of suitability tables, and their attributes in tables read from CSV files.
+_TABLE_COORD_ATTRS = {
+    "temperature": {"long_name": "Temperature", "units": "°C"},
+    "precipitation": {"long_name": "Precipitation", "units": "mm/day"},
+}
+# Names that climate data use for coordinates and their bounds, so that a suitability
+# variable cannot have them.
+_CLIMATE_COORDS = {
+    *("time", "lat", "lon", "location", "scenario", "model", "realization"),
+    *("time_bnds", "lat_bnds", "lon_bnds"),
+}
 
 
 class EpiModel:
@@ -141,6 +159,80 @@ class SuitabilityModel(EpiModel):
         self._suitability_var_name = suitability_var_name or "suitability"
         self._suitability_var_long_name = suitability_var_long_name or "Suitability"
 
+    @staticmethod
+    def from_file(file: str | os.PathLike | BinaryIO) -> "SuitabilityModel":
+        """
+        Load a suitability model from a NetCDF or CSV file of its suitability table.
+
+        Temperatures should be in degrees Celsius and precipitation values in mm/day,
+        and both should be equally spaced (with at least two values).
+
+        A NetCDF file should contain a table that could be passed as the
+        ``suitability_table`` parameter of
+        :class:`~climepi.epimod.SuitabilityModel`, such as one saved by
+        :meth:`~climepi.epimod.SuitabilityModel.to_netcdf`.
+
+        A CSV file should have a 'temperature' column, a 'precipitation' column if
+        suitability also depends on precipitation, and one column of suitability values.
+        The name of that column can be anything, and is used to name the suitability
+        variable and label plots (names of climate data coordinates, such as 'model',
+        have '_suitability' added). There should be one row for each temperature, or for
+        each combination of temperature and precipitation, in any order.
+
+        Parameters
+        ----------
+        file : str, os.PathLike or binary file-like object
+            Path of the file, or the file opened in binary mode. The file is read into
+            memory.
+
+        Returns
+        -------
+        SuitabilityModel
+            The suitability model.
+        """
+        if isinstance(file, (str, os.PathLike)):
+            data = Path(file).read_bytes()
+        else:
+            data = file.read()
+        if data.startswith(_NETCDF_SIGNATURES):
+            with xr.open_dataset(io.BytesIO(data)) as ds:
+                suitability_table = ds.load()
+        else:
+            suitability_table = _read_csv_table(data)
+        suitability_table = suitability_table.rename(
+            {
+                name: f"{name}_suitability"
+                for name in suitability_table.data_vars
+                if name in _CLIMATE_COORDS
+            }
+        )
+        _grid_step(suitability_table, "temperature")
+        if "precipitation" in suitability_table.dims:
+            _grid_step(suitability_table, "precipitation")
+        return SuitabilityModel(suitability_table=suitability_table)
+
+    def to_netcdf(self, path: str | os.PathLike, **kwargs: Any) -> None:
+        """
+        Save the suitability table to a NetCDF file.
+
+        The model can be loaded again using
+        :meth:`~climepi.epimod.SuitabilityModel.from_file`. Only available for models
+        defined by a suitability table.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Path of the file to save.
+        **kwargs : dict, optional
+            Additional keyword arguments to pass to :meth:`xarray.Dataset.to_netcdf`.
+        """
+        if self.suitability_table is None:
+            raise ValueError(
+                "The to_netcdf() method is only available for suitability table-based "
+                "models."
+            )
+        self.suitability_table.to_netcdf(path, **kwargs)
+
     def run(
         self,
         ds_clim: xr.Dataset,
@@ -206,12 +298,18 @@ class SuitabilityModel(EpiModel):
             )
         return ds_epi
 
-    def plot_suitability(self, **kwargs: Any) -> param.Parameterized:
+    def plot_suitability(
+        self, *, suitability_threshold: float | None = None, **kwargs: Any
+    ) -> param.Parameterized:
         """
         Plot suitability against temperature and (if relevant) precipitation.
 
         Parameters
         ----------
+        suitability_threshold : float, optional
+            Suitability threshold to mark with a dashed line. Ignored if suitability
+            depends on precipitation as well as temperature. Default is ``None`` (no
+            line).
         **kwargs: dict, optional
             Additional keyword arguments to pass to the plotting function
             (:meth:`hvplot.hvPlot.line()` for temperature-only suitability, or
@@ -223,6 +321,7 @@ class SuitabilityModel(EpiModel):
         :mod:`holoviews` object
             The suitability plot.
         """
+        import holoviews as hv
         import hvplot.xarray  # noqa (registers DataArray.hvplot accessor)
 
         suitability_table = self.suitability_table
@@ -252,7 +351,12 @@ class SuitabilityModel(EpiModel):
             suitability_table = suitability_table.astype(int)
         if "precipitation" not in suitability_table.dims:
             kwargs_hvplot = {"x": "temperature", **kwargs}
-            return suitability_table[suitability_var_name].hvplot.line(**kwargs_hvplot)
+            plot = suitability_table[suitability_var_name].hvplot.line(**kwargs_hvplot)
+            if suitability_threshold is None:
+                return plot
+            return plot * hv.HLine(suitability_threshold).opts(
+                color="gray", line_dash="dashed"
+            )
         kwargs_hvplot = {
             "x": "temperature",
             "y": "precipitation",
@@ -297,17 +401,8 @@ class SuitabilityModel(EpiModel):
             "temperature", ...
         )
         table_suitability_vals = da_suitability_table.values
-        table_temp_vals = da_suitability_table["temperature"].values
-        table_temp_deltas = np.diff(table_temp_vals)
-        if not np.all(
-            np.isclose(table_temp_deltas, table_temp_deltas[0], rtol=1e-3, atol=0)
-        ):
-            raise ValueError(
-                "The suitability table must be defined on a regular grid of "
-                "temperature values.",
-            )
-
-        table_temp_delta = table_temp_deltas[0]
+        table_temp_vals = da_suitability_table["temperature"].values.astype(float)
+        table_temp_delta = _grid_step(self.suitability_table, "temperature")
 
         temp_inds = (temperature - table_temp_vals[0]) / table_temp_delta
         temp_inds = temp_inds.round(0).astype(int).clip(0, len(table_temp_vals) - 1)
@@ -351,21 +446,10 @@ class SuitabilityModel(EpiModel):
             "temperature", "precipitation", ...
         )
         table_suitability_vals = da_suitability_table.values
-        table_temp_vals = da_suitability_table["temperature"].values
-        table_temp_deltas = np.diff(table_temp_vals)
-        table_precip_vals = da_suitability_table["precipitation"].values
-        table_precip_deltas = np.diff(table_precip_vals)
-        if not np.all(
-            np.isclose(table_temp_deltas, table_temp_deltas[0], rtol=1e-3, atol=0)
-        ) or not np.all(
-            np.isclose(table_precip_deltas, table_precip_deltas[0], rtol=1e-3, atol=0)
-        ):
-            raise ValueError(
-                "The suitability table must be defined on a regular grid of ",
-                "temperature and precipitation values.",
-            )
-        table_temp_delta = table_temp_deltas[0]
-        table_precip_delta = table_precip_deltas[0]
+        table_temp_vals = da_suitability_table["temperature"].values.astype(float)
+        table_temp_delta = _grid_step(self.suitability_table, "temperature")
+        table_precip_vals = da_suitability_table["precipitation"].values.astype(float)
+        table_precip_delta = _grid_step(self.suitability_table, "precipitation")
 
         temp_inds = (temperature - table_temp_vals[0]) / table_temp_delta
         temp_inds = temp_inds.round(0).astype(int).clip(0, len(table_temp_vals) - 1)
@@ -543,3 +627,80 @@ class SuitabilityModel(EpiModel):
             suitability_table=suitability_table_new,
             suitability_var_long_name=suitability_var_long_name,
         )
+
+
+def _read_csv_table(data: bytes) -> xr.Dataset:
+    # Read a suitability table from the contents of a CSV file.
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # Excel's default on Windows, which matters for column names such as "Rate (°)".
+        text = data.decode("cp1252", errors="replace")
+    try:
+        frame = pd.read_csv(io.StringIO(text))
+    except ValueError as exc:
+        raise ValueError("The file is not a readable NetCDF or CSV file.") from exc
+    if len(frame) and not isinstance(frame.index, pd.RangeIndex):
+        # pandas has taken the first value in each row as its label.
+        raise ValueError(
+            "The rows of the CSV file have more values than there are column names. "
+            "Decimals must be written with a point, not a comma."
+        )
+    # Skip empty rows, which spreadsheet programs may write as commas only.
+    frame = frame.dropna(how="all").infer_objects()
+    frame.columns = [
+        name.lower() if name.lower() in _TABLE_COORD_ATTRS else name
+        for name in frame.columns.str.strip()
+    ]
+    dims = [dim for dim in _TABLE_COORD_ATTRS if dim in frame]
+    if "temperature" not in dims or len(frame.columns.difference(dims)) != 1:
+        raise ValueError(
+            "The CSV file must have a temperature column, optionally a precipitation "
+            "column, and one column of suitability values."
+        )
+    if frame.isin([np.nan, np.inf, -np.inf]).any(axis=None) or not all(
+        pd.api.types.is_numeric_dtype(dtype) for dtype in frame.dtypes
+    ):
+        raise ValueError(
+            "All values in the CSV file must be finite numbers, with none empty."
+        )
+    if frame.duplicated(dims).any():
+        raise ValueError(
+            f"The CSV file must have only one row for each {' and '.join(dims)}."
+        )
+    if len(frame) != math.prod(frame[dims].nunique()):
+        raise ValueError(
+            "The CSV file must have a row for every combination of its temperature and "
+            "precipitation values."
+        )
+    # NetCDF variables cannot be named, e.g., "Rate (1/day)", so use that as a label.
+    header = frame.columns.difference(dims)[0]
+    name = re.sub(r"\W+", "_", header).strip("_") or "suitability"
+    frame = frame.rename(columns={header: name})
+    table = frame.set_index(dims).sort_index().to_xarray()
+    if name != header:
+        table[name].attrs["long_name"] = header
+    for dim in dims:
+        table[dim].attrs = dict(_TABLE_COORD_ATTRS[dim])
+    return table
+
+
+def _grid_step(suitability_table: xr.Dataset, dim: str) -> float:
+    # Get the step between a suitability table's temperature or precipitation values,
+    # after checking that they are equally spaced.
+    if dim not in suitability_table.indexes:
+        raise ValueError(f"The suitability table must have {dim} values.")
+    # Differences between unsigned integers could not be negative.
+    values = suitability_table[dim].values.astype(float)
+    steps = np.diff(values)
+    if (
+        not steps.size
+        or not np.isfinite(values).all()
+        or steps[0] == 0
+        or not np.all(np.isclose(steps, steps[0], rtol=1e-3, atol=0))
+    ):
+        raise ValueError(
+            "The suitability table must be defined on a regular grid of at least two "
+            f"{dim} values."
+        )
+    return steps[0]
