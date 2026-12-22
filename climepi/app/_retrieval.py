@@ -100,7 +100,7 @@ _SOURCE_DETAILS = {
         "CESM1 simulations comparing stratospheric aerosol injection with an RCP8.5 "
         "reference. Full source grids are downloaded before subsetting, so start with "
         "a short period and one realization.",
-        "https://rda.ucar.edu/datasets/d651064/",
+        "https://gdex.ucar.edu/datasets/d651064/",
     ),
     "isimip": _SourceDetails(
         "ISIMIP3b",

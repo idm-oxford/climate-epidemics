@@ -84,8 +84,8 @@ def get_climate_data(
       - models: 'cesm1'.
       - realizations: 0–19 (20 ensemble members per scenario).
 
-      Data are available from the NSF NCAR Research Data Archive
-      (https://rda.ucar.edu/datasets/d651064/).
+      Data are available from the NSF NCAR Geoscience Data Exchange
+      (https://gdex.ucar.edu/datasets/d651064/).
       Terms of data use are available at https://www.ucar.edu/terms-of-use/data.
     - ISIMIP (``data_source='isimip'``): Inter-Sectoral Impact Model Intercomparison
       Project Phase 3b (ISIMIP3b) data (https://www.isimip.org/). Possible values for
