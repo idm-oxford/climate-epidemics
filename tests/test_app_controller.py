@@ -8,6 +8,7 @@ from unittest.mock import patch
 import dask
 import netCDF4  # noqa (avoids warning https://github.com/pydata/xarray/issues/7259)
 import numpy as np
+import numpy.testing as npt
 import panel as pn
 import pytest
 import xarray as xr
@@ -24,7 +25,7 @@ import climepi.app._local_files as app_local_files
 from climepi import epimod
 from climepi.app._downloads import RetrievedData
 from climepi.app._local_files import NetcdfSource
-from climepi.app._notebook import ExampleSource, RetrievedSource
+from climepi.app._notebook import ExampleSource, ModelSpec, RetrievedSource
 from climepi.testing.fixtures import generate_dataset
 
 # Where test datasets supposedly came from.
@@ -166,6 +167,40 @@ def test_get_epi_model_func(mock_get_example_model):
         match="Exactly one of example_name and temperature_range must be provided",
     ):
         app_controller._get_epi_model_func()
+
+
+def test_read_model_file(tmp_path):
+    """Test that _read_model_file loads models, and refuses ones the app cannot use."""
+    table = xr.Dataset(
+        {"suitability": (("temperature", "sample"), [[0, 0.5], [1, 0.5]])},
+        coords={"temperature": [10, 20]},
+    )
+    averaged = table.mean("sample")
+    kelvin = averaged.copy()
+    kelvin["temperature"].attrs["units"] = "deg_K"
+
+    def read(suitability_table):
+        path = tmp_path / "model.nc"
+        epimod.SuitabilityModel(suitability_table=suitability_table).to_netcdf(path)
+        return app_controller._read_model_file(path.read_bytes())
+
+    xrt.assert_equal(read(averaged).suitability_table, averaged)
+    for refused, message in [
+        (
+            table,
+            r'not sample. In Python, average the samples using reduce\(stat="mean"',
+        ),
+        (
+            table.rename(sample="suitability_quantile"),
+            "not suitability_quantile. In Python, select one value of suitability_quan",
+        ),
+        (kelvin, "must be in °C, but are in deg_K"),
+        (averaged * 0, "no suitability values above 0"),
+        (averaged * np.nan, "missing or infinite"),
+        (averaged.where(averaged < 0.5, np.inf), "missing or infinite"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            read(refused)
 
 
 @patch("climepi.app._controller._compute_to_file_reopen", autospec=True)
@@ -641,6 +676,7 @@ class TestController:
         controller.epi_temperature_range = (20, 20)
         assert controller._epi_model is None
         assert "minimum below its maximum" in controller.epi_model_plot_view()[0].object
+        assert "uitability model" not in controller._notebook_file().read().decode()
         controller.epi_temperature_range = (10, 20)
 
         # Provide an unsupported epi_model_option value
@@ -1084,8 +1120,8 @@ class TestController:
         Unit test for the _revert_epi_model_run_status method.
 
         The method is triggered by changing the 'clim_example_name', 'epi_model_option',
-        'epi_example_name', 'epi_temperature_range', 'epi_output_choice', or
-        'suitability_threshold' parameters.
+        'epi_example_name', 'epi_temperature_range', 'epi_model_file',
+        'epi_output_choice', or 'suitability_threshold' parameters.
         """
         controller = app_controller.Controller(
             clim_dataset_example_names=["data1", "data2"],
@@ -1104,6 +1140,7 @@ class TestController:
             ("epi_example_name", "model2"),
             ("epi_model_option", "Custom temperature-dependent suitability model"),
             ("epi_temperature_range", (10, 20)),
+            ("epi_model_file", ("a.csv", b"temperature,suitability\n10,0\n20,1\n")),
             ("epi_output_choice", "Suitability values"),
             ("suitability_threshold", 0.5),
         ]:
@@ -1203,7 +1240,15 @@ class TestController:
         controller.epi_model_option = "Custom temperature-dependent suitability model"
         assert controller.param.epi_example_name.precedence == -1
         assert controller.param.epi_temperature_range.precedence == 1
+        assert not controller._epi_model_upload.visible
+        controller.epi_model_option = "Custom model from file"
+        assert controller.param.epi_example_name.precedence == -1
+        assert controller.param.epi_temperature_range.precedence == -1
+        assert controller._epi_model_upload.visible
+        assert controller.param.epi_model_file_help.precedence == 1
         controller.epi_model_option = "Example model"
+        assert not controller._epi_model_upload.visible
+        assert controller.param.epi_model_file_help.precedence == -1
         assert controller.param.epi_example_name.precedence == 1
         assert controller.param.epi_temperature_range.precedence == -1
         controller.param.epi_model_option.objects.append("Some unsupported option")
@@ -1423,6 +1468,93 @@ def test_controller_results_in_server(
             server_document.tick()
         assert controller.epi_model_status == "Model run failed: unplottable"
         assert not list(pathlib.Path(controller._temp_dir.name).glob("*.nc"))
+    finally:
+        controller.close()
+
+
+def test_upload_epi_model():
+    """
+    Test using a suitability model from an uploaded file.
+
+    A file that cannot be used is explained, leaving no model, without raising an
+    error, and the last file uploaded is used again if its option is selected again.
+    """
+    controller = app_controller.Controller()
+    upload = controller._epi_model_upload
+    view_panel = pn.panel(controller.epi_model_plot_view)
+    help_text = controller.epi_model_file_help
+    # Panel gives the contents of text files as text if they are in UTF-8.
+    text = "temperature,risk (°)\n10,0\n20,0.8\n30,0.4\n"
+
+    def check_used(file_name):
+        npt.assert_equal(
+            controller._epi_model.suitability_table["risk"].values, [0, 0.8, 0.4]
+        )
+        assert controller._model_spec == ModelSpec(file_name=file_name)
+        plot = view_panel._pane[0].object
+        assert plot.opts.get("plot").kwargs["title"] == f"Custom model: {file_name}"
+        assert plot.vdims[0].label == "risk (°)"
+        assert controller.param.suitability_threshold.precedence == 1
+        assert controller.param.suitability_threshold.bounds == (0, 0.8)
+        assert controller.epi_model_file_help == help_text
+
+    def check_no_model():
+        assert controller._epi_model is None
+        assert controller._model_spec is None
+        assert "Upload a suitability model" in view_panel._pane[0].object
+        assert controller.suitability_threshold == 0
+        assert controller.param.suitability_threshold.precedence == -1
+        assert controller.epi_model_status == "Model has not been run"
+
+    try:
+        controller.suitability_threshold = 0.5
+        controller.epi_model_option = "Custom model from file"
+        check_no_model()
+        assert controller.epi_model_file_help == help_text
+
+        upload.value = {"curve.csv": text}
+        check_used("curve.csv")
+        assert controller.epi_model_file == ("curve.csv", text.encode("utf-8"))
+
+        # The same contents under another name, and in another encoding.
+        upload.value = {"renamed.csv": text}
+        check_used("renamed.csv")
+        upload.value = {"excel.csv": text.encode("cp1252")}
+        check_used("excel.csv")
+
+        # Removing the file, as when it is replaced.
+        upload.param.trigger("value")
+        check_no_model()
+        assert controller.epi_model_file_help == help_text
+
+        # An unusable file, with the reason escaped as the help is shown as HTML.
+        upload.value = {"<b>bad</b>.csv": "temperature\n10\n"}
+        check_no_model()
+        assert (
+            "Could not use &lt;b&gt;bad&lt;/b&gt;.csv. The CSV file must have"
+            in controller.epi_model_file_help
+        )
+        assert controller.epi_model_file_help.endswith(help_text)
+
+        # The same file once corrected, then switching to another option and back.
+        upload.value = {"<b>bad</b>.csv": text}
+        check_used("<b>bad</b>.csv")
+        controller.epi_model_option = "Example model"
+        assert controller._model_spec.example_name == controller.epi_example_name
+        controller.epi_model_option = "Custom model from file"
+        check_used("<b>bad</b>.csv")
+
+        # An upload that finishes after switching does not affect the other model.
+        controller.epi_model_option = "Example model"
+        controller.suitability_threshold = 0.1
+        controller.epi_model_ran = True
+        epi_model = controller._epi_model
+        upload.value = {"late.csv": text}
+        assert controller._epi_model is epi_model
+        assert controller.suitability_threshold == 0.1
+        assert controller.epi_model_ran
+        controller.epi_model_option = "Custom model from file"
+        check_used("late.csv")
     finally:
         controller.close()
 

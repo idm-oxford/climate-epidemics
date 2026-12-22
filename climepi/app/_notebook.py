@@ -132,7 +132,7 @@ class RetrievedSource:
 @dataclass(frozen=True)
 class ModelSpec:
     """
-    A suitability model, either an example model or one with a temperature range.
+    A suitability model: an example, one with a temperature range or one from a file.
 
     Parameters
     ----------
@@ -140,24 +140,41 @@ class ModelSpec:
         Identifier of the example model (a key of ``epimod.EXAMPLES``).
     temperature_range : tuple of float, optional
         Temperatures (°C) between which conditions are suitable.
+    file_name : str, optional
+        Name of an uploaded file with the model's suitability table.
     """
 
     example_name: str | None = None
     temperature_range: tuple[float, float] | None = None
+    file_name: str | None = None
 
     @property
     def label(self) -> str:
         """Name the model readably, e.g. for plots of its results."""
         if self.example_name is not None:
             return example_label(epimod.EXAMPLES, self.example_name)
+        if self.file_name is not None:
+            return f"custom model from {self.file_name}"
         assert self.temperature_range is not None
         low, high = self.temperature_range
         return f"custom model suitable from {low:g} to {high:g} °C"
+
+    @property
+    def note(self) -> str:
+        """A note on defining the model, shown above the code, if one is needed."""
+        if self.file_name is None:
+            return ""
+        return (
+            f"The model was uploaded to the app from the file `{self.file_name}`. Save "
+            "that file in the same folder as this notebook before running this cell."
+        )
 
     def code(self, target: str = "suitability_model") -> str:
         """Write code defining the model."""
         if self.example_name is not None:
             call = Call("get_example_model", (self.example_name,))
+        elif self.file_name is not None:
+            call = Call("SuitabilityModel.from_file", (self.file_name,))
         else:
             assert self.temperature_range is not None
             call = Call(
@@ -199,7 +216,9 @@ class EpiRun:
         return assignment("ds_suitability", "ds_clim", call)
 
 
-def _imports(climate: ClimateSource | None, plots: list[PlotRecord]) -> str:
+def _imports(
+    climate: ClimateSource | None, plots: list[PlotRecord], *, model: bool = True
+) -> str:
     # Import statements for the packages and climepi subpackages the code uses.
     packages = sorted(
         {
@@ -207,12 +226,17 @@ def _imports(climate: ClimateSource | None, plots: list[PlotRecord]) -> str:
             *(package for plot in plots for package in plot.packages),
         }
     )
-    modules = sorted({"epimod", *(climate.modules if climate is not None else ())})
+    modules = sorted(
+        {
+            *(["epimod"] if model else []),
+            *(climate.modules if climate is not None else ()),
+        }
+    )
     lines = [
         *packages,
         *([""] if packages else []),
         "import climepi  # noqa (registers the climepi accessor for xarray datasets)",
-        f"from climepi import {', '.join(modules)}",
+        *([f"from climepi import {', '.join(modules)}"] if modules else []),
     ]
     return "\n".join(lines)
 
@@ -221,7 +245,7 @@ def session_notebook(
     *,
     climate: ClimateSource | None,
     climate_plot: PlotRecord | None,
-    model: ModelSpec,
+    model: ModelSpec | None,
     run: EpiRun | None,
     suitability_plot: PlotRecord | None,
     suitability_threshold: float = 0,
@@ -235,8 +259,9 @@ def session_notebook(
         Where the climate data came from, if they were loaded.
     climate_plot : PlotRecord, optional
         How the climate data plot shown was made, if any.
-    model : ModelSpec
-        The suitability model shown (or run, if a run is given).
+    model : ModelSpec, optional
+        The suitability model shown, if any (if a run is given, the model run is used
+        instead).
     run : EpiRun, optional
         The model run, if any.
     suitability_plot : PlotRecord, optional
@@ -250,6 +275,8 @@ def session_notebook(
     str
         The notebook, in Jupyter's JSON format.
     """
+    if run is not None:
+        model, suitability_threshold = run.model, run.suitability_threshold
     v4 = nbformat.v4
     cells = [
         v4.new_markdown_cell(
@@ -262,6 +289,7 @@ def session_notebook(
             _imports(
                 climate,
                 [plot for plot in (climate_plot, suitability_plot) if plot is not None],
+                model=model is not None,
             )
         ),
     ]
@@ -277,18 +305,17 @@ def session_notebook(
                     climate_plot.code("ds_clim", "ds_clim_plot", "climate_plot")
                 ),
             ]
-    if run is not None:
-        model, suitability_threshold = run.model, run.suitability_threshold
-    plot_model = Call(
-        "plot_suitability",
-        kwargs={"suitability_threshold": suitability_threshold}
-        if suitability_threshold
-        else {},
-    )
-    cells += [
-        v4.new_markdown_cell("## Suitability model"),
-        v4.new_code_cell(f"{model.code()}\nsuitability_model{plot_model.code()}"),
-    ]
+    if model is not None:
+        plot_model = Call(
+            "plot_suitability",
+            kwargs={"suitability_threshold": suitability_threshold}
+            if suitability_threshold
+            else {},
+        )
+        cells += [
+            v4.new_markdown_cell(f"## Suitability model\n\n{model.note}".rstrip()),
+            v4.new_code_cell(f"{model.code()}\nsuitability_model{plot_model.code()}"),
+        ]
     if climate is not None and run is not None:
         cells += [
             v4.new_markdown_cell("## Suitability projections"),

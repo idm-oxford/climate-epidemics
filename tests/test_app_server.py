@@ -927,6 +927,79 @@ def test_open_local_files(port, page, tmp_path, limited):
     ]
 
 
+def test_upload_epi_model(port, page, tmp_path):
+    """
+    Test uploading suitability models in the browser, and marking a threshold.
+
+    A corrected file at the same path, and the same contents under another name, replace
+    the file before. A file that is too large is explained.
+    """
+    path = tmp_path / "model.csv"
+    path.write_text("temperature\n10\n20\n")
+    requests = []
+    page.on("request", lambda request: requests.append(request.url))
+    with _run_threaded_app(page, port=port):
+        _wait_for_server_startup(port)
+        page.goto(f"http://localhost:{port}/climepi_app")
+        page.get_by_text("Suitability model", exact=True).last.click()
+        page.get_by_label("Model option").select_option("Custom model from file")
+        expect(page.get_by_text("to see its suitability curve")).to_be_visible()
+        controller = next(iter(pn.state.cache["controllers"].values()))
+
+        def wait_for_model(file_name):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                spec = controller._model_spec
+                if (spec and spec.file_name) == file_name:
+                    return
+                time.sleep(0.05)
+            pytest.fail(f"The model in use is not from {file_name}")
+
+        upload = page.locator("input[type=file]")
+        upload.set_input_files(path)
+        expect(page.get_by_text("Could not use model.csv.")).to_be_visible()
+
+        path.write_text("temperature,risk\n10,0\n20,0.8\n30,0.4\n")
+        upload.set_input_files(path)
+        wait_for_model("model.csv")
+        expect(page.locator("canvas:visible").first).to_be_visible()
+        expect(page.get_by_text("Could not use model.csv.")).to_be_hidden()
+        # The file's name can be seen, rather than cut off (see _MODEL_FILE_CSS).
+        root = page.locator(".filepond--root").bounding_box()
+        name = page.locator(".filepond--file-info-main").bounding_box()
+        assert root["y"] < name["y"] and (
+            name["y"] + name["height"] < root["y"] + root["height"]
+        )
+
+        renamed = path.rename(tmp_path / "renamed.csv")
+        upload.set_input_files(renamed)
+        wait_for_model("renamed.csv")
+
+        # The threshold is used once its slider is moved.
+        page.locator(".noUi-handle:visible").press("ArrowRight")
+        deadline = time.monotonic() + 5
+        while not controller.suitability_threshold and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert controller.suitability_threshold == 0.001
+
+        # The file before is removed once its upload is shown as complete.
+        expect(page.get_by_text("Upload complete", exact=True)).to_be_visible()
+        with (tmp_path / "large.nc").open("wb") as file:
+            file.truncate(21_000_000)
+        upload.set_input_files(tmp_path / "large.nc")
+        expect(page.get_by_text("File is too large", exact=True)).to_be_visible()
+        expect(
+            page.get_by_text("Maximum file size is 20 MB", exact=True)
+        ).to_be_visible()
+        wait_for_model(None)
+        upload.set_input_files(renamed)
+        wait_for_model("renamed.csv")
+        # The upload box works without internet access.
+        box_requests = [url for url in requests if "filepond" in url]
+        assert box_requests
+        assert all(url.startswith(f"http://localhost:{port}/") for url in box_requests)
+
+
 def test_mobile_layout(port, page):
     """Keep data controls and the active workspace visible on a narrow screen."""
     page.set_viewport_size({"width": 390, "height": 844})

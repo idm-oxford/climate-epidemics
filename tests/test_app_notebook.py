@@ -104,6 +104,12 @@ def test_model_spec():
     )
     model = _run(custom.code("model"), {"epimod": epimod})["model"]
     assert model.temperature_range == (15.0, 30.0)
+    assert example.note == custom.note == ""
+    uploaded = notebook.ModelSpec(file_name="curve.csv")
+    assert uploaded.code() == (
+        'suitability_model = epimod.SuitabilityModel.from_file("curve.csv")'
+    )
+    assert "`curve.csv`" in uploaded.note
 
 
 @patch.dict(epimod.EXAMPLES, {"unnamed": {}})
@@ -114,6 +120,8 @@ def test_model_spec_label():
     assert notebook.ModelSpec(example_name="unnamed").label == "unnamed"
     custom = notebook.ModelSpec(temperature_range=(15.0, 30.0))
     assert custom.label == "custom model suitable from 15 to 30 °C"
+    uploaded = notebook.ModelSpec(file_name="curve.csv")
+    assert uploaded.label == "custom model from curve.csv"
 
 
 @pytest.mark.parametrize(
@@ -214,6 +222,20 @@ def test_session_notebook_threshold(with_run):
     )
 
 
+@pytest.mark.parametrize("climate", [None, notebook.ExampleSource("data")])
+def test_session_notebook_without_model(climate):
+    """Test that a notebook leaves out the model if the app shows none."""
+    text = notebook.session_notebook(
+        climate=climate, climate_plot=None, model=None, run=None, suitability_plot=None
+    )
+    cells = _code_cells(text)
+    assert cells[0].splitlines()[1:] == (
+        [] if climate is None else ["from climepi import climdata"]
+    )
+    assert len(cells) == (1 if climate is None else 2)
+    assert "uitability model" not in text
+
+
 def test_imports_for_local_files():
     """Test that notebooks import the packages their data sources use."""
     source = CsvSource("series.csv", {"date": "time", "temperature": "temperature"})
@@ -267,3 +289,27 @@ def test_session_notebook_reproduces_app(mock_get_example_dataset):
         )
     finally:
         controller.close()
+
+
+def test_session_notebook_reproduces_uploaded_model(tmp_path, monkeypatch):
+    """Test that a notebook loads an uploaded model from the file saved beside it."""
+    data = b"temperature,risk\n10,0\n20,0.8\n30,0.4\n"
+    controller = app_controller.Controller()
+    try:
+        controller.epi_model_option = "Custom model from file"
+        controller._epi_model_upload.value = {"curve.csv": data}
+        controller.suitability_threshold = 0.5
+        text = controller._notebook_file().read().decode("utf-8")
+        expected = controller._epi_model
+    finally:
+        controller.close()
+    nb = nbformat.reads(text, as_version=4)
+    assert any("Save that file in the same folder" in cell.source for cell in nb.cells)
+    (tmp_path / "curve.csv").write_bytes(data)
+    monkeypatch.chdir(tmp_path)
+    cells = _code_cells(text)
+    assert "suitability_threshold=0.5" in cells[-1]
+    namespace = _run("\n".join(cells))
+    xrt.assert_identical(
+        namespace["suitability_model"].suitability_table, expected.suitability_table
+    )

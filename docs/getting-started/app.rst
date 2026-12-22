@@ -165,17 +165,34 @@ variance decomposition, it gives the variance from each source and its fraction 
 total, as calculated by
 :meth:`~climepi.ClimEpiDatasetAccessor.variance_decomposition`.
 
+Under **Model option**, choose an example model, a range of suitable temperatures, or
+**Custom model from file** to upload your own table of suitability values (up to 20 MB),
+as:
+
+- a CSV file with a ``temperature`` column in °C, optionally a ``precipitation`` column
+  in mm/day, and one column of suitability values, with one row for each temperature (or
+  each combination of temperature and precipitation); or
+- a NetCDF file saved using
+  :meth:`SuitabilityModel.to_netcdf() <climepi.epimod.SuitabilityModel.to_netcdf>`.
+
+Temperatures, and precipitation values, must be equally spaced; the nearest one in the
+table is used for each value in the climate data. A model with several samples has to be
+averaged before it is uploaded, using :meth:`SuitabilityModel.reduce(stat="mean")
+<climepi.epimod.SuitabilityModel.reduce>`. To use the same file in Python, pass it to
+:meth:`SuitabilityModel.from_file() <climepi.epimod.SuitabilityModel.from_file>`.
+
 If a model has a range of suitability values, **Suitability threshold** sets the value
 above which conditions count as suitable for the portion of each year. A dashed line
 marks it on the model's suitability curve.
 
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can
-reproduce and extend them in Python. The notebook opens retrieved data from the folder
-they were saved or exported to. If the climate data in use are in the temporary folder,
-the app first explains that the notebook would download them again when it runs, and
-offers **Export data…** to move them to a folder before you download the notebook, or
-**Download notebook anyway**.
+reproduce and extend them in Python. If you uploaded a model, save its file in the same
+folder as the notebook, which reads it from there. The notebook opens retrieved data
+from the folder they were saved or exported to. If the climate data in use are in the
+temporary folder, the app first explains that the notebook would download them again
+when it runs, and offers **Export data…** to move them to a folder before you download
+the notebook, or **Download notebook anyway**.
 
 The application uses `Dask <https://docs.dask.org/en/latest/>`_ to lazily operate on
 climate data and parallelize computations. By default, the application will use the

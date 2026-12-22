@@ -56,8 +56,9 @@ def run_app(
         list in ``epimod.EXAMPLE_NAMES`` is used. These are the keys of
         ``epimod.EXAMPLES``; the app shows each example's ``"name"`` entry instead.
     enable_custom_epi_model: bool
-        Whether to enable the option to specify a custom temperature range in which
-        transmission can occur. Default is ``True``.
+        Whether to enable the options to specify a custom temperature range in which
+        transmission can occur, and to upload a file with a table of suitability values
+        (which is read into the session's memory). Default is ``True``.
     dask_distributed: bool
         Whether to use the Dask distributed scheduler. Default is ``False``, which uses
         the Dask single-machine scheduler with threads. If ``True``, the app starts a
