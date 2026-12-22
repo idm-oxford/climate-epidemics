@@ -9,11 +9,11 @@ import pandas as pd
 import xarray as xr
 
 from climepi._xcdat import center_times
-from climepi.climdata._data_getter_class import RemoteDatasetGetter
+from climepi.climdata._data_request_class import ClimateDataRequest
 from climepi.climdata._utils import _standardize_names_and_units
 
 
-class ERA5DataGetter(RemoteDatasetGetter):
+class ERA5DataRequest(ClimateDataRequest):
     """
     Class for accessing and downloading ERA5 reanalysis data.
 
@@ -23,7 +23,7 @@ class ERA5DataGetter(RemoteDatasetGetter):
     in 1941, with a single scenario ("historical"), model ("era5") and realization
     (labeled as 0).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -38,8 +38,9 @@ class ERA5DataGetter(RemoteDatasetGetter):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         # Extends the base class constructor to check that the requested frequency and
-        # subset are available.
+        # subset are available, and include the size in bytes of the hourly subset.
         super().__init__(*args, **kwargs)
+        self._hourly_size: int | None = None
         if self._frequency not in ("daily", "monthly", "yearly"):
             raise ValueError(f"ERA5 frequency '{self._frequency}' is not supported.")
         years = self._subset["years"]
@@ -79,13 +80,14 @@ class ERA5DataGetter(RemoteDatasetGetter):
         years = sorted(set(self._subset["years"]))
         blocks = np.split(years, np.flatnonzero(np.diff(years) != 1) + 1)
         periods = [(int(block[0]), int(block[-1]) + 1) for block in blocks]
-        parts = [
-            _daily_average(
-                ds.sel(time=slice(f"{start}-01-01T00:00", f"{end}-01-01T00:00")),
-                start,
-                end,
-            )
+        hourly_parts = [
+            ds.sel(time=slice(f"{start}-01-01T00:00", f"{end}-01-01T00:00"))
             for start, end in periods
+        ]
+        self._hourly_size = sum(part.nbytes for part in hourly_parts)
+        parts = [
+            _daily_average(part, start, end)
+            for part, (start, end) in zip(hourly_parts, periods, strict=True)
         ]
         daily = xr.concat(parts, dim="time", coords="minimal", join="exact")
         self._ds = daily.assign_attrs(
@@ -95,6 +97,11 @@ class ERA5DataGetter(RemoteDatasetGetter):
             acknowledgment="Contains modified Copernicus Climate Change Service "
             "information.",
         )
+
+    def _get_download_size(self) -> int | None:
+        # Overrides the parent method, as hourly data are downloaded rather than the
+        # daily values computed from them.
+        return self._hourly_size
 
     def _process_data(self) -> None:
         # Extends the parent method to add metadata, dimensions and time bounds, convert

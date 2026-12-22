@@ -50,6 +50,16 @@ contained in the ``climdata`` subpackage (accessible via
 ``from climepi import climdata``; see
 :ref:`getting-started/overview:functionality/climdata`).
 
+Classes
+~~~~~~~
+
+.. autosummary::
+   :toctree: generated/
+
+   climdata.ClimateDataRequest
+   climdata.RetrievalSize
+   climdata.SubsetPendingError
+
 Methods
 ~~~~~~~
 
@@ -58,7 +68,19 @@ Methods
 
    climdata.get_climate_data
    climdata.get_climate_data_file_names
+   climdata.get_climate_data_request
    climdata.get_example_dataset
+
+Data
+~~~~
+
+.. py:data:: climdata.DATA_SOURCES
+   :type: dict[str, type[climdata.ClimateDataRequest]]
+
+   Class of each supported data source, by the name passed to
+   :func:`~climepi.climdata.get_climate_data`. Its attributes describe the data
+   available, e.g. ``climdata.DATA_SOURCES["lens2"].available_scenarios`` (see
+   :class:`~climepi.climdata.ClimateDataRequest`).
 
 Epidemiological model subpackage
 --------------------------------

@@ -1,20 +1,27 @@
 """Utility functions for the climdata subpackage."""
 
+# Lazy imports activated on Python 3.15+ (PEP 810); inert on earlier versions.
+__lazy_modules__ = ["requests", "requests.adapters", "urllib3.util"]
+
+import contextlib
 import hashlib
 import math
 import re
 import sys
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import dask.base
 import numpy as np
 import pooch
+import requests
 import xarray as xr
 from dask.callbacks import Callback, normalize_callback
+from requests.adapters import HTTPAdapter
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
+from urllib3.util import Retry
 
 from climepi._version import get_version_dict
 
@@ -59,6 +66,28 @@ def _file_name_part(text: str) -> str:
         return part
     digest = hashlib.sha256(unicodedata.normalize("NFC", text).encode()).hexdigest()
     return f"{part}_{digest[:8]}" if part else digest[:8]
+
+
+def _request_session() -> requests.Session:
+    # Get a session that retries requests that fail to connect.
+    session = requests.Session()
+    session.mount(
+        "https://",
+        HTTPAdapter(
+            max_retries=Retry(total=5, allowed_methods={"GET", "HEAD", "POST"})
+        ),
+    )
+    return session
+
+
+def _total_size(sizes: Iterable[int | None]) -> int | None:
+    # Add up the sizes of files, giving None if any is unknown.
+    total = 0
+    for size in sizes:
+        if size is None:
+            return None
+        total += size
+    return total
 
 
 def _standardize_names_and_units(
@@ -154,26 +183,37 @@ def _compute_with_progress(obj: Any, report: Callable[[float], None]) -> Any:
     # report stops the computation and is passed on. Callbacks registered globally
     # (e.g. a dask ProgressBar used as a context manager) are passed too, since dask
     # ignores them when callbacks are given. Dask.distributed clients do not run local
-    # callbacks, so only the start and end are reported when one is in use, so that
-    # report can still stop a retrieval (e.g. before files are kept).
-    if _distributed_client_in_use():
+    # callbacks, so when one is in use, 0 is reported every second until the end, so
+    # that report can still stop the computation. Tasks already running on the workers
+    # then finish, but no others start.
+    client = _distributed_client()
+    if client is not None:
         report(0.0)
-        result = obj.compute()
-        report(1.0)
+        future = client.compute(obj)
+        try:
+            while not future.done():
+                with contextlib.suppress(TimeoutError):
+                    sys.modules["distributed"].wait([future], timeout=1)
+                report(0.0)
+            result = future.result()
+            report(1.0)
+        except BaseException:
+            future.cancel()
+            raise
         return result
     callbacks = [*Callback.active, normalize_callback(_DaskProgress(report))]
     return obj.compute(callbacks=callbacks)
 
 
-def _distributed_client_in_use() -> bool:
-    # Return whether dask computations run on a dask.distributed client. No client can
-    # exist unless distributed has been imported, so avoid the cost of importing it
+def _distributed_client() -> Any:
+    # Get the dask.distributed client that dask computations run on, if any. No client
+    # can exist unless distributed has been imported, so avoid the cost of importing it
     # (which dask.base.get_scheduler would otherwise do).
     distributed = sys.modules.get("distributed")
     if distributed is None:
-        return False
-    scheduler = dask.base.get_scheduler()
-    return isinstance(getattr(scheduler, "__self__", None), distributed.Client)
+        return None
+    client = getattr(dask.base.get_scheduler(), "__self__", None)
+    return client if isinstance(client, distributed.Client) else None
 
 
 class _ReportError(Exception):

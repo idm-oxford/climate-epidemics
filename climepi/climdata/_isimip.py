@@ -1,8 +1,5 @@
 """Module for accessing and downloading ISIMIP data."""
 
-# Lazy imports activated on Python 3.15+ (PEP 810); inert on earlier versions.
-__lazy_modules__ = ["requests", "requests.adapters", "urllib3.util"]
-
 import pathlib
 import time
 import zipfile
@@ -11,14 +8,15 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-import requests
 import xarray as xr
-from requests.adapters import HTTPAdapter
-from urllib3.util import Retry
 
 from climepi._xcdat import BoundsAccessor  # noqa
-from climepi.climdata._data_getter_class import ClimateDataGetter
-from climepi.climdata._utils import _standardize_names_and_units
+from climepi.climdata._data_request_class import ClimateDataRequest
+from climepi.climdata._utils import (
+    _request_session,
+    _standardize_names_and_units,
+    _total_size,
+)
 
 
 class SubsetPendingError(TimeoutError):
@@ -38,7 +36,7 @@ class SubsetPendingError(TimeoutError):
         self.job_urls = job_urls
 
 
-class ISIMIPDataGetter(ClimateDataGetter):
+class ISIMIPDataRequest(ClimateDataRequest):
     """
     Class for accessing and downloading ISIMIP data.
 
@@ -56,7 +54,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
     (i.e., the `download` option in the `get_data` method must be set to `True` (the
     default value), or an error will be raised).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -95,8 +93,8 @@ class ISIMIPDataGetter(ClimateDataGetter):
         **kwargs: Any,
     ) -> None:
         # Extends the base class constructor to include options for server-side
-        # subsetting, and the _client_results attribute, which stores details of the
-        # remote data files.
+        # subsetting, and the _client_results and _jobs attributes, which store details
+        # of the remote data files, and of the finished jobs subsetting them (if any).
         super().__init__(*args, **kwargs)
         if subset_method not in ("remote", "local"):
             raise ValueError("subset_method must be 'remote' or 'local'.")
@@ -104,6 +102,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
         self._subset_check_interval = subset_check_interval
         self._max_subset_wait_time = max_subset_wait_time
         self._client_results: list[dict[str, Any]] | None = None
+        self._jobs: list[dict[str, Any]] | None = None
 
     def _find_remote_data(self) -> None:
         # Find the daily data files covering the requested years, scenarios and models,
@@ -131,6 +130,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
         coverage: dict[tuple[str, str, str], set[int]] = {}
         with _request_session() as session:
             while url is not None:
+                self._report_progress("Finding data on the server...")
                 response = session.get(url, params=params, timeout=30)
                 response.raise_for_status()
                 page = response.json()
@@ -159,6 +159,32 @@ class ISIMIPDataGetter(ClimateDataGetter):
                 )
         self._client_results = results
 
+    def _grid(self) -> xr.Dataset:
+        # Get the global grid. The public ISIMIP grids have 0.5 degree spacing and
+        # cell-centered coordinates.
+        return xr.Dataset(
+            coords={
+                "lon": np.arange(-180 + self.lon_res / 2, 180, self.lon_res),
+                "lat": np.arange(-90 + self.lat_res / 2, 90, self.lat_res),
+            }
+        )
+
+    def _get_download_size(self) -> int | None:
+        # Get the size of the files, scaled by the fraction of grid cells cut out if
+        # they are subsetted by the server.
+        assert self._client_results is not None
+        size = _total_size(result.get("size") for result in self._client_results)
+        if size is None or not self._subset_before_download:
+            return size
+        grid = self._grid()
+        locations = self._subset["locations"]
+        if locations is not None:
+            cells = len(locations)
+        else:
+            selected = self._subset_grid(grid)
+            cells = selected.lon.size * selected.lat.size
+        return round(size * cells / (grid.lon.size * grid.lat.size))
+
     def _remote_operations(self) -> list[dict[str, Any]]:
         # Get the Files API operations that cut out the requested location(s) or ranges
         # (none if global data are requested).
@@ -171,14 +197,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
         ):
             return []
 
-        # The public ISIMIP grids have 0.5 degree spacing and cell-centered coordinates.
-        grid = xr.Dataset(
-            coords={
-                "lon": np.arange(-180 + self.lon_res / 2, 180, self.lon_res),
-                "lat": np.arange(-90 + self.lat_res / 2, 90, self.lat_res),
-            }
-        )
-        selected = self._subset_grid(grid)
+        selected = self._subset_grid(self._grid())
         if locations is None:
             west, east = self._get_lon_range()
             # Send grid centers so the server's coordinate rounding cannot change
@@ -208,7 +227,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
 
     def _subset_remote_data(self) -> None:
         # Request server-side subsetting of the data files, wait for the jobs to finish,
-        # and replace the _client_results attribute with the finished jobs.
+        # and store the finished jobs in the _jobs attribute.
         operations = self._remote_operations()
         if not operations:
             return
@@ -220,6 +239,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
             for operation in operations:
                 # The v2 server limits the number of files in a job.
                 for start in range(0, len(paths), 32):
+                    self._report_progress("Subsetting data...")
                     response = session.post(
                         files_api_url,
                         json={
@@ -265,17 +285,18 @@ class ISIMIPDataGetter(ClimateDataGetter):
                     response.raise_for_status()
                     jobs[url] = response.json()
 
-        self._client_results = list(jobs.values())
+        self._jobs = list(jobs.values())
 
     def _download_remote_data(self) -> None:
         # Download the original or subsetted data files (extracting any zip archives)
         # to the temporary directory, and store the file names in the _temp_file_names
         # attribute.
-        assert self._client_results is not None
+        results = self._client_results if self._jobs is None else self._jobs
+        assert results is not None
         assert self._temp_save_dir is not None
         temp_file_names = []
-        count = len(self._client_results)
-        for number, result in enumerate(self._client_results, start=1):
+        count = len(results)
+        for number, result in enumerate(results, start=1):
             known_hash = None
             if result.get("checksum") and result.get("checksum_type"):
                 known_hash = f"{result['checksum_type']}:{result['checksum']}"
@@ -365,7 +386,7 @@ class ISIMIPDataGetter(ClimateDataGetter):
         super()._process_data()
 
 
-class ISIMIP3aDataGetter(ISIMIPDataGetter):
+class ISIMIP3aDataRequest(ISIMIPDataRequest):
     """Class for accessing and downloading ISIMIP3a GSWP3-W5E5 historical data."""
 
     data_source = "isimip3a"
@@ -378,7 +399,7 @@ class ISIMIP3aDataGetter(ISIMIPDataGetter):
     _scenario_file_index = 1
 
 
-class ISIMIP4aDataGetter(ISIMIPDataGetter):
+class ISIMIP4aDataRequest(ISIMIPDataRequest):
     """Class for accessing and downloading ISIMIP4a GSWP3-ERA5 historical data."""
 
     data_source = "isimip4a"
@@ -391,7 +412,7 @@ class ISIMIP4aDataGetter(ISIMIPDataGetter):
     _scenario_file_index = 1
 
 
-class ISIMIP4bDataGetter(ISIMIPDataGetter):
+class ISIMIP4bDataRequest(ISIMIPDataRequest):
     """Class for accessing and downloading ISIMIP4b CMIP7 projection data."""
 
     data_source = "isimip4b"
@@ -412,12 +433,3 @@ class ISIMIP4bDataGetter(ISIMIPDataGetter):
         # The historical scenario covers 1850 to 2021, before the future scenarios.
         first = 1850 if set(scenarios) == {"esm-hist"} else min(cls.available_years)
         return first, 2021
-
-
-def _request_session() -> requests.Session:
-    session = requests.Session()
-    session.mount(
-        "https://",
-        HTTPAdapter(max_retries=Retry(total=5, allowed_methods={"GET", "POST"})),
-    )
-    return session

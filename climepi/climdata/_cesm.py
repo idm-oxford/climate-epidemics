@@ -11,21 +11,30 @@ import numpy as np
 import pandas as pd
 import siphon.catalog
 import xarray as xr
-from requests import HTTPError
+from requests import HTTPError, RequestException
 
 from climepi._core import ClimEpiDatasetAccessor  # noqa
 from climepi._xcdat import BoundsAccessor, center_times  # noqa
-from climepi.climdata._data_getter_class import RemoteDatasetGetter, SubsetPartial
-from climepi.climdata._utils import _get_data_version, _standardize_names_and_units
+from climepi.climdata._data_request_class import (
+    ClimateDataRequest,
+    RetrievalSize,
+    SubsetPartial,
+)
+from climepi.climdata._utils import (
+    _get_data_version,
+    _request_session,
+    _standardize_names_and_units,
+    _total_size,
+)
 
 
-class CESMDataGetter(RemoteDatasetGetter):
+class CESMDataRequest(ClimateDataRequest):
     """
     Generic class for accessing and downloading CESM data from AWS servers.
 
     Subclasses should be created for data from specific CESM experiments (e.g. LENS2).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -43,15 +52,6 @@ class CESMDataGetter(RemoteDatasetGetter):
         assert self._ds is not None
         ds = self._ds.isel(time=self._ds.time.dt.year.isin(self._subset["years"]))
         self._ds = self._subset_grid(ds)
-
-    def _open_temp_data(self, **kwargs: Any) -> None:
-        # Open the temporary dataset, and store the opened dataset in the _ds attribute.
-        # Extends the parent method by specifying chunks for the member_id coordinate.
-        kwargs = {
-            "chunks": {"member_id": 1, "model": 1, "scenario": 1, "location": 1},
-            **kwargs,
-        }
-        super()._open_temp_data(**kwargs)
 
     def _process_data(self) -> None:
         # Extends the parent method to add renaming, unit conversion and (depending on
@@ -110,7 +110,7 @@ class CESMDataGetter(RemoteDatasetGetter):
         super()._process_data()
 
 
-class LENS2DataGetter(CESMDataGetter):
+class LENS2DataRequest(CESMDataRequest):
     """
     Class for accessing and downloading CESM2 LENS data.
 
@@ -123,7 +123,7 @@ class LENS2DataGetter(CESMDataGetter):
     stored data can be lazily opened as an xarray dataset and processed without
     downloading (`download=False` option in the `get_data` method).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -181,7 +181,7 @@ class LENS2DataGetter(CESMDataGetter):
         super()._subset_remote_data()
 
 
-class ARISEDataGetter(CESMDataGetter):
+class ARISEDataRequest(CESMDataRequest):
     """
     Class for accessing and downloading CESM2 ARISE data.
 
@@ -197,7 +197,7 @@ class ARISEDataGetter(CESMDataGetter):
     as an xarray dataset and processed without downloading (`download=False` option in
     the `get_data` method).
 
-    See the base class (`climepi.climdata._data_getter_class.ClimateDataGetter`) for
+    See the base class (`climepi.climdata._data_request_class.ClimateDataRequest`) for
     further details.
     """
 
@@ -304,7 +304,7 @@ class ARISEDataGetter(CESMDataGetter):
         self._ds = ds_in
 
 
-class GLENSDataGetter(CESMDataGetter):
+class GLENSDataRequest(CESMDataRequest):
     """Class for downloading CESM1 GLENS data from the UCAR server."""
 
     available_models = ["cesm1"]
@@ -329,41 +329,40 @@ class GLENSDataGetter(CESMDataGetter):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._urls: list[str] | None = None
-
-    def get_data(self, *args: Any, **kwargs: Any) -> xr.Dataset:
+        # Several scenarios are retrieved with a separate request for each, which
+        # reports its progress through this one with the scenario named.
         scenarios = self._subset["scenarios"]
-        if len(scenarios) == 1:
-            return super().get_data(*args, **kwargs)
-        try:
-            # Will raise an error unless data have been downloaded and force_remake is
-            # false (allowing us to avoid the below loop over scenarios when we don't
-            # need to download the data)
-            return super().get_data(*args, **{**kwargs, "download": False})
-        except ValueError:
-            pass
-        # Retrieve each scenario with a separate data getter, which reports its
-        # progress through this one with the scenario named.
-        final_message = None
-        try:
+        self._scenario_requests: list[GLENSDataRequest] = []
+        if len(scenarios) > 1:
             for number, scenario in enumerate(scenarios, start=1):
                 subset: SubsetPartial = {**self._subset, "scenarios": [scenario]}
-                data_getter_curr = type(self)(
-                    frequency=self._frequency,
-                    subset=subset,
-                    save_dir=self._save_dir,
-                    api_token=self._api_token,
-                    progress=functools.partial(
-                        self._report_scenario_progress,
-                        f"Scenario {scenario} ({number} of {len(scenarios)})",
-                    ),
+                self._scenario_requests.append(
+                    type(self)(
+                        frequency=self._frequency,
+                        subset=subset,
+                        save_dir=self._save_dir,
+                        api_token=self._api_token,
+                        progress=functools.partial(
+                            self._report_scenario_progress,
+                            f"Scenario {scenario} ({number} of {len(scenarios)})",
+                        ),
+                    )
                 )
-                data_getter_curr.get_data(*args, **kwargs).close()
-            final_message = f"Formatted data saved to '{self._save_dir}'."
-        finally:
-            self._end_progress(final_message)
-        return super().get_data(
-            *args, **{**kwargs, "force_remake": False, "download": False}
-        )
+
+    def _retrieve(self, replace: bool) -> None:
+        # Extends the parent method to retrieve each of several scenarios separately,
+        # so that (unless replace is True) those already saved are not retrieved again.
+        if not self._scenario_requests:
+            super()._retrieve(replace)
+        for request in self._scenario_requests:
+            request._retrieve(replace)
+
+    def _get_size(self) -> RetrievalSize:
+        # Extends the parent method to add up the sizes of several scenarios.
+        if not self._scenario_requests:
+            return super()._get_size()
+        sizes = [request.estimate_size() for request in self._scenario_requests]
+        return RetrievalSize(_total_size(size.download for size in sizes), None)
 
     def _report_scenario_progress(
         self, scenario_label: str, message: str, fraction: float | None
@@ -441,6 +440,31 @@ class GLENSDataGetter(CESMDataGetter):
             )
         self._urls = urls
 
+    def _get_download_size(self) -> int | None:
+        # Get the total size of the files from the headers that the server gives for
+        # them, without downloading them, or None if it does not give them all.
+        assert self._urls is not None
+        sizes: list[int | None] = []
+        with _request_session() as session:
+            for number, url in enumerate(self._urls):
+                self._report_progress(
+                    "Checking file sizes...", number / len(self._urls)
+                )
+                try:
+                    response = session.head(
+                        url,
+                        # Give the size of the file, not of a compressed response.
+                        headers={"Accept-Encoding": "identity"},
+                        allow_redirects=True,
+                        timeout=30,
+                    )
+                    response.raise_for_status()
+                except RequestException:
+                    return None
+                size = response.headers.get("Content-Length")
+                sizes.append(None if size is None else int(size))
+        return _total_size(sizes)
+
     def _subset_remote_data(self) -> None:
         pass
 
@@ -454,7 +478,8 @@ class GLENSDataGetter(CESMDataGetter):
         ]
 
     def _open_temp_data(self, **kwargs: Any) -> None:
-        # Need to preprocess the downloaded data files.
+        # Extends the parent method by preprocessing the downloaded data files, and
+        # specifying chunks for the member_id coordinate.
         frequency = self._frequency
         years = self._subset["years"]
         realizations = self._subset["realizations"]
@@ -464,7 +489,12 @@ class GLENSDataGetter(CESMDataGetter):
             years=years,
             realizations=realizations,
         )
-        kwargs = {"preprocess": preprocess, "join": "inner", **kwargs}
+        kwargs = {
+            "preprocess": preprocess,
+            "join": "inner",
+            "chunks": {"member_id": 1, "model": 1, "scenario": 1, "location": 1},
+            **kwargs,
+        }
         super()._open_temp_data(**kwargs)
 
     def _process_data(self) -> None:

@@ -10,7 +10,7 @@ import climepi
 from climepi import epimod
 from climepi.app._code import Call, Expression, PlotRecord, assignment, literal_code
 from climepi.app._components import example_label
-from climepi.climdata._data_getter_class import SubsetPartial
+from climepi.climdata._data_request_class import SubsetPartial
 
 _INDENT = "    "
 # Where data retrieved for the session only are saved, relative to the notebook.

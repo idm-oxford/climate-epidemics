@@ -1,4 +1,4 @@
-import contextlib
+import copy
 import functools
 import itertools
 import os
@@ -8,9 +8,10 @@ import tempfile
 import time
 import warnings
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 
+import dask
 import numpy as np
 import pooch
 import pydantic
@@ -57,38 +58,41 @@ class SubsetPartial(TypedDict, total=False):
     lat_range: tuple[float, float] | None
 
 
-class ClimateDataGetter:
+class RetrievalSize(NamedTuple):
     """
-    Class for accessing and downloading climate data.
+    Estimated size of a retrieval of climate data.
 
-    The `get_data` method controls the process of finding,  downloading and formatting
-    the data. Intended to be subclassed for specific data sources. Subclasses should
-    define the below class attributes, as well as overriding and/or extending the
-    methods as necessary.
+    Attributes
+    ----------
+    download : int or None
+        Size in bytes of the data to download, or None if it is unknown. Data in the
+        cloud (LENS2, ARISE-SAI and ERA5) are measured uncompressed and without the
+        rest of the stored chunks that they are read from.
+    saved : int or None
+        Size in bytes of the formatted data, without the few tens of kB that each file
+        adds, or None if it is unknown before downloading the data (GLENS and ISIMIP).
+    """
 
-    Class attributes
-    ----------------
-    data_source: str
-        Name of the data source (e.g. 'lens2', 'isimip').
-    remote_open_possible: bool
-        Whether it is possible to lazily open the remote data as an xarray dataset (i.e.
-        without first downloading the data), e.g. if the data are stored in a cloud-based
-        file system.
-    available_years: list or array-like of int
-        Available years for which data can be retrieved.
-    available_scenarios: list or array-like of str
-        Available scenarios for which data can be retrieved.
-    optional_scenarios: list or array-like of str
-        Additional scenarios that can be requested but are not retrieved by default.
-    available_models: list or array-like of str
-        Available models for which data can be retrieved.
-    available_realizations: list or array-like of int
-        Available realizations for which data can be retrieved (labeled as integers
-        from 0).
-    lon_res: float
-        Longitude resolution of the data (degrees).
-    lat_res: float
-        Latitude resolution of the data (degrees).
+    download: int | None
+    saved: int | None
+
+
+class ClimateDataRequest:
+    """
+    Request for a subset of climate data from a data source.
+
+    Create a request with :func:`climepi.climdata.get_climate_data_request`, which
+    chooses the class for the data source. The `get_data` method opens the data, first
+    finding, downloading and formatting them if they are not already saved, and the
+    other methods do so in separate steps. The data are found on the server at most once
+    per request.
+
+    The attributes describe the data available from a source, and can be used without
+    making a request, through the classes in ``climepi.climdata.DATA_SOURCES``.
+
+    The class for each data source within climepi is a subclass, which defines these
+    attributes and overrides and/or extends the private methods as necessary. These
+    methods may change, so defining subclasses in other code is not supported.
 
     Parameters
     ----------
@@ -148,8 +152,32 @@ class ClimateDataGetter:
         progress, the fraction of the step completed (between 0 and 1, otherwise
         None). It is called whenever the step changes and repeatedly during long steps.
         An exception raised by the function stops the retrieval (removing temporary
-        files) and is passed on to the caller of `get_data`. If not provided, each
+        files) and is passed on to the caller of the method. If not provided, each
         step is printed, with a progress bar for steps with measurable progress.
+
+    Attributes
+    ----------
+    data_source: str
+        Name of the data source (e.g. 'lens2', 'isimip').
+    remote_open_possible: bool
+        Whether it is possible to lazily open the remote data as an xarray dataset (i.e.
+        without first downloading the data), e.g. if the data are stored in a
+        cloud-based file system.
+    available_years: list or array-like of int
+        Available years for which data can be retrieved.
+    available_scenarios: list or array-like of str
+        Available scenarios for which data can be retrieved.
+    optional_scenarios: list or array-like of str
+        Additional scenarios that can be requested but are not retrieved by default.
+    available_models: list or array-like of str
+        Available models for which data can be retrieved.
+    available_realizations: list or array-like of int
+        Available realizations for which data can be retrieved (labeled as integers
+        from 0).
+    lon_res: float
+        Longitude resolution of the data (degrees).
+    lat_res: float
+        Latitude resolution of the data (degrees).
     """
 
     data_source: str = ""
@@ -210,10 +238,19 @@ class ClimateDataGetter:
             "lat_range": None,
         }
         if subset is not None:
-            subset_full.update(subset)
+            # Copy the subset, as changing it later must not change this request.
+            subset_full.update(copy.deepcopy(subset))
         pydantic.TypeAdapter(Subset).validate_python(subset_full)
         self._subset = subset_full
         self._ds: xr.Dataset | None = None
+        # The steps of a retrieval already done, which are not repeated: finding the
+        # data (and also subsetting and processing data that are opened remotely,
+        # leaving them in the _ds attribute), subsetting data to download, and getting
+        # sizes.
+        self._found = False
+        self._remote_size: int | None = None
+        self._subsetted = False
+        self._size: RetrievalSize | None = None
         self._temp_save_dir: pathlib.Path | None = None
         self._temp_file_names: list[str] | None = None
         self._ds_temp: xr.Dataset | None = None
@@ -228,7 +265,7 @@ class ClimateDataGetter:
     @property
     def file_name_da(self) -> xr.DataArray:
         """
-        Get and xarray DataArray defining file names for saving and retrieving the data.
+        Get an xarray DataArray defining file names for saving and retrieving the data.
 
         Defines an xarray DataArray mapping each scenario/model/realization combination
         to a file name for saving and retrieving the corresponding data (without the
@@ -327,6 +364,15 @@ class ClimateDataGetter:
             self._file_names = file_name_da.values.flatten().tolist()
         return self._file_names
 
+    @property
+    def paths(self) -> list[pathlib.Path]:
+        """
+        Get a list of paths of the files that the data are saved to and opened from.
+
+        These are the `file_names` in the `save_dir` directory.
+        """
+        return [self._save_dir / file_name for file_name in self.file_names]
+
     def get_data(
         self, download: bool = True, force_remake: bool = False, **kwargs: Any
     ) -> xr.Dataset:
@@ -335,8 +381,8 @@ class ClimateDataGetter:
 
         First tries to open the data locally from the provided 'save_dir' directory.
         If not found locally, the remote data are located, subsetted, and processed.
-        When downloading, the data are staged in temporary files and the processed data
-        are saved to the 'save_dir' directory.
+        When downloading, the processed data are saved to the 'save_dir' directory (data
+        that cannot be opened remotely are first downloaded to temporary files).
 
         Parameters
         ----------
@@ -361,78 +407,102 @@ class ClimateDataGetter:
             raise ValueError("Cannot force remake if download is False.")
         if not force_remake:
             try:
-                self._open_local_data(**kwargs)
-                assert self._ds is not None
-                return self._ds
+                return self.open(**kwargs)
             except FileNotFoundError:
                 pass
-        if not self.remote_open_possible and not download:
+        if not download:
+            return self.open_remote()
+        self._save(replace=force_remake)
+        return self.open(**kwargs)
+
+    def open_remote(self) -> xr.Dataset:
+        """
+        Lazily open the processed data without downloading them.
+
+        Only possible if the `remote_open_possible` attribute is True (for LENS2,
+        ARISE-SAI and ERA5 data).
+
+        Returns
+        -------
+        xarray.Dataset
+            Processed data (lazily opened from the remote files). Changing this dataset
+            does not change the data that are saved.
+
+        Raises
+        ------
+        ValueError
+            If the data cannot be opened remotely.
+        """
+        if not self.remote_open_possible:
             raise ValueError(
-                "It is not possible to lazily load the remote data. Set download=True ",
-                "to download the data.",
+                "It is not possible to lazily load the remote data. Download the data "
+                "instead (with download=True in get_climate_data, or the save method "
+                "of a request)."
             )
-        final_message = None
         try:
-            self._report_progress("Finding data on the server...")
-            self._find_remote_data()
-            if self._subset_before_download:
-                self._report_progress("Subsetting data...")
-                self._subset_remote_data()
-            if download:
-                self._temp_save_dir = pathlib.Path(tempfile.mkdtemp(suffix="_climepi"))
-                try:
-                    self._download_remote_data()
-                    self._report_progress("Processing data...")
-                    self._open_temp_data()
-                    self._process_data()
-                    self._save_processed_data()
-                finally:
-                    self._delete_temporary()
-                final_message = f"Formatted data saved to '{self._save_dir}'."
-            else:
-                self._report_progress("Processing data...")
-                self._process_data()
+            self._open_remote_data()
         finally:
-            self._end_progress(final_message)
-        if download:
-            self._open_local_data(**kwargs)
+            self._end_progress()
         assert self._ds is not None
-        return self._ds
+        # The copy closes any remote files that the original would.
+        return self._ds.copy(deep=True)
 
-    def _report_progress(self, message: str, fraction: float | None = None) -> None:
-        # Report the current step of a retrieval (a short message, usually ending in
-        # "...") and, for steps with measurable progress, the fraction of the step
-        # completed (0 to 1) to the progress callback, which shows them in the console
-        # by default. An exception raised by the callback stops the retrieval.
-        self._progress(message, fraction)
+    def estimate_size(self) -> RetrievalSize:
+        """
+        Estimate the size of the data to download, and of the data once saved.
 
-    def _end_progress(self, message: str | None = None) -> None:
-        # Close the progress bar shown in the console (if progress is shown there) at
-        # the end of a retrieval, and print a final message if one is given.
-        if isinstance(self._progress, _ConsoleProgress):
-            self._progress.close(message)
+        The data are found on the server, but not downloaded (nor subsetted by the
+        ISIMIP server). A later retrieval does not find them again.
 
-    def _wait(self, seconds: float, message: str) -> None:
-        # Wait for the given time, reporting the given step every second so that the
-        # progress callback can stop the retrieval while it waits.
-        end = time.monotonic() + seconds
-        while True:
-            self._report_progress(message)
-            remaining = end - time.monotonic()
-            if remaining <= 0:
-                return
-            time.sleep(min(remaining, 1))
+        Returns
+        -------
+        RetrievalSize
+            Estimated sizes in bytes (named tuple with items `download` and `saved`,
+            which are None if unknown).
+        """
+        if self._size is None:
+            try:
+                self._size = self._get_size()
+            finally:
+                self._end_progress()
+        return self._size
 
-    def _open_local_data(self, **kwargs: Any) -> None:
-        # Open the data from the local files, and store the dataset in the _ds
-        # attribute. Raise FileNotFoundError without opening any file if any are
-        # missing, since HDF5 prints an error trace when asked to open a missing file.
-        save_dir = self._save_dir
-        paths = [save_dir / file_name for file_name in self.file_names]
+    def save(self) -> None:
+        """
+        Retrieve the data and save them to the `save_dir` directory.
+
+        Any of the files already saved are replaced (see `get_data` to only retrieve
+        data that are not saved yet).
+        """
+        self._save(replace=True)
+
+    def open(self, **kwargs: Any) -> xr.Dataset:
+        """
+        Lazily open the data from the files saved in the `save_dir` directory.
+
+        Parameters
+        ----------
+        **kwargs
+            Additional keyword arguments to pass to the xarray.open_mfdataset function.
+
+        Returns
+        -------
+        xarray.Dataset
+            Processed data (lazily opened from the saved files).
+
+        Raises
+        ------
+        FileNotFoundError
+            If any of the files is missing.
+        """
+        # Check for missing files without opening any, since HDF5 prints an error trace
+        # when asked to open a missing file.
+        paths = self.paths
         missing = [path.name for path in paths if not path.exists()]
         if missing:
             raise FileNotFoundError(
-                f"Formatted data files not found in '{save_dir}': {', '.join(missing)}"
+                f"Formatted data files not found in '{self._save_dir}': "
+                f"{', '.join(missing)}"
             )
         locations = self._subset["locations"]
         scenarios = self._subset["scenarios"]
@@ -460,7 +530,96 @@ class ClimateDataGetter:
         )
         if locations is not None:
             ds = ds.sel(location=locations)
-        self._ds = ds
+        return ds
+
+    def _get_size(self) -> RetrievalSize:
+        # Find the data, and get the size of the data to download and save.
+        if self.remote_open_possible:
+            self._open_remote_data()
+            assert self._ds is not None
+            return RetrievalSize(self._remote_size, self._ds.nbytes)
+        self._find_downloads()
+        return RetrievalSize(self._get_download_size(), None)
+
+    def _open_remote_data(self) -> None:
+        # Lazily open, subset and process the remote data, if this has not already been
+        # done, and store the processed dataset in the _ds attribute.
+        if not self._found:
+            self._report_progress("Finding data on the server...")
+            self._find_remote_data()
+            self._report_progress("Subsetting data...")
+            self._subset_remote_data()
+            self._remote_size = self._get_download_size()
+            self._report_progress("Processing data...")
+            self._process_data()
+            self._found = True
+
+    def _find_downloads(self) -> None:
+        # Find the data to download, if this has not already been done.
+        if not self._found:
+            self._report_progress("Finding data on the server...")
+            self._find_remote_data()
+            self._found = True
+
+    def _save(self, replace: bool) -> None:
+        # Retrieve and save the data (see _retrieve), and end the progress shown in the
+        # console.
+        final_message = None
+        try:
+            self._retrieve(replace)
+            final_message = f"Formatted data saved to '{self._save_dir}'."
+        finally:
+            self._end_progress(final_message)
+
+    def _retrieve(self, replace: bool) -> None:
+        # Retrieve, process and save the data. Unless replace is True, do nothing if
+        # every file is already saved. Data opened remotely are saved straight to the
+        # 'save_dir' directory, which is when they are downloaded. Other data are first
+        # downloaded to a temporary directory.
+        if not replace and all(path.exists() for path in self.paths):
+            return
+        if self.remote_open_possible:
+            self._open_remote_data()
+            self._save_processed_data()
+            return
+        self._find_downloads()
+        if self._subset_before_download and not self._subsetted:
+            self._report_progress("Subsetting data...")
+            self._subset_remote_data()
+            self._subsetted = True
+        self._temp_save_dir = pathlib.Path(tempfile.mkdtemp(suffix="_climepi"))
+        try:
+            self._download_remote_data()
+            self._report_progress("Processing data...")
+            self._open_temp_data()
+            self._process_data()
+            self._save_processed_data()
+        finally:
+            self._delete_temporary()
+
+    def _report_progress(self, message: str, fraction: float | None = None) -> None:
+        # Report the current step of a retrieval (a short message, usually ending in
+        # "...") and, for steps with measurable progress, the fraction of the step
+        # completed (0 to 1) to the progress callback, which shows them in the console
+        # by default. An exception raised by the callback stops the retrieval.
+        self._progress(message, fraction)
+
+    def _end_progress(self, message: str | None = None) -> None:
+        # Close the progress bar shown in the console (if progress is shown there) at
+        # the end of a retrieval, and print a final message if one is given.
+        if isinstance(self._progress, _ConsoleProgress):
+            self._progress.close(message)
+
+    def _wait(self, seconds: float, message: str) -> None:
+        # Wait for the given time, reporting the given step every second so that the
+        # progress callback can stop the retrieval while it waits.
+        end = time.monotonic() + seconds
+        while True:
+            self._report_progress(message)
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 1))
 
     def _find_remote_data(self) -> None:
         # Method for finding the data on the remote server to be implemented in
@@ -472,8 +631,17 @@ class ClimateDataGetter:
         # The expected behavior depends on the data source.
         raise NotImplementedError
 
+    def _get_download_size(self) -> int | None:
+        # Method for getting the size in bytes of the data to download, or None if it is
+        # unknown. Gives the size of the remotely opened and subsetted dataset. Should
+        # be overridden in subclasses for data that cannot be opened remotely, for which
+        # it is called once the data have been found.
+        assert self._ds is not None
+        return self._ds.nbytes
+
     def _download_remote_data(self) -> None:
-        # Method for downloading the remotely held data to be implemented in subclasses.
+        # Method for downloading the remotely held data, to be implemented in subclasses
+        # for data that cannot be opened remotely.
         # Should download the data to temporary netCDF file(s), reporting progress, and
         # store the file name(s) in the _temp_file_names attribute.
         raise NotImplementedError
@@ -605,29 +773,32 @@ class ClimateDataGetter:
             save_paths.append(save_path_curr)
         message = "Saving formatted data..."
         self._report_progress(message)
-        # Write to temporary names and rename the files once all are complete, so that
-        # a stopped save never leaves a partial file that later retrievals would open
-        # as complete data (removing it can fail on Windows while it is still open).
-        # The names are unique to this save, so that saves of the same data at the same
-        # time (e.g. by two app sessions) do not write to the same file. Files not yet
-        # renamed when a rename fails (e.g. on Windows, if a file of the same name is
-        # open) are removed too.
-        token = uuid4().hex
-        partial_paths = [
-            path.with_name(f".{path.name}.{token}.part") for path in save_paths
-        ]
+        # Write to a hidden folder and move the files out of it once all are complete,
+        # so that a stopped save never leaves a partial file that later retrievals would
+        # open as complete data. Its name is unique to this save, so that saves of the
+        # same data at the same time (e.g. by two app sessions) do not write to the same
+        # file. Removing the folder also stops tasks still running on dask.distributed
+        # workers from making a file again. Removal can fail on Windows while a file is
+        # still open.
+        partial_dir = save_dir / f".climepi-{uuid4().hex}.part"
+        partial_dir.mkdir()
         try:
-            delayed_obj = xr.save_mfdataset(datasets, partial_paths, compute=False)
+            partial_paths = [partial_dir / path.name for path in save_paths]
+            # Unlike xarray.save_mfdataset, this does not leave the files open here,
+            # which would lock them for dask.distributed workers in other processes.
+            delayed_obj = dask.delayed(
+                [
+                    ds.to_netcdf(path, compute=False)
+                    for ds, path in zip(datasets, partial_paths, strict=True)
+                ]
+            )
             _compute_with_progress(
                 delayed_obj, functools.partial(self._report_progress, message)
             )
             for partial_path, save_path in zip(partial_paths, save_paths, strict=True):
                 partial_path.replace(save_path)
-        except BaseException:
-            for partial_path in partial_paths:
-                with contextlib.suppress(OSError):
-                    partial_path.unlink(missing_ok=True)
-            raise
+        finally:
+            shutil.rmtree(partial_dir, ignore_errors=True)
 
     def _delete_temporary(self) -> None:
         # Close and remove temporary files even when retrieval fails partway through.
@@ -687,22 +858,3 @@ class ClimateDataGetter:
         if ds.lon.size == 0 or ds.lat.size == 0:
             raise ValueError("The requested ranges contain no grid points.")
         return ds
-
-
-class RemoteDatasetGetter(ClimateDataGetter):
-    """Shared download method for remotely opened datasets."""
-
-    def _download_remote_data(self) -> None:
-        # Materialize the remote subset in a temporary NetCDF file.
-        assert self._temp_save_dir is not None
-        assert self._ds is not None
-        temp_file_name = "temp_data.nc"
-        message = "Downloading data..."
-        self._report_progress(message)
-        delayed_obj = self._ds.to_netcdf(
-            self._temp_save_dir / temp_file_name, compute=False
-        )
-        _compute_with_progress(
-            delayed_obj, functools.partial(self._report_progress, message)
-        )
-        self._temp_file_names = [temp_file_name]

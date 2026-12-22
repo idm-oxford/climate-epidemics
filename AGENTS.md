@@ -8,7 +8,8 @@ climate-sensitive epidemiological models.
 - `climepi/_core.py`: the `.climepi` xarray accessor (temporal averaging, `sel_geo`,
   ensemble statistics, plotting).
 - `climepi/climdata/`: climate data retrieval. Each source subclasses
-  `ClimateDataGetter` (`_data_getter_class.py`) and is registered in `_base.py`.
+  `ClimateDataRequest` (`_data_request_class.py`) and is registered in `DATA_SOURCES`
+  in `_base.py`.
   Example datasets are defined in `_examples.py`.
 - `climepi/epimod/`: epidemiological models. `climepi/app/`: the web app.
 - `tests/test_<subpackage>_<module>.py` mirrors the modules.
@@ -31,7 +32,7 @@ climate-sensitive epidemiological models.
   data sources in the base class or `climdata/_utils.py` instead of repeating it.
 - In new tests, mock remote services with `unittest.mock`, build data with
   `climepi.testing.fixtures`, and compare with `xarray.testing`. Give every test a
-  docstring, e.g. "Test the _process_data method of the ISIMIPDataGetter class."
+  docstring, e.g. "Test the _process_data method of the ISIMIPDataRequest class."
 - Keep test coverage at 100%. Codecov fails a PR if any changed line, including error
   branches, is not covered.
 - A new data source also needs the `get_climate_data` docstring and

@@ -21,6 +21,7 @@ from dask.distributed import Client, LocalCluster, Security
 
 from climepi.app._controller import Controller
 from climepi.app._layout import build_page
+from climepi.app._retrieval import RETRIEVAL_LIMITS
 
 
 def run_app(
@@ -75,11 +76,13 @@ def run_app(
         :func:`~climepi.climdata.get_climate_data` and saving it as NetCDF, in a
         temporary folder or (if ``enable_local_files`` is also ``True``) a folder on the
         machine running the app, to which data in the temporary folder can also be
-        exported. Intended for local use: app users can download large amounts of data
-        to the machine, so do not enable this in an app served to others (see
-        https://github.com/idm-oxford/climate-epidemics/issues/102). Unless an
-        ``address`` is passed (see :func:`panel.serve()`), the app then listens on
-        ``localhost`` only, and a warning is logged if another address is passed. The
+        exported. Unless ``enable_local_files`` is ``True``, retrieval is limited to 2
+        GB per retrieval, 5 GB per session (counting data that the session still
+        keeps), 2 retrievals at once and 30 minutes per retrieval, so that the app can
+        be served to others. With ``enable_local_files``, app users can download any
+        amount of data to the machine. Unless an ``address`` is passed (see
+        :func:`panel.serve()`), the app listens on ``localhost`` only, and a warning is
+        logged if another address is passed and retrieval is not limited. The
         command-line launcher enables this option unless ``--no-climate-download`` is
         given.
     enable_local_files: bool
@@ -168,12 +171,14 @@ def run_app(
             )
     if generated_password is not None:
         logger.info(f"Sign in with any user name and the password {generated_password}")
-    if enable_climate_download and kwargs["address"] not in _LOCAL_ADDRESSES:
+    if enable_climate_download and not enable_local_files:
+        logger.info(f"Online data retrieval is limited: {RETRIEVAL_LIMITS.description}")
+    elif enable_climate_download and kwargs["address"] not in _LOCAL_ADDRESSES:
         logger.warning(
-            "Online data retrieval is enabled, and the app does not listen on "
-            "localhost only. App users can download large amounts of data to this "
-            "computer, so do not enable retrieval in an app served to others (see "
-            "https://github.com/idm-oxford/climate-epidemics/issues/102)"
+            "Online data retrieval is enabled without limits, as local files are "
+            "enabled too, and the app does not listen on localhost only. App users can "
+            "download large amounts of data to this computer, so turn off local files "
+            "in an app served to others"
         )
     _quiet_known_messages()
 

@@ -26,6 +26,7 @@ def test_get_climate_data(data_source):
     download = "probably"
     force_remake = "perhaps"
     max_subset_wait_time = 30
+    progress = MagicMock()
 
     kwargs_in = {
         "data_source": data_source,
@@ -35,6 +36,7 @@ def test_get_climate_data(data_source):
         "download": download,
         "force_remake": force_remake,
         "max_subset_wait_time": max_subset_wait_time,
+        "progress": progress,
     }
 
     if data_source == "test":
@@ -42,39 +44,39 @@ def test_get_climate_data(data_source):
             climdata.get_climate_data(**kwargs_in)
         return
 
-    to_patch = f"climepi.climdata._base.{data_source.upper()}DataGetter"
-    with patch(to_patch, autospec=True) as mock_data_getter:
+    mock_request = MagicMock()
+    with patch.dict(climdata.DATA_SOURCES, {data_source: mock_request}):
         result = climdata.get_climate_data(**kwargs_in)
         if data_source in ["lens2", "arise", "era5"]:
-            mock_data_getter.assert_called_once_with(
+            mock_request.assert_called_once_with(
                 frequency=frequency,
                 subset=subset,
                 save_dir=save_dir,
-                progress=None,
+                progress=progress,
             )
         elif data_source == "glens":
-            mock_data_getter.assert_called_once_with(
+            mock_request.assert_called_once_with(
                 frequency=frequency,
                 subset=subset,
                 save_dir=save_dir,
-                progress=None,
+                progress=progress,
             )
         elif data_source == "isimip":
-            mock_data_getter.assert_called_once_with(
+            mock_request.assert_called_once_with(
                 frequency=frequency,
                 subset=subset,
                 save_dir=save_dir,
                 subset_check_interval=10,
                 max_subset_wait_time=max_subset_wait_time,
                 subset_method="remote",
-                progress=None,
+                progress=progress,
             )
         else:
             raise ValueError("Should not be here.")
-        mock_data_getter.return_value.get_data.assert_called_once_with(
+        mock_request.return_value.get_data.assert_called_once_with(
             download=download, force_remake=force_remake
         )
-        assert result == mock_data_getter.return_value.get_data.return_value
+        assert result == mock_request.return_value.get_data.return_value
 
 
 def test_get_climate_data_file_names():
@@ -104,8 +106,8 @@ def test_get_climate_data_file_names():
 
 
 @pytest.mark.parametrize("data_source", ["lens2", "isimip", "test"])
-def test_get_data_getter(data_source):
-    """Test the _get_data_getter function."""
+def test_get_climate_data_request(data_source):
+    """Test the get_climate_data_request function."""
     frequency = "hourly"
     subset = {
         "scenarios": ["overcast", "sunny"],
@@ -119,22 +121,18 @@ def test_get_data_getter(data_source):
         "lat_range": None,
     }
     save_dir = "."
-    download = "probably"
-    force_remake = "perhaps"
     max_subset_wait_time = 30
     if data_source == "test":
         with pytest.raises(ValueError):
-            climdata._base._get_data_getter(
+            climdata.get_climate_data_request(
                 data_source,
                 frequency=frequency,
                 subset=subset,
                 save_dir=save_dir,
-                download=download,
-                force_remake=force_remake,
                 max_subset_wait_time=max_subset_wait_time,
             )
         return
-    result = climdata._base._get_data_getter(
+    result = climdata.get_climate_data_request(
         data_source,
         frequency=frequency,
         subset=subset,
@@ -142,13 +140,13 @@ def test_get_data_getter(data_source):
         max_subset_wait_time=max_subset_wait_time,
     )
     if data_source == "lens2":
-        assert isinstance(result, climdata._cesm.CESMDataGetter)
+        assert isinstance(result, climdata._cesm.CESMDataRequest)
         assert (
             getattr(result, "_max_subset_wait_time", "should not be here")
             == "should not be here"
         )
     elif data_source == "isimip":
-        assert isinstance(result, climdata._isimip.ISIMIPDataGetter)
+        assert isinstance(result, climdata._isimip.ISIMIPDataRequest)
         assert result._max_subset_wait_time == max_subset_wait_time
     else:
         raise ValueError("Should not be here.")
@@ -157,22 +155,32 @@ def test_get_data_getter(data_source):
     assert str(result._save_dir) == save_dir
 
 
-def test_get_data_getter_progress():
-    """Test that _get_data_getter passes the progress callback to every source."""
-    for data_source in climdata._base._data_getter_classes():
+def test_get_climate_data_request_progress():
+    """Test that get_climate_data_request passes on the progress callback."""
+    for data_source in climdata.DATA_SOURCES:
         progress = MagicMock()
-        result = climdata._base._get_data_getter(data_source, progress=progress)
+        result = climdata.get_climate_data_request(data_source, progress=progress)
         assert result._progress is progress
         result._report_progress("Doing something...", 0.5)
         progress.assert_called_once_with("Doing something...", 0.5)
-    result = climdata._base._get_data_getter("lens2")
+    result = climdata.get_climate_data_request("lens2")
     assert isinstance(result._progress, climdata._utils._ConsoleProgress)
 
 
-def test_get_data_getter_subset_method():
+def test_get_climate_data_request_subset_method():
     """Test that only ISIMIP data sources accept a non-default subset_method."""
-    result = climdata._base._get_data_getter("isimip4a", subset_method="local")
-    assert isinstance(result, climdata._isimip.ISIMIP4aDataGetter)
+    result = climdata.get_climate_data_request("isimip4a", subset_method="local")
+    assert isinstance(result, climdata._isimip.ISIMIP4aDataRequest)
     assert not result._subset_before_download
     with pytest.raises(ValueError, match="only available for ISIMIP"):
-        climdata._base._get_data_getter("era5", subset_method="local")
+        climdata.get_climate_data_request("era5", subset_method="local")
+
+
+def test_data_sources():
+    """Test that DATA_SOURCES describes each source under its own name."""
+    for data_source, request_class in climdata.DATA_SOURCES.items():
+        assert issubclass(request_class, climdata.ClimateDataRequest)
+        assert request_class.data_source == data_source
+    lens2 = climdata.DATA_SOURCES["lens2"]
+    assert lens2.available_scenarios == ["ssp370"]
+    assert lens2.year_limits(["ssp370"], [0]) == (1850, 2100)
