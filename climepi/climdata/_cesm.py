@@ -379,55 +379,31 @@ class GLENSDataGetter(CESMDataGetter):
         scenario = np.array(self._subset["scenarios"]).item()
 
         if frequency in ["monthly", "yearly"]:
+            frequency_folder = "monthly"
             data_vars = ["TREFHT", "PRECC", "PRECL"]
         elif frequency == "daily":
+            frequency_folder = "daily"
             data_vars = ["TREFHT", "PRECT"]
         else:
             raise ValueError(f"Frequency {frequency} is not supported.")
+        if scenario == "rcp85":
+            scenario_folder = "Control"
+        elif scenario == "sai":
+            scenario_folder = "Feedback"
+        else:
+            raise ValueError(f"Scenario {scenario} is not supported.")
 
         urls = []
 
         for data_var in data_vars:
-            if scenario == "rcp85" and frequency in ["monthly", "yearly"]:
-                catalog_url = (
-                    "https://tds.ucar.edu/thredds/catalog/esgcet/343/ucar.cgd.ccsm4."
-                    f"GLENS.Control.atm.proc.monthly_ave.{data_var}.v1.xml"
-                )
-                data_base_url = (
-                    "https://data-osdf.rda.ucar.edu/ncar/rda/d651064/GLENS/"
-                    f"Control/atm/proc/tseries/monthly/{data_var}/"
-                )
-            elif scenario == "rcp85" and frequency == "daily":
-                catalog_url = (
-                    "https://tds.ucar.edu/thredds/catalog/esgcet/495/ucar.cgd.ccsm4."
-                    f"GLENS.Control.atm.proc.daily.ave.{data_var}.v1.xml"
-                )
-                data_base_url = (
-                    "https://data-osdf.rda.ucar.edu/ncar/rda/d651064/GLENS/"
-                    f"Control/atm/proc/tseries/daily/{data_var}/"
-                )
-            elif scenario == "sai" and frequency in ["monthly", "yearly"]:
-                catalog_url = (
-                    "https://tds.ucar.edu/thredds/catalog/esgcet/349/ucar.cgd.ccsm4."
-                    f"GLENS.Feedback.atm.proc.monthly_ave.{data_var}.v1.xml"
-                )
-                data_base_url = (
-                    "https://data-osdf.rda.ucar.edu/ncar/rda/d651064/GLENS/"
-                    f"Feedback/atm/proc/tseries/monthly/{data_var}/"
-                )
-            elif scenario == "sai" and frequency == "daily":
-                catalog_url = (
-                    "https://tds.ucar.edu/thredds/catalog/esgcet/352/ucar.cgd.ccsm4."
-                    f"GLENS.Feedback.atm.proc.daily_ave.{data_var}.v1.xml"
-                )
-                data_base_url = (
-                    "https://data-osdf.rda.ucar.edu/ncar/rda/d651064/GLENS/"
-                    f"Feedback/atm/proc/tseries/daily/{data_var}/"
-                )
-            else:
-                raise ValueError(
-                    f"Scenario {scenario} and/or frequency {frequency} not supported."
-                )
+            folder = (
+                f"d651064/GLENS/{scenario_folder}/atm/proc/tseries/"
+                f"{frequency_folder}/{data_var}"
+            )
+            catalog_url = (
+                f"https://tds.gdex.ucar.edu/thredds/catalog/files/{folder}/catalog.xml"
+            )
+            data_base_url = f"https://data.gdex.ucar.edu/{folder}/"
             for attempt in range(3):
                 try:
                     catalog = siphon.catalog.TDSCatalog(catalog_url)

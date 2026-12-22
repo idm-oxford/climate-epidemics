@@ -96,7 +96,7 @@ def test_source_selection_and_year_constraints(dialog):
     assert dialog._years_hint.object.endswith("2035–2069.")
 
     dialog._source.value = "glens"
-    assert "https://rda.ucar.edu/datasets/d651064/" in dialog._source_info.object
+    assert "https://gdex.ucar.edu/datasets/d651064/" in dialog._source_info.object
     dialog._scenarios.value = ["sai"]
     assert dialog._years_hint.object.endswith("2020–2099.")
     dialog._scenarios.value = ["sai", "rcp85"]

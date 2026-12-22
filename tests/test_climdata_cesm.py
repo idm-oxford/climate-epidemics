@@ -711,15 +711,18 @@ class TestGLENSDataGetter:
             if mock_catalog.call_count < 3:
                 # Simulate timeouts in the first two calls
                 raise requests.exceptions.HTTPError()
-            _data_var = url.split(".")[-3]
-            _scenario_str = url.split(".")[6]
+            _data_var = url.split("/")[-2]
+            _scenario_str = "Control" if scenario == "rcp85" else "Feedback"
             assert _data_var in data_vars
-            assert _scenario_str in ["Control", "Feedback"]
+            assert url == (
+                "https://tds.gdex.ucar.edu/thredds/catalog/files/d651064/GLENS/"
+                f"{_scenario_str}/atm/proc/tseries/{frequency}/{_data_var}/catalog.xml"
+            )
             catalog = MagicMock()
             catalog.datasets.values.return_value = [
                 types.SimpleNamespace(url_path=name)
                 for name in [
-                    f"datazone/glens/{_scenario_str}/atm/proc/tseries/"
+                    f"files/d651064/GLENS/{_scenario_str}/atm/proc/tseries/"
                     f"{frequency}/{_data_var}/b.e15.B5505C5WCCML45BGCR.f09_g16."
                     f"{_scenario_str.lower()}.{_member_id}.cam.hX.{_data_var}."
                     f"{_year_str}.nc"
@@ -754,7 +757,7 @@ class TestGLENSDataGetter:
             )
 
         urls_expected = [
-            f"https://data-osdf.rda.ucar.edu/ncar/rda/d651064/GLENS/{_scenario_str}"
+            f"https://data.gdex.ucar.edu/d651064/GLENS/{_scenario_str}"
             f"/atm/proc/tseries/{frequency}/{_data_var}/b.e15.B5505C5WCCML45BGCR."
             f"f09_g16.{_scenario_str.lower()}.{_member_id}.cam.hX.{_data_var}."
             f"{_year_str}.nc"
@@ -879,10 +882,7 @@ class TestGLENSDataGetter:
                 frequency="hourly", subset={"scenarios": ["rcp85"]}
             )
             data_getter._find_remote_data()
-        with pytest.raises(
-            ValueError,
-            match="Scenario overcast and/or frequency monthly not supported.",
-        ):
+        with pytest.raises(ValueError, match="Scenario overcast is not supported."):
             data_getter = GLENSDataGetter(
                 frequency="monthly", subset={"scenarios": ["overcast"]}
             )
