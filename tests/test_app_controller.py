@@ -19,6 +19,7 @@ import climepi  # noqa
 import climepi.app._controller as app_controller
 from climepi.app._code import literal_code
 import climepi.app._downloads as app_downloads
+import climepi.app._local_files as app_local_files
 from climepi import epimod
 from climepi.app._downloads import RetrievedData
 from climepi.app._local_files import NetcdfSource
@@ -26,7 +27,6 @@ from climepi.app._notebook import ExampleSource, RetrievedSource
 from climepi.testing.fixtures import generate_dataset
 
 # Where test datasets supposedly came from.
-RETRIEVED = RetrievedSource("lens2", "monthly", {"years": [2020]})
 LOCAL = NetcdfSource(("local.nc",))
 
 dask.config.set(scheduler="synchronous")  # enforce synchronous scheduler
@@ -67,11 +67,21 @@ def _plot_map(self, *args, **kwargs):
     return original_plot_map(self, *args, **{**kwargs, "rasterize": False})
 
 
-def _retrieved(dataset, name, source=RETRIEVED):
+def _retrieved_source(name):
+    # Where test data with the given name were supposedly retrieved from.
+    return RetrievedSource("lens2", "monthly", {"years": [2020], "scenarios": [name]})
+
+
+def _retrieved(dataset, name, source=None):
     # Retrieved files, which open as the given dataset.
-    files = RetrievedData([], name, source)
+    files = RetrievedData([], name, source or _retrieved_source(name))
     files.open_dataset = lambda: dataset
     return files
+
+
+def _refuse_to_compute(*_args, **_kwargs):
+    # A Dask scheduler for operations that should not compute anything.
+    raise AssertionError("Data were computed")
 
 
 def _ignore(_error):
@@ -866,6 +876,27 @@ class TestController:
             assert controller._ds_clim is second
             assert controller.clim_data_status == "Data loaded: second"
             assert closed == ["first", "example"]  # the local data stay available
+
+            # Data opened again keep their option, even if its name could now be shorter,
+            # while the option removed is free for other data.
+            controller.clim_data_option = "Local: local.nc"
+            controller.param.trigger("clim_data_remove_initiator")
+            controller._load_local_climate(
+                lambda: (tracked("local elsewhere again"), elsewhere),
+                "local.nc",
+                _ignore,
+            )
+            assert closed == ["first", "example", "local", "local elsewhere"]
+            assert selector.objects[-2:] == [
+                "Retrieved: first (2)",
+                "Local: local.nc (2)",
+            ]
+            assert controller.clim_data_option == "Local: local.nc (2)"
+            assert controller.clim_data_status == "Data loaded: local.nc (2)"
+            controller._load_local_climate(
+                lambda: (tracked("local again"), LOCAL), "local.nc", _ignore
+            )
+            assert controller.clim_data_option == "Local: local.nc"
         finally:
             controller.close()
         assert sorted(closed) == [
@@ -874,9 +905,79 @@ class TestController:
             "first again",
             "first, other",
             "local",
+            "local again",
             "local elsewhere",
+            "local elsewhere again",
             "second",
         ]
+
+    def test_climate_summary(self, tmp_path):
+        """
+        Test that data loaded are summarized, with a warning if models cannot use them.
+
+        The coordinates of a point are read as its files are opened, and showing the
+        summary computes nothing. It is hidden once the option selected is not in use.
+        """
+        path = tmp_path / "point.nc"
+        ds = generate_dataset(data_var="temperature", frequency="monthly")
+        point = ds.sel(lat=[90], lon=[0], method="nearest").rename(temperature="tas")
+        point = point.stack(location=["lat", "lon"], create_index=False)
+        point.assign_coords(location=["Pole"]).to_netcdf(path)
+        controller = app_controller.Controller(enable_local_files=True)
+        shown = controller.data_controls[0][-1]
+        try:
+            assert not shown.visible
+            controller._load_local_climate(
+                lambda: (app_local_files.open_netcdf([path]), LOCAL), "point", _ignore
+            )
+            opened = controller._ds_clim
+            assert opened.lat.chunks is None and opened.tas.chunks is not None
+            controller.clim_data_option = "Example dataset"
+            assert not shown.visible
+            controller.clim_data_option = "Local: point"
+            with dask.config.set(scheduler=_refuse_to_compute):
+                controller.param.trigger("clim_data_load_initiator")
+            assert shown.visible
+            warning, summary = shown
+            assert warning.value.startswith("These data have no variable named temp")
+            assert "<dd>Pole (90.00° N, 0.00° E)</dd>" in summary.object
+            controller._load_local_climate(lambda: (ds, LOCAL), "other", _ignore)
+            assert warning.value == "" and "grid" in summary.object
+        finally:
+            controller.close()
+
+    def test_climate_summary_failure(self):
+        """Test that data that cannot be summarized leave the data in use as they are."""
+        closed = []
+        current, refused = (
+            generate_dataset(data_var="temperature", frequency="monthly")
+            for _ in range(2)
+        )
+        current.set_close(lambda: closed.append("current"))
+        refused.set_close(lambda: closed.append("refused"))
+        controller = app_controller.Controller(enable_local_files=True)
+        plots = controller.clim_plot_controller
+        try:
+            controller._load_local_climate(lambda: (current, LOCAL), "current", _ignore)
+            summary = controller.clim_data_summary
+            with (
+                patch.object(
+                    app_controller, "summarize_climate", side_effect=OSError("lost")
+                ),
+                pytest.raises(OSError, match="lost"),
+            ):
+                controller._load_local_climate(
+                    lambda: (refused, LOCAL), "refused", _ignore
+                )
+            assert closed == ["refused"]
+            assert controller._ds_clim is current and plots._ds_base is current
+            assert _plotting_label(plots) == "Plotting: current"
+            assert controller.clim_data_loaded
+            assert controller.clim_data_status == "Data loaded: current"
+            assert controller.clim_data_summary == summary
+            assert list(controller._own_climate) == ["Local: current"]
+        finally:
+            controller.close()
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     def test_use_yearly_download(self, mock_get_example_model):
@@ -1005,12 +1106,14 @@ class TestController:
         assert controller.clim_data_option == "Retrieved: subset"
         assert controller.param.clim_example_name.precedence == -1
         assert controller.param.clim_example_doc.precedence == -1
+        assert controller.param.clim_data_remove_initiator.precedence == 1
         # Change back to example dataset
         controller.clim_data_option = "Example dataset"
         assert controller.clim_example_name == "data3"
         assert controller.clim_example_doc == ""
         assert controller.param.clim_example_name.precedence == 1
         assert controller.param.clim_example_doc.precedence == 1
+        assert controller.param.clim_data_remove_initiator.precedence == -1
         controller.close()
 
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
@@ -1312,8 +1415,9 @@ def _retrieved_files(name):
     directory = tempfile.TemporaryDirectory()
     path = pathlib.Path(directory.name) / "lens2_monthly_2020.nc"
     dataset = generate_dataset(data_var="temperature", frequency="monthly")
+    dataset["temperature"] = dataset["temperature"].expand_dims(scenario=[name])
     dataset.isel(lat=[0], lon=[0]).to_netcdf(path)
-    return RetrievedData([path], name, RETRIEVED, directory=directory)
+    return RetrievedData([path], name, _retrieved_source(name), directory=directory)
 
 
 @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
@@ -1426,6 +1530,146 @@ def test_local_files_root(_, tmp_path):
     finally:
         controller.close()
     files.retire()
+
+
+@patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+def test_unreadable_coordinates_release_files(_, tmp_path):
+    """
+    Test that retrieved files are released if their coordinates cannot be read.
+
+    This applies when the files are first opened, and when they are opened again after
+    an export.
+    """
+    controller = app_controller.Controller(
+        enable_climate_download=True, enable_local_files=True
+    )
+    first, exported = _retrieved_files("first"), _retrieved_files("exported")
+    load = xr.DataArray.load
+
+    def fail_for_latitude(array):
+        # Fail once the files are open, whose time bounds are read as they are opened.
+        if array.name == "lat":
+            raise OSError("lost")
+        return load(array)
+
+    failure = patch.object(xr.DataArray, "load", new=fail_for_latitude)
+    try:
+        with failure, pytest.raises(OSError, match="lost"):
+            controller._use_retrieved_climate(first, _ignore)
+        assert first._users == 0 and controller._own_climate == {}
+        first.retire()
+        assert not first.paths[0].exists()
+
+        controller._use_retrieved_climate(exported, _ignore)
+        assert exported._users == 1
+        with failure, pytest.raises(OSError, match="lost"):
+            controller._export_retrieved(exported, tmp_path, _ignore)
+        assert exported._users == 0
+    finally:
+        controller.close()
+
+
+@patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+def test_remove_clim_data(mock_get_example_model, tmp_path):
+    """
+    Test the _remove_clim_data method of the Controller class.
+
+    Removing data in use clears their plots and model output, while removing other data
+    leaves the plots shown. Temporary files are deleted, and files in a folder are kept.
+    """
+    mock_get_example_model.return_value = epimod.SuitabilityModel(
+        temperature_range=(-5, 55)
+    )
+    controller = app_controller.Controller(
+        enable_climate_download=True, enable_local_files=True
+    )
+    selector = controller.param.clim_data_option
+    dialog = controller.climate_download
+    plots, epi_plots = controller.clim_plot_controller, controller.epi_plot_controller
+    in_use, saved, offered = (_retrieved_files(name) for name in ("1", "2", "3"))
+    saved.export(tmp_path)
+    dialog._result = offered
+    dialog._actions.visible = True
+    try:
+        # Only the session's own data can be removed.
+        controller.param.trigger("clim_data_remove_initiator")
+        assert controller.clim_data_status == "Data not loaded"
+
+        for files in (offered, saved, in_use):
+            controller._use_retrieved_climate(files, _ignore)
+        # The dialog retires each result once another selection is retrieved.
+        in_use.retire()
+        datasets = {
+            name: controller._own_climate[f"Retrieved: {name}"].dataset
+            for name in ("1", "2", "3")
+        }
+        controller.epi_output_choice = "Suitability values"
+        controller.param.trigger("epi_model_run_initiator")
+        plots.param.trigger("plot_initiator")
+        epi_plots.param.trigger("plot_initiator")
+        assert plots.plot_generated and epi_plots.plot_generated
+        epi_path = controller._ds_epi_path
+        assert epi_path.exists()
+        assert controller.notebook_download.button.visible
+
+        # Data not in use, saved in a folder: the plots and files are kept.
+        controller.clim_data_option = "Retrieved: 2"
+        controller._task.busy = True
+        controller.param.trigger("clim_data_remove_initiator")
+        assert "Retrieved: 2" in controller._own_climate
+        controller._task.busy = False
+        controller.param.trigger("clim_data_remove_initiator")
+        assert controller.clim_data_status == "Data removed: 2"
+        assert controller.clim_data_option == "Example dataset"
+        assert selector.objects == ["Example dataset", "Retrieved: 3", "Retrieved: 1"]
+        assert selector.precedence == 1
+        assert datasets["2"]._close is None and saved.paths[0].exists()
+        assert controller._ds_clim is datasets["1"]
+        assert plots.view.objects and epi_plots.view.objects and epi_path.exists()
+        assert dialog._result is offered and dialog._actions.visible
+
+        # Data in use: the plots, model output and temporary files are removed.
+        controller.clim_data_option = "Retrieved: 1"
+        controller.param.trigger("clim_data_load_initiator")
+        controller.param.trigger("epi_model_run_initiator")
+        plots.param.trigger("plot_initiator")
+        epi_path = controller._ds_epi_path
+        assert controller.epi_model_ran and epi_path.exists()
+        assert in_use.paths[0].exists()
+        controller.param.trigger("clim_data_remove_initiator")
+        assert controller.clim_data_status == "Data removed: 1"
+        assert not controller.clim_data_loaded and not controller.epi_model_ran
+        assert controller._ds_clim is None and controller._ds_epi is None
+        for plot_controller in (plots, epi_plots):
+            assert plot_controller._ds_base is None
+            assert not plot_controller.view.objects
+            assert not plot_controller.controls.objects
+        assert datasets["1"]._close is None
+        assert not epi_path.exists() and not in_use.paths[0].exists()
+        assert controller.notebook_download.download.visible
+        notebook = json.loads(controller._notebook_file().read())
+        assert "lens2" not in json.dumps(notebook)
+        controller.param.trigger("epi_model_run_initiator")
+        assert controller.epi_model_status == "Need to load climate data"
+
+        # The last of the session's own data, which the dialog still offers.
+        controller.clim_data_option = "Retrieved: 3"
+        controller.param.trigger("clim_data_remove_initiator")
+        assert controller._own_climate == {}
+        assert selector.objects == ["Example dataset"] and selector.precedence == -1
+        assert datasets["3"]._close is None and not offered.paths[0].exists()
+        assert dialog._result is None and not dialog._actions.visible
+
+        # Local files are closed.
+        closed = []
+        local = generate_dataset(data_var="temperature", frequency="monthly")
+        local.set_close(lambda: closed.append("local"))
+        controller._load_local_climate(lambda: (local, LOCAL), "local.nc", _ignore)
+        controller.param.trigger("clim_data_remove_initiator")
+        assert controller.clim_data_status == "Data removed: local.nc"
+        assert closed == ["local"] and controller._ds_clim is None
+    finally:
+        controller.close()
 
 
 def test_export_retrieved_in_server(server_document, tmp_path):

@@ -25,10 +25,10 @@ Without ``enable_local_files`` (or with ``--no-local-files`` on the command line
 below), retrieval is limited to 2 GB per retrieval, 5 GB per session, 2 retrievals at
 once (by all users of the app) and 30 minutes per retrieval, so that it can be offered
 in an app served to others. Data that a session retrieved earlier count towards its
-limit until they are no longer used. Sizes are estimated first and checked again once
-the data are saved, as ISIMIP and GLENS only give the size of compressed files. A
-retrieval that is out of time stops when its current step (e.g. a request to the server)
-ends, so it can run slightly over. With ``enable_local_files``, there are no such
+limit until they are removed from the session (see **Remove dataset** below). Sizes are
+estimated first and checked again once the data are saved, as ISIMIP and GLENS only give
+the size of compressed files. A retrieval that is out of time stops when its current
+step (e.g. a request to the server) ends, so it can run slightly over. With ``enable_local_files``, there are no such
 limits, and app users can download any amount of data to the computer. The app then logs
 a warning if another ``address`` is passed.
 
@@ -124,8 +124,19 @@ file with a time series for one place: a column of dates named ``date`` or ``tim
 2001-02-28), a ``temperature`` column in °C and, optionally, a ``precipitation``
 column in mm/day.
 The app reads the files where they are and does not copy or change them. Retrieved and
-local data stay available under **Climate data option** for the rest of the session.
-The hosted app offers the example datasets.
+local data stay available under **Climate data option** until you remove them or the
+session ends. The hosted app offers the example datasets.
+
+Once data are loaded, the app summarizes them under **Climate data**, so that you can
+check them before running a model: the variables and their units, the period and temporal
+resolution, the area (for a point, the coordinates of the grid cell in the data), and
+the scenarios, models and realizations. It warns you if there is no ``temperature``
+variable, or if temperature or precipitation are in other units than °C and mm/day.
+
+To remove retrieved or local data from the session, select them under **Climate data
+option**, then **Remove dataset**. If the data are in use, their plots and model output
+are cleared too. Retrieved data in the temporary folder are deleted, which frees disk
+space, while your own files, and data saved or exported to a folder, are kept.
 
 In **Plot settings**, tick the scenarios, models and realizations to plot (drag over
 the boxes to tick or clear several at once). Several of them can be shown together, in
@@ -145,7 +156,14 @@ maps (by default a range that leaves out Antarctica on the climate data tab, and
 full range on the suitability tab), ocean and lake masks, or the axis range. **Download
 plot data** saves the data passed to the plotting function, as a CSV table or (for
 maps) a NetCDF file; while the file is made, the button shows that it is busy and
-ignores further clicks.
+ignores further clicks. For variance decompositions, and time series with uncertainty
+bands, **Download uncertainty results** saves the uncertainty by source shown in the
+plot as a CSV table. For a time series, the table gives the limits of the bands, for
+each group plotted separately, as calculated by
+:meth:`~climepi.ClimEpiDatasetAccessor.uncertainty_interval_decomposition`. For a
+variance decomposition, it gives the variance from each source and its fraction of the
+total, as calculated by
+:meth:`~climepi.ClimEpiDatasetAccessor.variance_decomposition`.
 
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can

@@ -52,6 +52,7 @@ def test_example_label():
         ("Loading data...", "info"),
         ("Data loaded: ISIMIP cities, 2030–2100 (daily)", "success"),
         ("Data loaded: error_analysis.nc", "success"),
+        ("Data removed: error_analysis.nc", "success"),
         ("Data load failed: missing file", "danger"),
         ("Need to load climate data", "danger"),
         ("Model has not been run", "neutral"),
@@ -410,6 +411,20 @@ def test_checklist_options():
     checklist.options = {"SSP3": "ssp3"}
     assert checklist.value == []
     assert not checklist._toggle.visible  # nothing to choose between
+
+
+@pytest.mark.parametrize(
+    "items,expected",
+    [
+        (["a"], "a"),
+        (["a", "b"], "a and b"),
+        (["a", "b", "c", "d", "e"], "a, b, c, d and e"),
+        (["a", "b", "c", "d", "e", "f", "g"], "a, b, c, d, e and 2 more"),
+    ],
+)
+def test_listed(items, expected):
+    """Test listing the first few of several items."""
+    assert app_components.listed(items) == expected
 
 
 @pytest.mark.parametrize(

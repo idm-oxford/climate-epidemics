@@ -713,8 +713,8 @@ def test_session_limit(limited_dialog, monkeypatch, run_async):
     assert dialog._status.value == (
         "This selection needs about 0 MB, and the data already retrieved in this "
         "session take up 0 MB. Together they are over this app's limit of 0 MB per "
-        "session. Choose a smaller selection, or reload the page to start a new "
-        "session."
+        "session. Choose a smaller selection, or remove datasets from the session "
+        "first."
     )
     assert dialog._status.tone == "warning"
     dataset.close()

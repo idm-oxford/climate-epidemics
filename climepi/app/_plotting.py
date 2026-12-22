@@ -5,12 +5,14 @@ import html
 import io
 import itertools
 import re
+from collections.abc import Callable
 from datetime import timedelta
 from functools import partial
 from threading import Lock
 from typing import Any, NamedTuple, cast
 
 import numpy as np
+import pandas as pd
 import panel as pn
 import param
 import xarray as xr
@@ -356,6 +358,58 @@ class _Plotter:
         bounds = [name for name in data.data_vars if "bnds" in data[name].dims]
         return data.drop_vars(bounds).to_dataframe().to_csv().encode()
 
+    @property
+    def decomposes_uncertainty(self) -> bool:
+        """Whether the plot shows uncertainty by source, computed from its data."""
+        if self.plot_type == "map" or self._ds.sizes.get("time", 0) == 1:
+            return False
+        return bool(self._pooled) or self._method != "direct"
+
+    @property
+    def uncertainty_file_name(self) -> str:
+        """Return a file name for the uncertainty results plotted."""
+        if self.plot_type == "variance decomposition":
+            return "climepi_variance_decomposition.csv"
+        return "climepi_uncertainty_intervals.csv"
+
+    def uncertainty_file(self) -> bytes:
+        """
+        Return the uncertainty by source shown in the plot, as a CSV table.
+
+        The table has the limits of uncertainty intervals, or the variance from each
+        source and its fraction of the total, for each group plotted separately.
+        """
+        tables = [
+            self._uncertainty_results(self._ds.sel(group))
+            # Name the group, which the results leave out.
+            .expand_dims({dim: [value] for dim, value in group.items()})
+            .to_dataframe()
+            for group in self._groups()
+        ]
+        return pd.concat(tables).to_csv().encode()
+
+    def _uncertainty_results(self, ds: xr.Dataset) -> xr.Dataset:
+        # The uncertainty by source in a group's data, with a variable for each level
+        # of the intervals, or for each source's variance and fraction of the total.
+        data_var = self._settings["data_var"]
+        if self.plot_type == "time series":
+            intervals = ds.climepi.uncertainty_interval_decomposition(
+                data_var,
+                internal_variability_method=self._method,
+                **self._uncertainty_level(),
+            )
+            return intervals[data_var].to_dataset(dim="level")
+        results = {}
+        for name, fraction in (("variance", False), ("fraction", True)):
+            decomposition = ds.climepi.variance_decomposition(
+                data_var, fraction=fraction, internal_variability_method=self._method
+            )[data_var]
+            for source in decomposition.source.values:
+                results[f"{source}_{name}"] = decomposition.sel(
+                    source=source, drop=True
+                )
+        return xr.Dataset(results)
+
     def render(self, display: dict[str, Any]) -> _PlotOutput:
         """Draw the prepared data with the given display options."""
         recipe = {
@@ -617,7 +671,7 @@ class _Plotter:
         # A few separate groups are told apart by line style or color, and many are
         # drawn alike (or in repeating colors), without a legend entry each.
         few = len(groups) <= len(looks)
-        if not self._pooled and self._method == "direct":
+        if not self.decomposes_uncertainty:
             if not self._separate:
                 plot = Call("climepi.plot_time_series", display_kwargs=_TIME_AXIS)
                 return PlotRecipe([[plot]], post=post)
@@ -856,7 +910,7 @@ class _Plotter:
                 "Variance decomposition needs at least two timestamps. "
                 "Choose a finer resolution or plot a time series."
             )
-        if not self._pooled and self._method == "direct":
+        if not self.decomposes_uncertainty:
             raise ValueError(
                 "Nothing varies in this selection. Select several realizations, "
                 "models or scenarios, or yearly data with more than "
@@ -880,11 +934,10 @@ class _Plotter:
         return PlotRecipe(layers, combine="+", post=post)
 
 
-async def _plot_data_file(plotter: _Plotter) -> tuple[str, io.BytesIO]:
-    # Save the data of a plot in a file for a download, on a worker thread so that the
-    # session's other callbacks run meanwhile, and name the file.
-    data = await asyncio.to_thread(plotter.data_file)
-    return plotter.data_file_name, io.BytesIO(data)
+async def _plot_file(name: str, make: Callable[[], bytes]) -> tuple[str, io.BytesIO]:
+    # Make a file for a download, on a worker thread so that the session's other
+    # callbacks run meanwhile, and name the file.
+    return name, io.BytesIO(await asyncio.to_thread(make))
 
 
 class _PlotController(param.Parameterized):
@@ -977,15 +1030,19 @@ class _PlotController(param.Parameterized):
             margin=(6, 0),
             sizing_mode="stretch_width",
         )
-        # The data of the plot shown, as in the notebook, for use elsewhere. Each plot
-        # shown sets the function making the file of its data.
-        self.data_download = LargeFileDownload(
-            label="Download plot data",
-            icon="download",
-            color="primary",
-            variant="outline",
-            visible=False,
-            margin=(12, 0, 0, 0),
+        # The data of the plot shown, as in the notebook, and the uncertainty by source
+        # computed from them, for use elsewhere. Each plot shown sets the functions
+        # making the files.
+        self.data_download, self.uncertainty_download = (
+            LargeFileDownload(
+                label=label,
+                icon="download",
+                color="primary",
+                variant="outline",
+                visible=False,
+                margin=(12, 0, 0, 0),
+            )
+            for label in ("Download plot data", "Download uncertainty results")
         )
         self.display_controls = pn.Card(
             pn.Column(
@@ -1035,11 +1092,6 @@ class _PlotController(param.Parameterized):
         self._ds_base: xr.Dataset | None = None
         self._scope_dict_base: dict[str, Any] | None = None
         self.initialize(ds_in)
-
-    @property
-    def scope(self) -> dict[str, Any] | None:
-        """Return the temporal, spatial and ensemble scope of the data, if any."""
-        return self._scope_dict_base
 
     @param.depends()
     def initialize(self, ds_in: xr.Dataset | None = None, name: str = "") -> None:
@@ -1301,7 +1353,14 @@ class _PlotController(param.Parameterized):
         self.view.objects = [output.view]
         self._plotter = plotter
         # A download started as the plot is replaced still gets the data of this plot.
-        self.data_download.make_file = partial(_plot_data_file, plotter)
+        self.data_download.make_file = partial(
+            _plot_file, plotter.data_file_name, plotter.data_file
+        )
+        self.uncertainty_download.make_file = (
+            partial(_plot_file, plotter.uncertainty_file_name, plotter.uncertainty_file)
+            if plotter.decomposes_uncertainty
+            else None
+        )
         self.plot_record = output.record
         self.display_status = ""
         self._update_display_precedence()
@@ -1312,6 +1371,7 @@ class _PlotController(param.Parameterized):
         self.view.clear()
         self._plotter = None
         self.data_download.make_file = None
+        self.uncertainty_download.make_file = None
         self.plot_record = None
         self._update_display_precedence()
 
@@ -1373,7 +1433,8 @@ class _PlotController(param.Parameterized):
         )
         self.param.group_colors.precedence = 1 if groups else -1
         self.display_controls.visible = shown in ("map", "time series")
-        self.data_download.visible = shown is not None
+        for download in (self.data_download, self.uncertainty_download):
+            download.visible = download.make_file is not None
 
     @param.depends("plot_type", watch=True)
     def _update_variable_param_choices(self) -> None:

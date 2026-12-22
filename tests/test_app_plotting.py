@@ -1,5 +1,7 @@
 """Unit tests for the _plotting module of the app subpackage."""
 
+import io
+import itertools
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -112,6 +114,18 @@ def _yearly(extra_dims=None):
     later = first.assign_coords(time=first.time + timedelta(days=3 * 365))
     later["time_bnds"] = first.time_bnds + timedelta(days=3 * 365)
     return xr.concat([first, later], dim="time", data_vars="minimal")
+
+
+def _cities(extra_dims):
+    # Six years of yearly data for two places, with names for the ensemble's values.
+    ds = _yearly(extra_dims)
+    places = [ds.climepi.sel_geo(name) for name in ("SCG", "Lords")]
+    ds = xr.concat(
+        places, "location", data_vars="minimal", coords="different", compat="equals"
+    )
+    return ds.assign_coords(
+        {dim: [f"{dim}{index}" for index in range(ds.sizes[dim])] for dim in extra_dims}
+    )
 
 
 def _monthly(extra_dims=None):
@@ -881,6 +895,80 @@ class TestPlotter:
                 temporal_scope="monthly",
             )
 
+    @pytest.mark.parametrize("location", ["all", "SCG"])
+    @pytest.mark.parametrize(
+        "separate,level", [((), 90), (("scenario",), 80), (("scenario", "model"), 90)]
+    )
+    def test_uncertainty_intervals_file(self, location, separate, level):
+        """
+        Test saving the uncertainty intervals plotted, for each group and place.
+
+        The intervals are those that climepi gives for each group on its own.
+        """
+        ds = _cities({"scenario": 2, "model": 2, "realization": 3})
+        plotter, _ = _plot(
+            ds,
+            location_selection=location,
+            uncertainty_level=level,
+            **{f"{dim}_mode": SEPARATE for dim in separate},
+        )
+        assert plotter.decomposes_uncertainty
+        assert plotter.uncertainty_file_name == "climepi_uncertainty_intervals.csv"
+        table = pd.read_csv(io.BytesIO(plotter.uncertainty_file()))
+        assert list(table.columns[: len(separate)]) == list(separate)
+        places = ["SCG", "Lords"] if location == "all" else [location]
+        values = [ds[dim].values.tolist() for dim in separate]
+        assert len(table) == 6 * len(places) * 2 ** len(separate)
+        for *group, place in itertools.product(*values, places):
+            selection = dict(zip(separate, group, strict=True), location=place)
+            rows = table[(table[list(selection)] == pd.Series(selection)).all(axis=1)]
+            expected = ds.sel(selection).climepi.uncertainty_interval_decomposition(
+                "temperature", uncertainty_level=level
+            )
+            for name in expected.level.values:
+                npt.assert_allclose(rows[name], expected.temperature.sel(level=name))
+            npt.assert_allclose(rows["lat"], ds.lat.sel(location=place))
+            assert rows["time"].tolist() == [str(time) for time in ds.time.values]
+
+    @pytest.mark.parametrize("location", ["all", "SCG"])
+    def test_variance_decomposition_file(self, location):
+        """Test saving the variance decomposition plotted, for each place."""
+        ds = _cities({"scenario": 2, "realization": 3})
+        plotter, _ = _plot(
+            ds, location_selection=location, plot_type="variance decomposition"
+        )
+        assert plotter.decomposes_uncertainty
+        assert plotter.uncertainty_file_name == "climepi_variance_decomposition.csv"
+        table = pd.read_csv(io.BytesIO(plotter.uncertainty_file()))
+        places = ["SCG", "Lords"] if location == "all" else [location]
+        assert len(table) == 6 * len(places)
+        for place in places:
+            rows = table[table["location"] == place]
+            for name, fraction in (("variance", False), ("fraction", True)):
+                expected = ds.sel(location=place).climepi.variance_decomposition(
+                    "temperature", fraction=fraction
+                )
+                for source in ("internal", "model", "scenario"):
+                    npt.assert_allclose(
+                        rows[f"{source}_{name}"],
+                        expected.temperature.sel(source=source),
+                    )
+
+    def test_uncertainty_file_from_trend(self):
+        """Test saving intervals estimated from a trend, as in the plot."""
+        ds = _yearly().climepi.sel_geo("SCG")
+        plotter, _ = _plot(ds)
+        assert plotter.decomposes_uncertainty
+        table = pd.read_csv(io.BytesIO(plotter.uncertainty_file()))
+        expected = ds.climepi.uncertainty_interval_decomposition(
+            "temperature", internal_variability_method="polyfit"
+        )
+        npt.assert_allclose(
+            table["internal_upper"], expected.temperature.sel(level="internal_upper")
+        )
+        plotter, _ = _plot(ds, fit_trend=False)
+        assert not plotter.decomposes_uncertainty
+
     @pytest.mark.parametrize(
         "display,temporal_scope,expected",
         [
@@ -1388,13 +1476,21 @@ class TestPlotController:
         ds = _yearly({"realization": 2}).climepi.sel_geo("SCG")
         plot_controller = app_plotting._PlotController(ds)
         assert not plot_controller.data_download.visible
+        assert not plot_controller.uncertainty_download.visible
         plot_controller.param.trigger("plot_initiator")
         download = plot_controller.data_download
         assert download.visible
+        # The uncertainty by source is offered too, if the plot shows it.
+        uncertainty = plot_controller.uncertainty_download
+        assert uncertainty.visible
+        file = run_async(uncertainty.callback())
+        assert uncertainty.filename == "climepi_uncertainty_intervals.csv"
+        assert "internal_upper" in pd.read_csv(file)
         data = plot_controller._plotter._ds
         make_file = download.make_file
         plot_controller._clear_view()  # as when the plot is generated again
         assert download.make_file is None and download.callback is None
+        assert uncertainty.make_file is None and not uncertainty.visible
         name, file = run_async(make_file())
         assert name == "climepi_plot_data.csv"
         table = pd.read_csv(file, index_col=["realization", "time"])
@@ -1407,6 +1503,7 @@ class TestPlotController:
         plot_controller.initialize(generate_dataset())
         assert not download.visible
         plot_controller.param.trigger("plot_initiator")
+        assert not uncertainty.visible
         file = run_async(download.callback())
         assert download.filename == "climepi_plot_data.nc"
         assert not download.loading

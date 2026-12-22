@@ -548,7 +548,7 @@ def _check_limits(size: RetrievalSize, limits: RetrievalLimits, kept: int) -> No
             f"This selection needs about {_size_text(largest)}, and the data already "
             f"retrieved in this session take up {_size_text(kept)}. Together they are "
             f"over this app's limit of {_size_text(limits.session_size)} per session. "
-            "Choose a smaller selection, or reload the page to start a new session."
+            "Choose a smaller selection, or remove datasets from the session first."
         )
 
 
@@ -1179,6 +1179,21 @@ class ClimateDownload:
         # Lock or unlock the selection, and the buttons acting on it.
         for widget in (*self._inputs, self._prepare, self._use):
             widget.disabled = locked
+
+    def discard(self, files: RetrievedData) -> None:
+        """
+        Stop offering retrieved data that have been removed from the app.
+
+        Files in a temporary folder are removed once the datasets using them are closed.
+
+        Parameters
+        ----------
+        files : RetrievedData
+            The files of the data removed.
+        """
+        # Files other than those offered have already been retired.
+        if files is self._result:
+            self._clear_result()
 
     def close(self) -> None:
         """Stop any retrieval, and release the session's files once unused."""
