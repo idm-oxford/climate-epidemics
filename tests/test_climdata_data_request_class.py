@@ -24,7 +24,11 @@ import xarray.testing as xrt
 
 import climepi  # noqa
 from climepi.climdata import _utils as climdata_utils
-from climepi.climdata._data_request_class import CACHE_DIR, ClimateDataRequest
+from climepi.climdata._data_request_class import (
+    CACHE_DIR,
+    ClimateDataRequest,
+    RetrievalSize,
+)
 from climepi.testing.fixtures import generate_dataset
 
 
@@ -245,6 +249,7 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
     request._open_local_data = MagicMock(side_effect=_open_local_data_side_effect)
     request._find_remote_data = MagicMock(side_effect=_find_remote_data_side_effect)
     request._subset_remote_data = MagicMock(side_effect=_subset_remote_data_side_effect)
+    request._get_download_size = MagicMock(return_value=8)
     request._download_remote_data = MagicMock()
     request._open_temp_data = MagicMock(side_effect=_open_temp_data_side_effect)
     request._process_data = MagicMock(side_effect=_process_data_side_effect)
@@ -320,6 +325,7 @@ def test_steps_not_repeated(tmp_path):
         request.remote_open_possible = remote_open_possible
         for step in (
             "_find_remote_data",
+            "_get_download_size",
             "_download_remote_data",
             "_open_temp_data",
             "_process_data",
@@ -342,6 +348,61 @@ def test_steps_not_repeated(tmp_path):
         # Remote data are opened again to repeat the subsetting that failed.
         assert request._find_remote_data.call_count == 1 + remote_open_possible
         assert request._process_data.call_count == 2 - remote_open_possible
+
+
+def test_estimate_size(tmp_path, capsys):
+    """
+    Test the estimate_size method of the ClimateDataRequest class.
+
+    For data opened remotely, the sizes of the subset and of the processed data should
+    be given, without computing the data. For data to download, the size of the saved
+    data is unknown. Finding the data is not repeated to estimate the size again or to
+    save the data.
+    """
+
+    def _compute(*_args):
+        raise AssertionError("The data should not be computed.")
+
+    ds = generate_dataset(
+        extra_dims={"scenario": ["overcast"], "model": ["length"], "realization": [1]}
+    )
+    subset = {
+        "years": [2015],
+        "scenarios": ["overcast"],
+        "models": ["length"],
+        "realizations": [1],
+    }
+    request = ClimateDataRequest(subset=subset, save_dir=tmp_path)
+    request.remote_open_possible = True
+    lazy = ds.chunk().map_blocks(_compute, template=ds.chunk())
+    request._find_remote_data = MagicMock(
+        side_effect=lambda: setattr(request, "_ds", lazy)
+    )
+    request._subset_remote_data = MagicMock()
+    request._process_data = MagicMock(
+        side_effect=lambda: setattr(request, "_ds", request._ds.isel(time=[0]))
+    )
+    request._save_processed_data = MagicMock()
+    size = request.estimate_size()
+    assert size == RetrievalSize(download=ds.nbytes, saved=ds.isel(time=[0]).nbytes)
+    assert request.estimate_size() is size
+    request._save(replace=True)
+    request._find_remote_data.assert_called_once()
+    assert capsys.readouterr().out.splitlines()[:3] == [
+        "Finding data on the server...",
+        "Subsetting data...",
+        "Processing data...",
+    ]
+
+    request = ClimateDataRequest(subset=subset, save_dir=tmp_path)
+    request._find_remote_data = MagicMock()
+    request._subset_remote_data = MagicMock()
+    request._get_download_size = MagicMock(return_value=8)
+    assert request.estimate_size() == (8, None)
+    assert request.estimate_size() == (8, None)
+    request._find_remote_data.assert_called_once()
+    request._get_download_size.assert_called_once()
+    request._subset_remote_data.assert_not_called()
 
 
 @pytest.mark.parametrize("mode", ["remote", "save_remote", "download"])
@@ -367,6 +428,7 @@ def test_get_data_console(mode, tmp_path, capsys):
     for method in [
         "_find_remote_data",
         "_subset_remote_data",
+        "_get_download_size",
         "_open_temp_data",
         "_delete_temporary",
     ]:
@@ -672,6 +734,26 @@ def test_open_temp_data(mock_xr_open_mfdataset):
 
     assert request._ds_temp == mock_xr_open_mfdataset.return_value
     assert request._ds == mock_xr_open_mfdataset.return_value.copy.return_value
+
+
+def test_open_temp_data_chunks(tmp_path):
+    """
+    Test the _open_temp_data method of the ClimateDataRequest class with a file.
+
+    Each realization should be a separate chunk, with a single chunk for the file's
+    times, and the time bounds should be loaded.
+    """
+    ds = generate_dataset(extra_dims={"realization": [1, 2]})
+    ds.to_netcdf(tmp_path / "temporary.nc")
+    request = ClimateDataRequest()
+    request._temp_save_dir = tmp_path
+    request._temp_file_names = ["temporary.nc"]
+    request._open_temp_data()
+    xrt.assert_identical(request._ds, ds)
+    assert request._ds.chunks["realization"] == (1, 1)
+    assert request._ds.chunks["time"] == (ds.sizes["time"],)
+    assert isinstance(request._ds.time_bnds.data, np.ndarray)
+    request._ds_temp.close()
 
 
 @pytest.mark.parametrize(

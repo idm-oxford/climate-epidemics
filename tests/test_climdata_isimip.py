@@ -64,6 +64,7 @@ def test_init():
         ("_subset_check_interval", 15),
         ("_max_subset_wait_time", 20),
         ("_client_results", None),
+        ("_jobs", None),
     ):
         assert getattr(request, attr) == value, f"Attribute {attr} is not {value}."
     with pytest.raises(ValueError, match="subset_method must be 'remote' or 'local'"):
@@ -238,13 +239,71 @@ def test_subset_remote_data(mock_geocode, mock_session, subset, operations, stat
             request._subset_remote_data()
     else:
         request._subset_remote_data()
-        assert request._client_results == (
-            final_jobs if operations else catalog_results
-        )
+        assert request._client_results == catalog_results
+        assert request._jobs == (final_jobs if operations else None)
     assert [call.kwargs["json"] for call in session.post.call_args_list] == payloads
     assert all(call.args == (endpoint,) for call in session.post.call_args_list)
     if operations and status != "timeout":
         assert [call.args[0] for call in session.get.call_args_list] == job_urls
+
+
+@patch("requests.Session", autospec=True)
+@pytest.mark.parametrize(
+    ("subset", "subset_method", "fraction"),
+    [
+        ({"locations": ["Los Angeles", "Melbourne"]}, "remote", 2 / (720 * 360)),
+        ({"lon_range": (15, 25), "lat_range": (10, 60)}, "remote", 1 / 129.6),
+        ({"lon_range": (15, 25), "lat_range": (10, 60)}, "local", 1),
+        ({}, "remote", 1),
+        (None, "remote", None),
+    ],
+)
+def test_estimate_size(mock_session, subset, subset_method, fraction):
+    """
+    Test the estimate_size method of the ISIMIPDataRequest class.
+
+    The sizes of the global files should be scaled by the fraction of grid cells cut
+    out by the server, without requesting any subsetting or finding locations. The
+    estimate should not change once the data have been subsetted. The size is unknown if
+    that of any file is (tested where subset is None).
+    """
+    size = 10**9
+    session = mock_session.return_value.__enter__.return_value
+    results = [
+        {
+            "specifiers": {
+                "climate_scenario": "ssp126",
+                "climate_forcing": "mri-esm2-0",
+                "climate_variable": variable,
+                "start_year": 2015,
+                "end_year": 2020,
+            },
+            "size": size,
+        }
+        for variable in ("tas", "pr")
+    ]
+    if subset is None:
+        del results[1]["size"]
+    session.get.return_value.json.return_value = {"results": results, "next": None}
+    request = ISIMIPDataRequest(
+        subset={
+            "years": [2015],
+            "scenarios": ["ssp126"],
+            "models": ["mri-esm2-0"],
+            **(subset or {}),
+        },
+        subset_method=subset_method,
+        progress=MagicMock(),
+    )
+    with patch.object(ISIMIPDataRequest, "_subset_remote_data") as mock_subset:
+        result = request.estimate_size()
+        request._jobs = [{"file_url": "cutout.zip"}]
+        assert request.estimate_size() == result
+    expected = None if fraction is None else round(2 * size * fraction)
+    assert result == (expected, None)
+    mock_subset.assert_not_called()
+    session.post.assert_not_called()
+    session.get.assert_called_once()
 
 
 class Canceled(Exception):
@@ -300,7 +359,7 @@ def test_subset_remote_data_progress(mock_session, cancel):
         session.get.assert_not_called()
     else:
         request._subset_remote_data()
-        assert request._client_results == finished
+        assert request._jobs == finished
     expected = [
         "Waiting for the ISIMIP server to subset the data (0 of 3 jobs finished). "
         f"Check progress at:\n{job_urls[0]}\n{job_urls[1]}\n{job_urls[2]}",
@@ -365,7 +424,9 @@ def test_download_remote_data(mock_zipfile, mock_unlink, mock_create, data_subse
     request = ISIMIPDataRequest(progress=progress)
     request._temp_save_dir = temp_save_dir
     if data_subsetted:
-        request._client_results = [
+        # The finished jobs are downloaded rather than the files found.
+        request._client_results = [{"file_url": "global.nc"}]
+        request._jobs = [
             {"file_name": x, "file_url": base_url + x}
             for x in ["/batch_1.zip", "/batch_2.zip"]
         ]
@@ -675,7 +736,7 @@ def test_retrieval_subset_methods(
         remote.assert_not_called()
 
     def subset_remote_data(request):
-        request._client_results = [{"file_url": str(cutout_archive)}]
+        request._jobs = [{"file_url": str(cutout_archive)}]
 
     monkeypatch.setattr(ISIMIPDataRequest, "_subset_remote_data", subset_remote_data)
     with climepi.climdata.get_climate_data(

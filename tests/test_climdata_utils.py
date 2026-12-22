@@ -25,6 +25,8 @@ from climepi.climdata._utils import (
     _fetch_with_progress,
     _PoochProgress,
     _ReportError,
+    _request_session,
+    _total_size,
 )
 
 
@@ -409,3 +411,17 @@ def test_fetch_with_progress_exception(mock_get, error, tmp_path):
     assert exc_info.value is error
     mock_get.assert_called_once()
     assert not any(tmp_path.iterdir())
+
+
+def test_request_session():
+    """Test that the _request_session function retries failed connections."""
+    with _request_session() as session:
+        retries = session.get_adapter("https://data.isimip.org/").max_retries
+    assert retries.total == 5
+    assert {"GET", "HEAD", "POST"} <= set(retries.allowed_methods)
+
+
+@pytest.mark.parametrize("sizes,total", [([], 0), ([1, 2], 3), ([1, None], None)])
+def test_total_size(sizes, total):
+    """Test the _total_size function, which gives None if any size is unknown."""
+    assert _total_size(sizes) == total

@@ -7,7 +7,7 @@ import tempfile
 import time
 import warnings
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 
 import numpy as np
@@ -54,6 +54,25 @@ class SubsetPartial(TypedDict, total=False):
     lats: list[float | None] | None
     lon_range: tuple[float, float] | None
     lat_range: tuple[float, float] | None
+
+
+class RetrievalSize(NamedTuple):
+    """
+    Estimated size of a retrieval of climate data.
+
+    Attributes
+    ----------
+    download : int or None
+        Size in bytes of the data to download, or None if it is unknown. Data in the
+        cloud (LENS2, ARISE-SAI and ERA5) are measured uncompressed and without the
+        rest of the stored chunks that they are read from.
+    saved : int or None
+        Size in bytes of the formatted data (in memory, and about the same once saved),
+        or None if it is unknown before downloading the data (GLENS and ISIMIP).
+    """
+
+    download: int | None
+    saved: int | None
 
 
 class ClimateDataRequest:
@@ -216,8 +235,10 @@ class ClimateDataRequest:
         # The steps of a retrieval already done, which are not repeated: the processed
         # dataset opened remotely, or (for data to download) finding and subsetting.
         self._ds_remote: xr.Dataset | None = None
+        self._remote_size: int | None = None
         self._found = False
         self._subsetted = False
+        self._size: RetrievalSize | None = None
         self._temp_save_dir: pathlib.Path | None = None
         self._temp_file_names: list[str] | None = None
         self._ds_temp: xr.Dataset | None = None
@@ -395,6 +416,35 @@ class ClimateDataRequest:
         assert self._ds is not None
         return self._ds
 
+    def estimate_size(self) -> RetrievalSize:
+        """
+        Estimate the size of the data to download, and of the data once saved.
+
+        The data are found on the server, but not downloaded (nor subsetted by the
+        ISIMIP server). A later retrieval does not find them again.
+
+        Returns
+        -------
+        RetrievalSize
+            Estimated sizes in bytes (named tuple with items `download` and `saved`,
+            which are None if unknown).
+        """
+        if self._size is None:
+            try:
+                self._size = self._get_size()
+            finally:
+                self._end_progress()
+        return self._size
+
+    def _get_size(self) -> RetrievalSize:
+        # Find the data, and get the size of the data to download and save.
+        if self.remote_open_possible:
+            self._open_remote_data()
+            assert self._ds_remote is not None
+            return RetrievalSize(self._remote_size, self._ds_remote.nbytes)
+        self._find_downloads()
+        return RetrievalSize(self._get_download_size(), None)
+
     def _open_remote_data(self) -> None:
         # Lazily open, subset and process the remote data, if this has not already been
         # done, and store the processed dataset in the _ds attribute.
@@ -403,6 +453,7 @@ class ClimateDataRequest:
             self._find_remote_data()
             self._report_progress("Subsetting data...")
             self._subset_remote_data()
+            self._remote_size = self._get_download_size()
             self._report_progress("Processing data...")
             self._process_data()
             self._ds_remote = self._ds
@@ -523,6 +574,14 @@ class ClimateDataRequest:
         # Method for subsetting the remotely held data to be implemented in subclasses.
         # The expected behavior depends on the data source.
         raise NotImplementedError
+
+    def _get_download_size(self) -> int | None:
+        # Method for getting the size in bytes of the data to download, or None if it is
+        # unknown. Gives the size of the remotely opened and subsetted dataset. Should
+        # be overridden in subclasses for data that cannot be opened remotely, for which
+        # it is called once the data have been found.
+        assert self._ds is not None
+        return self._ds.nbytes
 
     def _download_remote_data(self) -> None:
         # Method for downloading the remotely held data, to be implemented in subclasses

@@ -11,12 +11,21 @@ import numpy as np
 import pandas as pd
 import siphon.catalog
 import xarray as xr
-from requests import HTTPError
+from requests import HTTPError, RequestException
 
 from climepi._core import ClimEpiDatasetAccessor  # noqa
 from climepi._xcdat import BoundsAccessor, center_times  # noqa
-from climepi.climdata._data_request_class import ClimateDataRequest, SubsetPartial
-from climepi.climdata._utils import _get_data_version, _standardize_names_and_units
+from climepi.climdata._data_request_class import (
+    ClimateDataRequest,
+    RetrievalSize,
+    SubsetPartial,
+)
+from climepi.climdata._utils import (
+    _get_data_version,
+    _request_session,
+    _standardize_names_and_units,
+    _total_size,
+)
 
 
 class CESMDataRequest(ClimateDataRequest):
@@ -348,6 +357,13 @@ class GLENSDataRequest(CESMDataRequest):
         for request in self._scenario_requests:
             request._retrieve(replace)
 
+    def _get_size(self) -> RetrievalSize:
+        # Extends the parent method to add up the sizes of several scenarios.
+        if not self._scenario_requests:
+            return super()._get_size()
+        sizes = [request.estimate_size() for request in self._scenario_requests]
+        return RetrievalSize(_total_size(size.download for size in sizes), None)
+
     def _report_scenario_progress(
         self, scenario_label: str, message: str, fraction: float | None
     ) -> None:
@@ -423,6 +439,31 @@ class GLENSDataRequest(CESMDataRequest):
                 ]
             )
         self._urls = urls
+
+    def _get_download_size(self) -> int | None:
+        # Get the total size of the files from the headers that the server gives for
+        # them, without downloading them, or None if it does not give them all.
+        assert self._urls is not None
+        sizes: list[int | None] = []
+        with _request_session() as session:
+            for number, url in enumerate(self._urls):
+                self._report_progress(
+                    "Checking file sizes...", number / len(self._urls)
+                )
+                try:
+                    response = session.head(
+                        url,
+                        # Give the size of the file, not of a compressed response.
+                        headers={"Accept-Encoding": "identity"},
+                        allow_redirects=True,
+                        timeout=30,
+                    )
+                    response.raise_for_status()
+                except RequestException:
+                    return None
+                size = response.headers.get("Content-Length")
+                sizes.append(None if size is None else int(size))
+        return _total_size(sizes)
 
     def _subset_remote_data(self) -> None:
         pass

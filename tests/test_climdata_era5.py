@@ -132,6 +132,30 @@ def test_era5_cache(era5_archive, tmp_path, frequency, count):
     era5_archive.assert_not_called()
 
 
+def test_era5_estimate_size(era5_archive):
+    """
+    Test the estimate_size method of the ERA5DataRequest class.
+
+    The hourly data are downloaded, while the averages computed from them are saved.
+    """
+    request = ERA5DataRequest(
+        "monthly",
+        subset={
+            "years": [2020, 2022],
+            "locations": ["west"],
+            "lats": [51.7],
+            "lons": [-0.2],
+        },
+    )
+    download, saved = request.estimate_size()
+    # Hourly times and values of two variables, including the following midnight.
+    hours = (366 + 365) * 24 + 2
+    assert 3 * 8 * hours <= download < 3 * 8 * hours + 500
+    assert saved == request._ds.nbytes < 2000
+    assert request._ds.temperature.chunks is not None
+    era5_archive.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("kwargs", "match"),
     [

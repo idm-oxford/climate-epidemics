@@ -809,6 +809,60 @@ class TestGLENSDataRequest:
         request._save(replace=force_remake)
         assert saved == ([rcp85_path, sai_path] if force_remake else [sai_path])
 
+    @patch("requests.Session", autospec=True)
+    @pytest.mark.parametrize("missing", [None, "header", "file", "server"])
+    def test_estimate_size(self, mock_session, missing, monkeypatch, tmp_path):
+        """
+        Test the estimate_size method for several scenarios.
+
+        The sizes the server gives for the files of every scenario should be added up,
+        without downloading them. The size is unknown if that of any file is. The data
+        are not found again to save them.
+        """
+        found = []
+
+        def _find_remote_data(request):
+            [scenario] = request._subset["scenarios"]
+            found.append(scenario)
+            request._urls = [f"https://some.edu/{scenario}_{i}.nc" for i in range(2)]
+
+        def _head(url, **kwargs):
+            response = requests.Response()
+            response.status_code = 200
+            response.headers["Content-Length"] = "100"
+            if url == "https://some.edu/sai_1.nc":
+                if missing == "header":
+                    del response.headers["Content-Length"]
+                elif missing == "file":
+                    response.status_code = 404
+                elif missing == "server":
+                    raise requests.ConnectTimeout
+            return response
+
+        for name, method in [
+            ("_find_remote_data", _find_remote_data),
+            ("_download_remote_data", lambda request: None),
+            ("_open_temp_data", lambda request: None),
+            ("_process_data", lambda request: None),
+            ("_save_processed_data", lambda request: None),
+        ]:
+            monkeypatch.setattr(GLENSDataRequest, name, method)
+        session = mock_session.return_value.__enter__.return_value
+        session.head.side_effect = _head
+        progress = MagicMock()
+        request = GLENSDataRequest(
+            subset={"years": [2020], "realizations": [0]},
+            save_dir=tmp_path,
+            progress=progress,
+        )
+        assert request.estimate_size() == (400 if missing is None else None, None)
+        assert session.head.call_count == 4
+        progress.assert_called_with(
+            "Scenario sai (2 of 2): Checking file sizes...", 0.5
+        )
+        request._save(replace=True)
+        assert found == ["rcp85", "sai"]
+
     def test_find_remote_data_errors(self):
         """Test cases where _find_remote_data should raise an error."""
         with pytest.raises(

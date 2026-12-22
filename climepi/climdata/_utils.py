@@ -1,5 +1,8 @@
 """Utility functions for the climdata subpackage."""
 
+# Lazy imports activated on Python 3.15+ (PEP 810); inert on earlier versions.
+__lazy_modules__ = ["requests", "requests.adapters", "urllib3.util"]
+
 import contextlib
 import hashlib
 import math
@@ -7,15 +10,18 @@ import re
 import sys
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import dask.base
 import numpy as np
 import pooch
+import requests
 import xarray as xr
 from dask.callbacks import Callback, normalize_callback
+from requests.adapters import HTTPAdapter
 from tqdm.auto import tqdm  # type: ignore[import-untyped]
+from urllib3.util import Retry
 
 from climepi._version import get_version_dict
 
@@ -60,6 +66,28 @@ def _file_name_part(text: str) -> str:
         return part
     digest = hashlib.sha256(unicodedata.normalize("NFC", text).encode()).hexdigest()
     return f"{part}_{digest[:8]}" if part else digest[:8]
+
+
+def _request_session() -> requests.Session:
+    # Get a session that retries requests that fail to connect.
+    session = requests.Session()
+    session.mount(
+        "https://",
+        HTTPAdapter(
+            max_retries=Retry(total=5, allowed_methods={"GET", "HEAD", "POST"})
+        ),
+    )
+    return session
+
+
+def _total_size(sizes: Iterable[int | None]) -> int | None:
+    # Add up the sizes of files, giving None if any is unknown.
+    total = 0
+    for size in sizes:
+        if size is None:
+            return None
+        total += size
+    return total
 
 
 def _standardize_names_and_units(
