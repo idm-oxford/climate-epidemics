@@ -17,6 +17,7 @@ import pytest
 import xarray as xr
 import xarray.testing as xrt
 from bokeh.models import LinearAxis
+from geopy.exc import GeocoderUnavailable
 from geopy.location import Location
 
 import climepi  # noqa
@@ -563,6 +564,17 @@ class TestPlotter:
         )
         _, output = _plot(generate_dataset().isel(lat=[0], lon=[0]))
         assert not output.view.select(pn.pane.HTML)
+
+    def test_place_search_unavailable(self):
+        """Test that an unavailable place search is explained."""
+        with (
+            patch(
+                "climepi.app._components.geocode",
+                side_effect=GeocoderUnavailable("Service down"),
+            ),
+            pytest.raises(RuntimeError, match="The place search is unavailable"),
+        ):
+            _plot(generate_dataset(), location_string="Lords")
 
     @pytest.mark.parametrize(
         "south,place,inside",

@@ -16,6 +16,7 @@ import pandas as pd
 import panel as pn
 import param
 import xarray as xr
+from geopy.exc import GeopyError
 from panel.layout.base import ListLike
 
 from climepi._core import ClimEpiDatasetAccessor  # noqa
@@ -467,7 +468,12 @@ class _Plotter:
         if not name:
             raise ValueError("Enter a location for this plot.")
         # Geocode here, so that the code selects the same point without doing so.
-        point = find_place(name)
+        try:
+            point = find_place(name)
+        except GeopyError as exc:
+            raise RuntimeError(
+                "The place search is unavailable. Try again later."
+            ) from exc
         grid = self._ds
         self._call("climepi.sel_geo", name, lon=point.longitude, lat=point.latitude)
         _check_in_grid(grid, self._ds, point)

@@ -22,7 +22,12 @@ def _initialize_geocode() -> None:
             _geocode = RateLimiter(
                 Nominatim(user_agent="climepi", timeout=10).geocode,
                 min_delay_seconds=1,
-                max_retries=5,
+                # Retry once in case of a brief failure, but give up quickly if the
+                # service is down or refuses requests, and say so: by default, errors
+                # are returned as if no place was found.
+                max_retries=1,
+                error_wait_seconds=1,
+                swallow_exceptions=False,
             )
 
 
@@ -52,6 +57,8 @@ def geocode(query: str, **kwargs: Any) -> Location:
     ------
     ValueError
         If ``exactly_one=False`` is passed, or if the query cannot be resolved.
+    geopy.exc.GeocoderServiceError
+        If the geocoder is unavailable or refuses the request.
     """
     if kwargs.get("exactly_one", True) is False:
         raise ValueError(

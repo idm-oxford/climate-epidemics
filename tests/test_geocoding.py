@@ -15,6 +15,20 @@ def test_initialize_geocode():
     assert isinstance(geocoding._geocode, geopy.extra.rate_limiter.RateLimiter)
 
 
+def test_geocode_refused(monkeypatch):
+    """Test that a refused search is reported as such, after a single retry."""
+    monkeypatch.setattr(geocoding, "_geocode", None)
+    error = geopy.exc.GeocoderInsufficientPrivileges("Non-successful status code 403")
+    with (
+        patch.object(
+            geopy.geocoders.Nominatim, "geocode", autospec=True, side_effect=error
+        ) as mock_geocode,
+        pytest.raises(geopy.exc.GeocoderInsufficientPrivileges, match="403"),
+    ):
+        geocoding.geocode("refused")
+    assert mock_geocode.call_count == 2
+
+
 @patch.object(geocoding, "_geocode")
 def test_geocode(mock_geocode):
     """
