@@ -936,10 +936,10 @@ def test_process_data(location_mode, lon_res_set):
     "climepi.climdata._data_request_class.uuid4", return_value=MagicMock(hex="token")
 )
 @patch.object(pathlib.Path, "replace", autospec=True)
-@patch.object(xr, "save_mfdataset", autospec=True)
+@patch.object(xr.Dataset, "to_netcdf", autospec=True)
 @pytest.mark.parametrize("named_locations", [True, False])
 def test_save_processed_data(
-    mock_save_mfdataset, mock_replace, _, named_locations, tmp_path
+    mock_to_netcdf, mock_replace, _, named_locations, tmp_path
 ):
     """
     Test the _save_processed_data method of the ClimateDataRequest class.
@@ -965,6 +965,8 @@ def test_save_processed_data(
     save_dir = tmp_path / "outside" / "edge"
     partial_dir = save_dir / ".climepi-token.part"
     progress = MagicMock()
+    write = MagicMock()
+    mock_to_netcdf.return_value = dask.delayed(write)()
 
     request = ClimateDataRequest(
         frequency="monthly",
@@ -984,38 +986,26 @@ def test_save_processed_data(
     request._save_processed_data()
 
     assert list(save_dir.iterdir()) == []
-    mock_save_mfdataset.return_value.compute.assert_called_once()
-    progress.assert_called_once_with("Saving formatted data...", None)
+    write.assert_called_once_with()
+    assert progress.call_args_list[0] == call("Saving formatted data...", None)
+    assert progress.call_args_list[-1] == call("Saving formatted data...", 1.0)
 
-    if named_locations:
-        mock_save_mfdataset.assert_called_once_with(
-            [
-                ds.sel(scenario=[s], model=[m], realization=[r], location=[ll])
-                for s, m, r, ll in itertools.product(
-                    scenarios, models, realizations, locations
-                )
-            ],
-            [
-                partial_dir / f"broad_monthly_2015_2016_2018_2100_{ll}_{s}_{m}_{r}.nc"
-                for s, m, r, ll in itertools.product(
-                    scenarios, models, realizations, locations
-                )
-            ],
-            compute=False,
-        )
-    else:
-        mock_save_mfdataset.assert_called_once_with(
-            [
-                ds.sel(scenario=[s], model=[m], realization=[r])
-                for s, m, r in itertools.product(scenarios, models, realizations)
-            ],
-            [
-                partial_dir / f"broad_monthly_2015_2016_2018_2100_all_{s}_{m}_{r}.nc"
-                for s, m, r in itertools.product(scenarios, models, realizations)
-            ],
-            compute=False,
-        )
-    partial_paths = mock_save_mfdataset.call_args.args[1]
+    partial_paths = []
+    for (s, m, r, ll), to_netcdf_call in zip(
+        itertools.product(
+            scenarios, models, realizations, locations if named_locations else ["all"]
+        ),
+        mock_to_netcdf.call_args_list,
+        strict=True,
+    ):
+        path = partial_dir / f"broad_monthly_2015_2016_2018_2100_{ll}_{s}_{m}_{r}.nc"
+        coords = {"scenario": [s], "model": [m], "realization": [r]}
+        if named_locations:
+            coords["location"] = [ll]
+        assert to_netcdf_call.args[1:] == (path,)
+        assert to_netcdf_call.kwargs == {"compute": False}
+        xrt.assert_identical(to_netcdf_call.args[0], ds.sel(coords))
+        partial_paths.append(path)
     assert mock_replace.call_args_list == [
         call(path, save_dir / path.name) for path in partial_paths
     ]
@@ -1035,9 +1025,8 @@ def test_save_processed_data_canceled(unlink_fails, tmp_path):
         extra_dims={"scenario": ["overcast"], "model": ["length"], "realization": [1]},
     )
 
-    def _save_mfdataset(datasets, paths, compute):
-        for path in paths:
-            path.touch()
+    def _to_netcdf(path, compute):
+        path.touch()
         return dask.delayed(sum)([dask.delayed(abs)(i) for i in range(10)])
 
     def _progress(message, fraction):
@@ -1056,7 +1045,7 @@ def test_save_processed_data_canceled(unlink_fails, tmp_path):
     )
     request._ds = ds
     with (
-        patch.object(xr, "save_mfdataset", side_effect=_save_mfdataset),
+        patch.object(xr.Dataset, "to_netcdf", side_effect=_to_netcdf),
         patch("os.unlink", side_effect=PermissionError)
         if unlink_fails
         else nullcontext(),
@@ -1121,6 +1110,46 @@ def test_save_processed_data_canceled_distributed(tmp_path):
     assert not list(tmp_path.glob("*.nc"))
     if sys.platform != "win32":  # which cannot remove a file while it is open
         assert list(tmp_path.iterdir()) == []
+
+
+def test_save_processed_data_distributed_processes(tmp_path):
+    """
+    Test the _save_processed_data method with dask.distributed workers in processes.
+
+    The files should not be left open (and so locked) in the main process, which would
+    stop the workers from writing to them.
+    """
+    ds = generate_dataset(
+        data_var="temperature",
+        extra_dims={
+            "scenario": ["overcast"],
+            "model": ["length"],
+            "realization": [1, 2],
+        },
+    )
+    temperature = ds.temperature
+    ds["temperature"] = temperature.chunk(time=1)
+    request = ClimateDataRequest(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1, 2],
+        },
+        save_dir=tmp_path,
+    )
+    request.data_source = "broad"
+    request._ds = ds
+    with distributed.Client(
+        processes=True, n_workers=2, threads_per_worker=1, dashboard_address=None
+    ):
+        request._save_processed_data()
+    for realization in [1, 2]:
+        path = tmp_path / f"broad_monthly_2015_all_overcast_length_{realization}.nc"
+        with xr.open_dataset(path) as ds_saved:
+            xrt.assert_allclose(
+                ds_saved.temperature, temperature.sel(realization=[realization])
+            )
 
 
 def test_save_processed_data_rename_fails(tmp_path):

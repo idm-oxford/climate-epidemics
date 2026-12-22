@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
 from uuid import uuid4
 
+import dask
 import numpy as np
 import pooch
 import pydantic
@@ -781,7 +782,14 @@ class ClimateDataRequest:
         partial_dir.mkdir()
         try:
             partial_paths = [partial_dir / path.name for path in save_paths]
-            delayed_obj = xr.save_mfdataset(datasets, partial_paths, compute=False)
+            # Unlike xarray.save_mfdataset, this does not leave the files open here,
+            # which would lock them for dask.distributed workers in other processes.
+            delayed_obj = dask.delayed(
+                [
+                    ds.to_netcdf(path, compute=False)
+                    for ds, path in zip(datasets, partial_paths, strict=True)
+                ]
+            )
             _compute_with_progress(
                 delayed_obj, functools.partial(self._report_progress, message)
             )
