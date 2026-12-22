@@ -9,6 +9,7 @@ import pathlib
 import tempfile
 from collections.abc import Callable
 from functools import partial
+from hashlib import sha256
 from threading import Lock
 from typing import Any, NamedTuple
 from uuid import uuid4
@@ -670,18 +671,18 @@ class Controller(param.Parameterized):
 
         self._task.run(work, apply, done, discard=discard)
 
+    @property
+    def _files_in_use(self) -> RetrievedData | None:
+        # The files of the climate data in use, if they were retrieved.
+        for own in self._own_climate.values():
+            if own.dataset is self._ds_clim:
+                return own.files
+        return None
+
     def _update_notebook_download(self) -> None:
         # Offer to export the climate data in use before downloading a notebook if
         # they are kept for the session only.
-        files = next(
-            (
-                own.files
-                for own in self._own_climate.values()
-                if own.dataset is self._ds_clim
-            ),
-            None,
-        )
-        self.notebook_download.update(files)
+        self.notebook_download.update(self._files_in_use)
 
     def _load_local_climate(
         self,
@@ -840,7 +841,10 @@ class Controller(param.Parameterized):
                     f"{html.escape(f'Could not use {file_name}. {exc}')}</div>"
                 )
             else:
-                self._model_spec = ModelSpec(file_name=file_name)
+                self._model_spec = ModelSpec(
+                    file_name=file_name,
+                    file_sha256=sha256(contents).hexdigest(),
+                )
         self.epi_model_file_help = error + _MODEL_FILE_HELP
         self._update_suitability_threshold()
 
@@ -934,6 +938,7 @@ class Controller(param.Parameterized):
 
     def _notebook_file(self) -> io.BytesIO:
         # A notebook reproducing the data, model, run and plots shown.
+        files = self._files_in_use
         notebook = session_notebook(
             climate=self._clim_source,
             climate_plot=self.clim_plot_controller.plot_record,
@@ -941,6 +946,8 @@ class Controller(param.Parameterized):
             suitability_threshold=self._threshold_used,
             run=self._epi_run,
             suitability_plot=self.epi_plot_controller.plot_record,
+            address=files.address if files is not None else "",
+            file_names=[path.name for path in files.paths] if files is not None else [],
         )
         return io.BytesIO(notebook.encode("utf-8"))
 

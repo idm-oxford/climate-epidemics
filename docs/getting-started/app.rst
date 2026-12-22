@@ -194,6 +194,15 @@ temporary folder, the app first explains that the notebook would download them a
 when it runs, and offers **Export data…** to move them to a folder before you download
 the notebook, or **Download notebook anyway**.
 
+The notebook gives the full paths of files and folders on the computer running the app,
+so that it works wherever you save it on that computer. If you move the data, or run the
+notebook on another computer, change the paths in its climate data cell. It ends with a
+note of the climepi version, when it was made and, where they apply, the address found
+for a place name, the names of the files retrieved, and the name and SHA-256 hash of the
+model file uploaded, which shows whether a file is the same one. Check the paths and
+addresses in a notebook before sharing it, as they can reveal, for example, your user
+name or a place you searched for.
+
 The application uses `Dask <https://docs.dask.org/en/latest/>`_ to lazily operate on
 climate data and parallelize computations. By default, the application will use the
 thread-based single-machine Dask scheduler. To instead use the distributed Dask

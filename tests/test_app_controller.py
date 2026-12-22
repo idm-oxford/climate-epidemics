@@ -1,5 +1,6 @@
 """Unit tests for the _controller module of the app subpackage."""
 
+import hashlib
 import json
 import pathlib
 import tempfile
@@ -1490,7 +1491,10 @@ def test_upload_epi_model():
         npt.assert_equal(
             controller._epi_model.suitability_table["risk"].values, [0, 0.8, 0.4]
         )
-        assert controller._model_spec == ModelSpec(file_name=file_name)
+        assert controller._model_spec == ModelSpec(
+            file_name=file_name,
+            file_sha256=hashlib.sha256(controller.epi_model_file[1]).hexdigest(),
+        )
         plot = view_panel._pane[0].object
         assert plot.opts.get("plot").kwargs["title"] == f"Custom model: {file_name}"
         assert plot.vdims[0].label == "risk (°)"
@@ -1664,10 +1668,14 @@ def test_export_retrieved(_, tmp_path):
         plots.y_max = 100
         assert plots.display_status == "" and plots.plot_record is not record
         # The notebook opens the files where they were moved.
+        files.address = "Oxford, England"
         assert notebook.download.visible and not notebook.button.visible
         notebook_cells = json.loads(controller._notebook_file().read())["cells"]
         code = "".join("".join(cell["source"]) for cell in notebook_cells)
         assert f"save_dir={literal_code(str(tmp_path))}" in code
+        # It names the files retrieved, and the address found for a place name.
+        assert "retrieved: `lens2_monthly_2020.nc`" in code
+        assert "place name: Oxford, England" in code
 
         # Data not in use are opened again from their folder, leaving the data in use.
         folder = tmp_path / "other"

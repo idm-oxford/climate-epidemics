@@ -1,5 +1,7 @@
 """Unit tests for the _notebook module of the app subpackage."""
 
+from datetime import datetime, timezone
+from hashlib import sha256
 from unittest.mock import patch
 
 import nbformat
@@ -169,7 +171,6 @@ def test_session_notebook_steps():
         'suitability_model = epimod.get_example_model("model")\n'
         "suitability_model.plot_suitability()",
     ]
-    assert f"climepi {climepi.__version__}" in text
 
     run = notebook.EpiRun(notebook.ModelSpec(temperature_range=(1, 2)), True)
     text = notebook.session_notebook(
@@ -204,6 +205,47 @@ def test_session_notebook_steps():
     assert len(_code_cells(text)) == 3
 
 
+def test_session_notebook_provenance():
+    """Test that a notebook ends with the details that its code does not show."""
+
+    def provenance(model, **kwargs):
+        with patch.object(notebook, "datetime", autospec=True) as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 1, 2, 3, 4)
+            text = notebook.session_notebook(
+                climate=None,
+                climate_plot=None,
+                model=model,
+                run=None,
+                suitability_plot=None,
+                **kwargs,
+            )
+        mock_datetime.now.assert_called_once_with(timezone.utc)
+        cell = nbformat.reads(text, as_version=4).cells[-1]
+        assert cell.cell_type == "markdown"
+        return cell.source.splitlines()
+
+    created = (
+        "- Created on 2026-01-02 at 03:04 UTC, using climepi " + climepi.__version__
+    )
+    assert provenance(notebook.ModelSpec(example_name="model")) == [
+        "## Provenance",
+        "",
+        created,
+    ]
+    assert provenance(
+        notebook.ModelSpec(file_name="curve.csv", file_sha256="abc"),
+        address="Oxford, England",
+        file_names=["a.nc", "b.nc"],
+    ) == [
+        "## Provenance",
+        "",
+        created,
+        "- Address found for the place name: Oxford, England",
+        "- Climate data files retrieved: `a.nc`, `b.nc`",
+        "- Suitability model file uploaded: `curve.csv` (SHA-256: `abc`)",
+    ]
+
+
 @pytest.mark.parametrize("with_run", [False, True])
 def test_session_notebook_threshold(with_run):
     """Test that the threshold of the run, or else the app, is marked on the plot."""
@@ -234,6 +276,7 @@ def test_session_notebook_without_model(climate):
     )
     assert len(cells) == (1 if climate is None else 2)
     assert "uitability model" not in text
+    assert "## Provenance" in text
 
 
 def test_imports_for_local_files():
@@ -305,6 +348,7 @@ def test_session_notebook_reproduces_uploaded_model(tmp_path, monkeypatch):
         controller.close()
     nb = nbformat.reads(text, as_version=4)
     assert any("Save that file in the same folder" in cell.source for cell in nb.cells)
+    assert sha256(data).hexdigest() in nb.cells[-1].source
     (tmp_path / "curve.csv").write_bytes(data)
     monkeypatch.chdir(tmp_path)
     cells = _code_cells(text)

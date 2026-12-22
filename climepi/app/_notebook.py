@@ -1,6 +1,8 @@
 """Jupyter notebooks reproducing the steps carried out in an app session."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, ClassVar, Protocol
 
 import nbformat
@@ -142,11 +144,14 @@ class ModelSpec:
         Temperatures (°C) between which conditions are suitable.
     file_name : str, optional
         Name of an uploaded file with the model's suitability table.
+    file_sha256 : str, optional
+        SHA-256 hash of the uploaded file, which identifies its contents.
     """
 
     example_name: str | None = None
     temperature_range: tuple[float, float] | None = None
     file_name: str | None = None
+    file_sha256: str | None = None
 
     @property
     def label(self) -> str:
@@ -241,6 +246,28 @@ def _imports(
     return "\n".join(lines)
 
 
+def _provenance(
+    model: ModelSpec | None, address: str, file_names: Sequence[str]
+) -> str:
+    # Record what the notebook's code does not show about where its results came from.
+    created = datetime.now(timezone.utc)
+    lines = [
+        f"- Created on {created:%Y-%m-%d at %H:%M} UTC, using climepi "
+        f"{climepi.__version__}"
+    ]
+    if address:
+        lines.append(f"- Address found for the place name: {address}")
+    if file_names:
+        files = ", ".join(f"`{name}`" for name in file_names)
+        lines.append(f"- Climate data files retrieved: {files}")
+    if model is not None and model.file_name is not None:
+        lines.append(
+            f"- Suitability model file uploaded: `{model.file_name}` (SHA-256: "
+            f"`{model.file_sha256}`)"
+        )
+    return "## Provenance\n\n" + "\n".join(lines)
+
+
 def session_notebook(
     *,
     climate: ClimateSource | None,
@@ -249,6 +276,8 @@ def session_notebook(
     run: EpiRun | None,
     suitability_plot: PlotRecord | None,
     suitability_threshold: float = 0,
+    address: str = "",
+    file_names: Sequence[str] = (),
 ) -> str:
     """
     Write a Jupyter notebook reproducing the steps carried out in an app session.
@@ -269,6 +298,10 @@ def session_notebook(
     suitability_threshold : float, optional
         Suitability threshold marked on the plot of the model if above 0 (if a run is
         given, its threshold is marked instead). Default is 0.
+    address : str, optional
+        Address found for the place name the climate data were retrieved for, if any.
+    file_names : sequence of str, optional
+        Names of the climate data files retrieved, if any.
 
     Returns
     -------
@@ -281,9 +314,9 @@ def session_notebook(
     cells = [
         v4.new_markdown_cell(
             "# climepi app session\n\n"
-            "This notebook reproduces the steps carried out in the climepi app "
-            f"(climepi {climepi.__version__}). See the climepi documentation "
-            "(https://climate-epidemics.readthedocs.io/en/latest/) for more options."
+            "This notebook reproduces the steps carried out in the climepi app. See the "
+            "climepi documentation (https://climate-epidemics.readthedocs.io/en/latest/) "
+            "for more options."
         ),
         v4.new_code_cell(
             _imports(
@@ -330,6 +363,7 @@ def session_notebook(
                     )
                 ),
             ]
+    cells.append(v4.new_markdown_cell(_provenance(model, address, file_names)))
     notebook = v4.new_notebook(
         cells=cells,
         metadata={
