@@ -98,9 +98,11 @@ def test_summarize_climate_time(frequency, time):
 
 
 def test_summarize_climate_one_time():
-    """Test summarizing data with one time step."""
-    summary = _summarize(_place().isel(time=[0]))
-    assert summary["Time"] == "2000-01, monthly (1 time step)"
+    """Test summarizing data with one time step, with and without its bounds."""
+    ds = _place().isel(time=[0])
+    assert _summarize(ds)["Time"] == "2000-01, monthly (1 time step)"
+    ds = ds.drop_vars("time_bnds").assign_coords(time=[np.datetime64("2020-09-12")])
+    assert _summarize(ds)["Time"] == "2020-09-12 (1 time step)"
 
 
 @pytest.mark.parametrize(
@@ -116,6 +118,8 @@ def test_summarize_climate_one_time():
         ([0, 5, 10, 350, 355], "10.00° W to 10.00° E"),
         ([0, 1], "0.00° E to 1.00° E"),
         ([358.75], "1.25° W to 1.25° W"),
+        (np.array([0, 1], dtype="int8"), "0.00° E to 1.00° E"),
+        (np.array([350, 351], dtype="uint16"), "10.00° W to 9.00° W"),
     ],
 )
 def test_summarize_climate_grid(lons, limits):

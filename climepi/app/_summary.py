@@ -148,6 +148,9 @@ def _values(ds: xr.Dataset, name: str) -> list[str]:
 def _describe_time(ds: xr.Dataset, resolution: str) -> str:
     # The first and last times, resolution and number of time steps.
     time = ds.indexes["time"]
+    if time.size == 1 and "time_bnds" not in ds:
+        # The resolution of a single time is unknown (and taken to be yearly in plots).
+        return f"{time[0].strftime(_DATE_FORMATS['daily'])} (1 time step)"
     first, last = (
         date.strftime(_DATE_FORMATS[resolution]) for date in (time.min(), time.max())
     )
@@ -177,7 +180,8 @@ def _describe_area(ds: xr.Dataset, extent: str) -> str:
 def _describe_longitudes(longitudes: np.ndarray) -> str:
     # The western and eastern limits of a grid, on either side of the largest gap between
     # its longitudes going round the globe, unless they are evenly spaced all the way.
-    lon = np.unique(longitudes % 360)
+    # Small integer types could not hold 360, or negative values.
+    lon = np.unique(longitudes.astype(float) % 360)
     gaps = np.diff(lon, append=lon[0] + 360)
     if lon.size > 1 and gaps.max() < 1.5 * np.median(gaps):
         return "all longitudes"
