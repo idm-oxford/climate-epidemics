@@ -10,8 +10,24 @@ from unittest.mock import patch
 
 import pytest
 from geopy import Location
+from geopy.geocoders import Nominatim
+
+import climepi._geocoding as geocoding
 
 _T = TypeVar("_T")
+
+
+@pytest.fixture(autouse=True)
+def no_place_searches(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Never contact the geocoding service in tests, or use places saved earlier."""
+    folder = tmp_path_factory.mktemp("climepi-cache") / "places"
+    error = AssertionError("Tests must not contact the geocoding service.")
+    with (
+        patch.object(Nominatim, "geocode", side_effect=error),
+        patch.object(geocoding, "_hosted_url", side_effect=error),
+        patch.object(geocoding, "_cache_dir", return_value=folder),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)

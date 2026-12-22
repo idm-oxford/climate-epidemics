@@ -117,6 +117,10 @@ class ClimEpiDatasetAccessor:
         geocoded, the full address found is stored in the ``geocoded_address``
         attribute of the ``location`` coordinate, so that the match can be checked.
 
+        Geocoding uses a public service whose usage policy
+        (https://operations.osmfoundation.org/policies/nominatim/) does not allow looking
+        up large numbers of places. Provide longitude and latitude values in that case.
+
         Parameters
         ----------
         location : str or list of str

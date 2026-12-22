@@ -17,7 +17,6 @@ import h5py
 import panel as pn
 import param
 import xarray as xr
-from geopy.exc import GeopyError
 from panel.widgets.base import CompositeWidget
 
 from climepi.app._components import (
@@ -28,6 +27,7 @@ from climepi.app._components import (
     MODAL_CSS,
     Checklist,
     PlaceFinder,
+    PlaceSearchUnavailable,
     StatusMessage,
     find_place,
     name_point,
@@ -385,13 +385,8 @@ def _retrieve_subset(
         progress.report("Finding the place...")
         try:
             point = find_place(request.place)
-        except ValueError as exc:
-            raise _SubsetUnavailable(f"{exc} Or enter coordinates.") from exc
-        except GeopyError as exc:
-            raise _SubsetUnavailable(
-                "The place search is unavailable. Try again later, or enter "
-                "coordinates."
-            ) from exc
+        except (ValueError, PlaceSearchUnavailable) as exc:
+            raise _SubsetUnavailable(str(exc)) from exc
         subset["lons"] = [point.longitude]
         subset["lats"] = [point.latitude]
         address = point.address
@@ -652,15 +647,6 @@ class ClimateDownload:
             sizing_mode="stretch_width",
         )
         self._point_fields = _row(self._latitude, self._longitude)
-        self._place_fields = pn.Column(
-            self._place,
-            pn.pane.Markdown(
-                "Place search uses "
-                "[OpenStreetMap](https://www.openstreetmap.org/copyright).",
-                margin=(0, 5),
-            ),
-            sizing_mode="stretch_width",
-        )
         self._box_fields = pn.Column(
             _row(self._south, self._north),
             _row(self._west, self._east),
@@ -799,7 +785,7 @@ class ClimateDownload:
             self._years_hint,
             self._geometry,
             self._point_fields,
-            self._place_fields,
+            self._place,
             self._box_fields,
             # Only users of their own computer may save to its folders. Leave the
             # fields out of the page otherwise, since a browser can set hidden ones.
@@ -891,7 +877,7 @@ class ClimateDownload:
     def _update_geometry(self, *_events: param.parameterized.Event) -> None:
         # Show the fields for the kind of area selected.
         self._point_fields.visible = self._geometry.value == "point"
-        self._place_fields.visible = self._geometry.value == "place"
+        self._place.visible = self._geometry.value == "place"
         self._box_fields.visible = self._geometry.value == "box"
 
     @staticmethod

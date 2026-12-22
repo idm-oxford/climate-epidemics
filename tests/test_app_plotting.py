@@ -21,6 +21,7 @@ from geopy.exc import GeocoderUnavailable
 from geopy.location import Location
 
 import climepi  # noqa
+import climepi.app._components as app_components
 import climepi.app._plotting as app_plotting
 from climepi import epimod
 from climepi.app._background import SessionTask
@@ -416,7 +417,8 @@ class TestPlotter:
             generate_dataset(frequency="monthly"), year_range=(2000, 2001)
         )
         assert output.view[1].object == (
-            "Location found: Lords<br>Grid cell plotted: 88.75° N, 0.00° E<br>"
+            f"Location found: Lords ({app_components.OPENSTREETMAP_CREDIT})<br>"
+            "Grid cell plotted: 88.75° N, 0.00° E<br>"
             "Left out 2001, which the data do not fully cover."
         )
         # Data covering no whole month or year are explained.
@@ -560,7 +562,8 @@ class TestPlotter:
         """Test that the address found, and the grid cell plotted, are shown."""
         _, output = _plot(generate_dataset(), year_range=(2000, 2002))
         assert output.view[1].object == (
-            "Location found: Lords<br>Grid cell plotted: 88.75° N, 0.00° E"
+            f"Location found: Lords ({app_components.OPENSTREETMAP_CREDIT})<br>"
+            "Grid cell plotted: 88.75° N, 0.00° E"
         )
         _, output = _plot(generate_dataset().isel(lat=[0], lon=[0]))
         assert not output.view.select(pn.pane.HTML)
@@ -575,6 +578,21 @@ class TestPlotter:
             pytest.raises(RuntimeError, match="The place search is unavailable"),
         ):
             _plot(generate_dataset(), location_string="Lords")
+
+    def test_coordinates(self):
+        """Test plotting at coordinates, which are not credited to OpenStreetMap."""
+        plotter, output = _plot(
+            generate_dataset(), location_string="51.5, -0.2", year_range=(2000, 2002)
+        )
+        assert plotter.steps[1].kwargs == {"lon": -0.2, "lat": 51.5}
+        assert output.view[1].object == "Grid cell plotted: 88.75° N, 0.00° E"
+
+    def test_coordinates_outside_area(self):
+        """Test that coordinates outside the area of the data are refused."""
+        ds = generate_dataset().drop_vars("lat_bnds")
+        ds = ds.assign_coords(lat=np.arange(50, 54), lon=[0, 1.875, 356.25, 358.125])
+        with pytest.raises(ValueError, match="10.00° N, 0.00° E\\) is outside"):
+            _plot(ds, location_string="10, 0")
 
     @pytest.mark.parametrize(
         "south,place,inside",
@@ -598,7 +616,8 @@ class TestPlotter:
         if inside:
             _, output = _plot(ds, location_string=place)
             assert output.view[1].object == (
-                "Location found: Lords<br>Grid cell plotted: 52.00° N, 0.00° E"
+                f"Location found: Lords ({app_components.OPENSTREETMAP_CREDIT})<br>"
+                "Grid cell plotted: 52.00° N, 0.00° E"
             )
         else:
             with pytest.raises(

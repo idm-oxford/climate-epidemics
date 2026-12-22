@@ -920,6 +920,26 @@ def test_place_search_unavailable(dialog, monkeypatch, run_async):
     dialog._place.value = "Oxford"
     run_async(dialog._retrieve())
     assert dialog._status.value.startswith("The place search is unavailable")
+    assert "or enter coordinates" in dialog._status.value
+
+
+def test_retrieve_coordinates_as_place(dialog, monkeypatch, run_async):
+    """Test entering coordinates as a place, for which no address is recorded."""
+    _fake_source(monkeypatch, LENS2)
+    dialog._geometry.value = "place"
+    dialog._place.value = "51.75, -1.25"
+    received = []
+    dialog._on_open = _receive(received)
+    run_async(dialog._retrieve())
+    assert dialog._status.value == "Climate data ready."
+    dialog._use_result()
+    dataset, files = received[0]
+    assert (files.source.subset["lats"], files.source.subset["lons"]) == (
+        [51.75],
+        [-1.25],
+    )
+    assert "geocoded_address" not in dataset.location.attrs
+    dataset.close()
 
 
 def test_save_folder_locked_while_retrieving(dialog):

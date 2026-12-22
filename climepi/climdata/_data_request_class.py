@@ -118,7 +118,10 @@ class ClimateDataRequest:
                 and the 'lons' and 'lats' parameters are not provided, OpenStreetMap
                 data (https://openstreetmap.org/copyright) is used to query
                 corresponding longitude and latitudes, and data for the nearest grid
-                point to each location are retrieved). If 'lons' and 'lats' are also
+                point to each location are retrieved. Provide 'lons' and 'lats' for
+                large numbers of locations, as OpenStreetMap's usage policy
+                (https://operations.osmfoundation.org/policies/nominatim/) does not
+                allow looking them all up by name. If 'lons' and 'lats' are also
                 provided, these are used to retrieve the data (the locations parameter
                 is still used as a dimension coordinate in the output dataset). If not
                 provided, the 'lon_range' and 'lat_range' parameters are used instead.

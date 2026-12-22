@@ -109,7 +109,7 @@ The same interface retrieves historical ERA5 data for named locations or gridded
 subsets from the `public Icechunk archive
 <https://registry.opendata.aws/earthmover-era5/>`_. ERA5 retrieval requires
 ``icechunk`` and ``pcodec``, which are included in the Pixi environment.
-Providing coordinates skips geocoding.
+Providing coordinates skips searching for the place by name (see `Place names`_).
 
 .. code-block:: python
 
@@ -123,6 +123,37 @@ Providing coordinates skips geocoding.
             "lats": [51.75],
         },
     )
+
+.. _`Place names`:
+
+**Place names.** Locations given without coordinates, here and in
+:py:meth:`ds.climepi.sel_geo() <climepi.ClimEpiDatasetAccessor.sel_geo()>`, are looked up
+with OpenStreetMap's public `Nominatim <https://nominatim.org/>`_ service (© `OpenStreetMap
+contributors <https://www.openstreetmap.org/copyright>`_). The names are sent to that
+service, so do not include personal or confidential information. The service runs on
+donated servers, and its `usage policy
+<https://operations.osmfoundation.org/policies/nominatim/>`_ applies to your use of
+climepi:
+
+- Do not look up large numbers of places or systematic lists of them (e.g. all the towns
+  in a country). Scripts that run regularly, or for more than a day, may send at most 4
+  requests per minute, and only one computer may send requests at a time. In these
+  cases, provide coordinates, or use another service (see below).
+- climepi leaves at least 1.5 seconds between requests from the same process. It saves
+  each place found in the ``places`` folder of its cache directory
+  (``pooch.os_cache("climepi")``), and does not request it again. Delete the folder to
+  look places up again.
+- If the service refuses a request, climepi sends no more for three hours (or, if
+  requests were too frequent, for at least a minute) unless Python is restarted. Provide
+  coordinates in the meantime.
+
+The project can change the service that climepi uses, or turn place names off, at
+OpenStreetMap's request. To do so without a new release, climepi reads `a settings file
+<https://idm-oxford.github.io/climate-epidemics/place-search.json>`_ from the project's
+website before the first request. To choose the service yourself, set the
+``CLIMEPI_NOMINATIM_URL`` environment variable to the address of another Nominatim
+service, such as `your own <https://nominatim.org/release-docs/latest/admin/Installation/>`_,
+or to ``off`` to turn place names off. The settings file is then not read.
 
 ISIMIP subsets are prepared by the repository before download by default.
 Set ``subset_method="local"`` to skip the subsetting queue and download the
