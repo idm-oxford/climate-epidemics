@@ -7,11 +7,11 @@ import logging
 import shutil
 import time
 from dataclasses import dataclass
-from math import isfinite
+from math import inf, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory, gettempdir
-from threading import Event, Lock
-from typing import Any, Callable, Literal, NamedTuple, cast
+from threading import BoundedSemaphore, Event, Lock
+from typing import Any, Callable, Iterable, Iterator, Literal, NamedTuple, cast
 
 import h5py
 import panel as pn
@@ -208,10 +208,23 @@ class _RetrievalCanceled(Exception):
     """A retrieval stopped because it was canceled."""
 
 
-class _RetrievalProgress:
-    """The current step of a retrieval, shared by its thread and the dialog."""
+class _RetrievalTimedOut(_SubsetUnavailable):
+    """A retrieval stopped because it took longer than the limit."""
 
-    def __init__(self) -> None:
+
+class _RetrievalProgress:
+    """
+    The current step of a retrieval, shared by its thread and the dialog.
+
+    Parameters
+    ----------
+    seconds : float, optional
+        Time after which the retrieval is stopped when it next reports its progress.
+        Not limited by default.
+    """
+
+    def __init__(self, seconds: float = inf) -> None:
+        self._seconds = seconds
         self._lock = Lock()
         self._step: tuple[str, float | None] = ("Starting the retrieval...", None)
         self._canceled = False
@@ -221,10 +234,15 @@ class _RetrievalProgress:
         self._answered = Event()
 
     def report(self, message: str, fraction: float | None = None) -> None:
-        """Record the current step, or stop the retrieval if it has been canceled."""
+        """Record the current step, or stop a retrieval canceled or out of time."""
         with self._lock:
             if self._canceled:
                 raise _RetrievalCanceled
+            if time.monotonic() - self._start > self._seconds:
+                raise _RetrievalTimedOut(
+                    "The retrieval was stopped, as it took longer than this app's "
+                    f"limit of {self._seconds / 60:.0f} minutes. {_CHOOSE_LESS}"
+                )
             self._step = (message, fraction)
 
     def confirm(self, question: str) -> None:
@@ -268,13 +286,72 @@ class _RetrievalProgress:
         return f"{message} ({minutes}:{seconds:02d})", fraction
 
 
+@dataclass(frozen=True)
+class RetrievalLimits:
+    """Limits on online retrieval in apps that do not offer local files."""
+
+    # Bytes of one retrieval, and of the data kept by a session.
+    size: int = 2 * 1024**3
+    session_size: int = 5 * 1024**3
+    # Retrievals at once, by all sessions, and seconds that each can take.
+    simultaneous: int = 2
+    seconds: float = 30 * 60
+
+    @property
+    def description(self) -> str:
+        """Describe the limits, to log them."""
+        return (
+            f"{_size_text(self.size)} per retrieval, {_size_text(self.session_size)} "
+            f"per session, {self.simultaneous} retrievals at once and "
+            f"{self.seconds / 60:.0f} minutes per retrieval"
+        )
+
+
+RETRIEVAL_LIMITS = RetrievalLimits()
+# Held by the threads of limited retrievals while they run.
+_RETRIEVAL_SLOTS = BoundedSemaphore(RETRIEVAL_LIMITS.simultaneous)
+
+
+@contextlib.contextmanager
+def _retrieval_slot(limits: RetrievalLimits | None) -> Iterator[None]:
+    # Hold one of the limited number of retrievals at once, or refuse the retrieval if
+    # none is free.
+    if limits is None:
+        yield
+        return
+    if not _RETRIEVAL_SLOTS.acquire(blocking=False):
+        raise _SubsetUnavailable(
+            "Other users of the app are retrieving data. Try again in a few minutes."
+        )
+    try:
+        yield
+    finally:
+        _RETRIEVAL_SLOTS.release()
+
+
 def _prepare_download(
-    request: _SubsetRequest, progress: _RetrievalProgress, root: Path | None = None
+    request: _SubsetRequest,
+    progress: _RetrievalProgress,
+    root: Path | None = None,
+    limits: RetrievalLimits | None = None,
+    earlier: Iterable[RetrievedData] = (),
+) -> RetrievedData:
+    # Retrieve a subset within the limits, if any, given the session's earlier
+    # retrievals. Runs in a worker thread.
+    with _retrieval_slot(limits):
+        return _retrieve_subset(request, progress, root, limits, earlier)
+
+
+def _retrieve_subset(
+    request: _SubsetRequest,
+    progress: _RetrievalProgress,
+    root: Path | None,
+    limits: RetrievalLimits | None,
+    earlier: Iterable[RetrievedData],
 ) -> RetrievedData:
     # Retrieve a subset and save it as climdata.get_climate_data does, in one NetCDF
     # file per scenario, model, realization and location, reporting progress, saving
-    # only in the folder that local files are limited to, if any. Runs in a worker
-    # thread.
+    # only in the folder that local files are limited to, if any.
     # HDF5 prints errors that it handles, such as netCDF checking whether a file it
     # creates exists, except in threads where they are silenced, as in the main one.
     # netCDF and h5py use the same HDF5 library, so silence them through h5py, whose
@@ -346,7 +423,10 @@ def _prepare_download(
                     _check_space(
                         size.download, Path(gettempdir()), "for temporary files"
                     )
-                _check_size(size, progress)
+                if limits is None:
+                    _confirm_size(size, progress)
+                else:
+                    _check_limits(size, limits, _size_on_disk(earlier))
                 data_request.save()
         with data_request.open() as data:
             _check_not_empty(data)
@@ -407,7 +487,7 @@ def _size_text(size: float) -> str:
     # Write a number of bytes in megabytes, or gigabytes from 1 GB.
     if size < 1024**3:
         return f"{size / 1024**2:.0f} MB"
-    return f"{size / 1024**3:.1f} GB"
+    return f"{round(size / 1024**3, 1):g} GB"
 
 
 def _check_space(size: int | None, folder: Path, place: str) -> None:
@@ -420,7 +500,7 @@ def _check_space(size: int | None, folder: Path, place: str) -> None:
         )
 
 
-def _check_size(size: RetrievalSize, progress: _RetrievalProgress) -> None:
+def _confirm_size(size: RetrievalSize, progress: _RetrievalProgress) -> None:
     # Ask before retrieving data that are large, or whose size is unknown.
     if size.download is None:
         progress.confirm(
@@ -436,6 +516,41 @@ def _check_size(size: RetrievalSize, progress: _RetrievalProgress) -> None:
         )
 
 
+def _check_limits(size: RetrievalSize, limits: RetrievalLimits, kept: int) -> None:
+    # Refuse data over the limits on size, given the bytes that the session keeps.
+    if size.download is None:
+        raise _SubsetUnavailable(
+            "The source does not give the size of this selection, so the app cannot "
+            "check that it is within its limits. Try again later, or choose another "
+            "selection."
+        )
+    largest = max(size.download, size.saved or 0)
+    if largest > limits.size:
+        raise _SubsetUnavailable(
+            f"This selection needs about {_size_text(largest)}, more than this app's "
+            f"limit of {_size_text(limits.size)} per retrieval. {_CHOOSE_LESS}"
+        )
+    if kept + largest > limits.session_size:
+        raise _SubsetUnavailable(
+            f"This selection needs about {_size_text(largest)}, and the data already "
+            f"retrieved in this session take up {_size_text(kept)}. Together they are "
+            f"over this app's limit of {_size_text(limits.session_size)} per session. "
+            "Choose a smaller selection, or reload the page to start a new session."
+        )
+
+
+def _size_on_disk(results: Iterable[RetrievedData]) -> int:
+    # Add up the sizes of the files of earlier retrievals that have not been removed.
+    # Files may be removed meanwhile, as datasets can be closed on other threads (and
+    # Windows denies access to files that are waiting to be removed).
+    size = 0
+    for result in results:
+        for path in result.paths:
+            with contextlib.suppress(OSError):
+                size += path.stat().st_size
+    return size
+
+
 class ClimateDownload:
     """
     Build the local app's climate data retrieval dialog.
@@ -447,7 +562,8 @@ class ClimateDownload:
         their files and a function to call with the error, or None, once the app uses
         the data or refuses them.
     allow_folders : bool, optional
-        Whether data may be saved to folders on the computer running the app.
+        Whether data may be saved to folders on the computer running the app. If not,
+        retrievals are limited (see ``RetrievalLimits``).
     on_export : callable, optional
         Starts moving retrieved files from the temporary folder to a folder (see
         ``DataExport``). Data in the temporary folder can be exported if given.
@@ -465,6 +581,11 @@ class ClimateDownload:
     ) -> None:
         self._on_open = on_open
         self._allow_folders = allow_folders
+        # Apps that let users open and save files on their own computer are not limited.
+        self._limits = None if allow_folders else RETRIEVAL_LIMITS
+        # The data retrieved in the session, whose files count towards its limit until
+        # they are removed, which can be after the dialog stops offering them.
+        self._retrieved: list[RetrievedData] = []
         self._root = root
         self._sources = DATA_SOURCES
         self._result: RetrievedData | None = None
@@ -628,10 +749,12 @@ class ClimateDownload:
         )
         if self._export is not None:
             self._export.param.watch(self._lock_result, "exporting")
-        if not allow_folders:
+        if self._limits is not None:
             kept = (
-                "They are kept for this session only, so the notebook downloaded from "
-                "the app retrieves them again when it runs."
+                f"Each retrieval is limited to {_size_text(self._limits.size)}, and "
+                f"each session to {_size_text(self._limits.session_size)}. "
+                "The data are kept for this session only, so the notebook downloaded "
+                "from the app retrieves them again when it runs."
             )
         else:
             kept = (
@@ -875,9 +998,19 @@ class ClimateDownload:
             self._set_status(str(exc), "warning")
             return
         self._set_working(True)
-        progress = self._progress = _RetrievalProgress()
+        limits = self._limits
+        progress = self._progress = _RetrievalProgress(
+            inf if limits is None else limits.seconds
+        )
         work = asyncio.ensure_future(
-            asyncio.to_thread(_prepare_download, request, progress, self._root)
+            asyncio.to_thread(
+                _prepare_download,
+                request,
+                progress,
+                self._root,
+                limits,
+                tuple(self._retrieved),
+            )
         )
         try:
             while not work.done():
@@ -888,6 +1021,7 @@ class ClimateDownload:
                 result.retire()
                 return
             self._result = result
+            self._retrieved.append(result)
             if result.directory is not None:
                 # Offer to keep data that are kept only for the session.
                 self._export_button.param.update(

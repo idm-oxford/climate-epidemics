@@ -14,15 +14,20 @@ locally is contained in the ``app`` subpackage:
 
 With ``enable_local_files``, app users can open NetCDF and CSV files that you can read
 on the computer running the app, and save data to folders that you can write. With
-``enable_climate_download``, they can download large amounts of data to that computer.
+``enable_climate_download``, they can retrieve climate data online to that computer.
 With either option, the app only accepts connections from that computer (it listens on
 ``localhost``, unless another ``address`` is passed to :func:`~climepi.app.run_app`).
 Other people signed in to that computer can still connect, so on a shared computer, such
 as an HPC login node, also pass ``password=True``. The app then asks for a password, made
-at random each time it starts and shown in its output. Retrieval has few limits on the
-size of downloads, so do not enable it in an app served to others (see `issue 102
-<https://github.com/idm-oxford/climate-epidemics/issues/102>`_); the app logs a warning
-if retrieval is enabled and another ``address`` is passed.
+at random each time it starts and shown in its output.
+
+Without ``enable_local_files`` (or with ``--no-local-files`` on the command line, see
+below), retrieval is limited to 2 GB per retrieval, 5 GB per session, 2 retrievals at
+once (by all users of the app) and 30 minutes per retrieval, so that it can be offered
+in an app served to others. Data that a session retrieved earlier count towards its
+limit until they are no longer used. With ``enable_local_files``, there are no such
+limits, and app users can download any amount of data to the computer. The app then logs
+a warning if another ``address`` is passed.
 
 To share one folder only, for example a project's data folder on a shared computer, or
 a curated set of datasets, also pass ``local_files_root``:
@@ -86,11 +91,13 @@ folder, and select **Move data to folder**. The files are moved there, and the a
 the notebook then use them there. The app does not replace files of the same names:
 choose another folder, or move those files first. If the app runs without
 ``enable_local_files``, it keeps retrieved data for the session only, and the notebook
-retrieves them again. Selections larger than 2 GB from LENS2, ARISE-SAI
-and ERA5 wait for you to select **Continue** before they are downloaded, and selections
-larger than the free disk space are refused. Select **Use dataset in app** to plot the
-data and run a model. Some requests can take several minutes and GLENS may need to
-download full source files before subsetting. If ISIMIP is still preparing a subset, the
+retrieves them again. The app estimates the size of a selection before downloading it.
+Selections that need more than 2 GB, or whose size the source does not give, wait for
+you to select **Continue** (or are refused if the app runs without
+``enable_local_files``), and selections larger than the free disk space are refused.
+Select **Use dataset in app** to plot the data and run a model. Some requests can take
+several minutes, and GLENS downloads full source files before subsetting them, which
+count towards the size. If ISIMIP is still preparing a subset, the
 app links to the ISIMIP job so that you can check its progress and retrieve the same
 selection later.
 

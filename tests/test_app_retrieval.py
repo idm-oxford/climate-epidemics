@@ -5,7 +5,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy.testing as npt
 import pytest
@@ -621,15 +621,182 @@ def test_save_to_folder_needs_local_files(tmp_path):
     assert dialog._export is None
     intro = dialog.modal[0][1].object
     assert intro.endswith(
-        "They are kept for this session only, so the notebook downloaded from the app "
-        "retrieves them again when it runs."
+        "Each retrieval is limited to 2 GB, and each session to 5 GB. The data are "
+        "kept for this session only, so the notebook downloaded from the app retrieves "
+        "them again when it runs."
     )
     dialog.close()
     # Without an export, data saved to folders are still opened by the notebook.
     dialog = retrieval.ClimateDownload(lambda *_: None, allow_folders=True)
     assert dialog._save_to in dialog.modal.select()
     assert dialog.modal[0][1].object.endswith("without retrieving them again.")
+    assert "limited" not in dialog.modal[0][1].object
     dialog.close()
+
+
+@pytest.fixture
+def limited_dialog(monkeypatch):
+    """Create and release the retrieval dialog of an app without local files."""
+    picker = retrieval.ClimateDownload(lambda *_: None)
+    assert picker._limits is retrieval.RETRIEVAL_LIMITS
+    # Limited apps never ask a question, which nobody might answer.
+    monkeypatch.setattr(
+        retrieval._RetrievalProgress, "confirm", MagicMock(side_effect=AssertionError)
+    )
+    picker._longitude.value, picker._latitude.value = 1, 52
+    yield picker
+    picker.close()
+    # Every retrieval has given up its slot.
+    slots = retrieval._RETRIEVAL_SLOTS
+    free = [slots.acquire(blocking=False) for _ in range(3)]
+    slots.release(2)
+    assert free == [True, True, False]
+
+
+def test_retrieval_limits():
+    """Test describing the limits of apps without local files."""
+    assert retrieval.RETRIEVAL_LIMITS.description == (
+        "2 GB per retrieval, 5 GB per session, 2 retrievals at once and 30 minutes per "
+        "retrieval"
+    )
+
+
+@pytest.mark.parametrize(
+    "source,download,message",
+    [
+        ("lens2", 0, "This selection needs about 0 MB, more than this app's limit of"),
+        ("isimip", 9, "This selection needs about 0 MB, more than this app's limit of"),
+        ("isimip", None, "The source does not give the size of this selection"),
+    ],
+)
+def test_size_limit(limited_dialog, monkeypatch, source, download, message, run_async):
+    """
+    Test refusing selections over the limit, or of unknown size, without asking.
+
+    The larger of the sizes to download and to save counts, where both are known.
+    """
+    dialog = limited_dialog
+    request_class = climdata.DATA_SOURCES[source]
+    _fake_source(monkeypatch, request_class)
+    monkeypatch.setattr(request_class, "_get_download_size", lambda self: download)
+    save = MagicMock()
+    monkeypatch.setattr(request_class, "save", save)
+    dialog._limits = retrieval.RetrievalLimits(size=8)
+    dialog._source.value = source
+    run_async(dialog._retrieve())
+    assert dialog._status.value.startswith(message)
+    assert dialog._status.tone == "warning"
+    assert dialog._result is None
+    save.assert_not_called()
+
+
+def test_session_limit(limited_dialog, monkeypatch, run_async):
+    """
+    Test that data still kept by the session count towards its limit.
+
+    They count while the app uses them, after the dialog stops offering them, and no
+    longer once their files are removed.
+    """
+    dialog = limited_dialog
+    _fake_source(monkeypatch, LENS2)
+    received = []
+    dialog._on_open = _receive(received)
+    run_async(dialog._retrieve())
+    assert dialog._status.value == "Climate data ready."
+    dialog._use_result()
+    [(dataset, files)] = received
+    size = sum(path.stat().st_size for path in files.paths)
+    assert retrieval._size_on_disk(dialog._retrieved) == size
+    dialog._limits = retrieval.RetrievalLimits(session_size=size + 8)
+    dialog._longitude.value = 2
+    run_async(dialog._retrieve())
+    assert dialog._status.value == (
+        "This selection needs about 0 MB, and the data already retrieved in this "
+        "session take up 0 MB. Together they are over this app's limit of 0 MB per "
+        "session. Choose a smaller selection, or reload the page to start a new "
+        "session."
+    )
+    assert dialog._status.tone == "warning"
+    dataset.close()
+    assert retrieval._size_on_disk(dialog._retrieved) == 0
+    run_async(dialog._retrieve())
+    assert dialog._status.value == "Climate data ready."
+
+
+def test_size_on_disk_unavailable_file(tmp_path):
+    """Test that files that cannot be read (e.g. being removed) are not counted."""
+    path = tmp_path / "data.nc"
+    path.write_bytes(b"data")
+    results = [SimpleNamespace(paths=[path, tmp_path / "removed.nc"])]
+    assert retrieval._size_on_disk(results) == 4
+    with patch.object(type(path), "stat", side_effect=PermissionError):
+        assert retrieval._size_on_disk(results) == 0
+
+
+def test_simultaneous_limit(limited_dialog, dialog, monkeypatch, run_async):
+    """
+    Test refusing a retrieval while the server's two others run.
+
+    It is refused before contacting any server. Apps with local files are not limited.
+    """
+    found = []
+    _fake_source(monkeypatch, LENS2, found.append)
+    slots = retrieval._RETRIEVAL_SLOTS
+    with slots, slots:
+        run_async(limited_dialog._retrieve())
+        assert limited_dialog._status.value == (
+            "Other users of the app are retrieving data. Try again in a few minutes."
+        )
+        assert limited_dialog._status.tone == "warning"
+        assert found == []
+        dialog._longitude.value, dialog._latitude.value = 1, 52
+        run_async(dialog._retrieve())
+        assert dialog._status.value == "Climate data ready."
+    run_async(limited_dialog._retrieve())
+    assert limited_dialog._status.value == "Climate data ready."
+
+
+@pytest.mark.parametrize("reason", ["time", "cancel", "error"])
+def test_stopped_retrieval_releases_slot(
+    limited_dialog, monkeypatch, reason, run_async
+):
+    """
+    Test stopping a retrieval at the time limit, or if it is canceled or fails.
+
+    Its files are removed, and its slot is released (as the fixture checks).
+    """
+    dialog = limited_dialog
+    directories = []
+
+    def find(request):
+        directories.append(request._save_dir)
+        assert not retrieval._RETRIEVAL_SLOTS.acquire(blocking=False)
+        if reason == "time":
+            dialog._progress._start -= 30 * 60
+        elif reason == "cancel":
+            dialog._progress.cancel()
+        else:
+            raise RuntimeError("source unavailable")
+
+    _fake_source(monkeypatch, LENS2, find)
+    with retrieval._RETRIEVAL_SLOTS:
+        run_async(dialog._retrieve())
+    message, tone = {
+        "time": (
+            "The retrieval was stopped, as it took longer than this app's limit of 30 "
+            "minutes. Choose fewer years, scenarios, models or realizations, or a "
+            "smaller area.",
+            "warning",
+        ),
+        "cancel": ("Retrieval canceled.", "neutral"),
+        "error": (
+            "Climate retrieval failed. Check the source and selection, then try again.",
+            "danger",
+        ),
+    }[reason]
+    assert (dialog._status.value, dialog._status.tone) == (message, tone)
+    assert dialog._result is None
+    assert len(directories) == 1 and not directories[0].exists()
 
 
 def test_save_folder_root(monkeypatch, tmp_path, make_link, run_async):
@@ -736,7 +903,8 @@ def test_save_folder_locked_while_retrieving(dialog):
 
 
 @pytest.mark.parametrize(
-    "size,text", [(5 * 1024**2, "5 MB"), (3 * 1024**3 // 2, "1.5 GB")]
+    "size,text",
+    [(5 * 1024**2, "5 MB"), (3 * 1024**3 // 2, "1.5 GB"), (2 * 1024**3, "2 GB")],
 )
 def test_size_text(size, text):
     """Test writing sizes in megabytes, or gigabytes from 1 GB."""
@@ -880,14 +1048,14 @@ def test_close_during_retrieval(dialog, monkeypatch, canceled, run_async):
     outcomes = []
     prepare = retrieval._prepare_download
 
-    def prepare_download(request, progress, root=None):
+    def prepare_download(request, progress, root, limits, earlier):
         started.set()
         assert release.wait(10)
         if not canceled:
             # A retrieval that reports no more steps still finishes.
             progress = retrieval._RetrievalProgress()
         try:
-            result = prepare(request, progress, root)
+            result = prepare(request, progress, root, limits, earlier)
         except retrieval._RetrievalCanceled:
             outcomes.append("canceled")
             raise

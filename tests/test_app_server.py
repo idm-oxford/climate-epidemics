@@ -534,24 +534,49 @@ def test_run_app_local_files_root_errors(
 
 
 @pytest.mark.parametrize(
-    "options,address,warns",
+    "options,address,limited,warns",
     [
-        ({}, None, False),
-        ({"enable_local_files": True}, "localhost", False),
-        ({"enable_local_files": True, "address": "0.0.0.0"}, "0.0.0.0", False),
-        ({"enable_climate_download": True}, "localhost", False),
-        ({"enable_climate_download": True, "address": "::1"}, "::1", False),
-        ({"enable_climate_download": True, "address": "0.0.0.0"}, "0.0.0.0", True),
+        ({}, None, False, False),
+        ({"enable_local_files": True}, "localhost", False, False),
+        ({"enable_local_files": True, "address": "0.0.0.0"}, "0.0.0.0", False, False),
+        ({"enable_climate_download": True}, "localhost", True, False),
+        (
+            {"enable_climate_download": True, "address": "0.0.0.0"},
+            "0.0.0.0",
+            True,
+            False,
+        ),
+        (
+            {
+                "enable_climate_download": True,
+                "enable_local_files": True,
+                "address": "::1",
+            },
+            "::1",
+            False,
+            False,
+        ),
+        (
+            {
+                "enable_climate_download": True,
+                "enable_local_files": True,
+                "address": "0.0.0.0",
+            },
+            "0.0.0.0",
+            False,
+            True,
+        ),
     ],
 )
 @patch("climepi.app._server.pn.serve", autospec=True)
-def test_run_app_address(mock_serve, options, address, warns, capsys):
+def test_run_app_address(mock_serve, options, address, limited, warns, capsys):
     """
     Test the address the app listens on.
 
     With local files or retrieval, the app listens on localhost only, unless an address
-    is given. Local files bring a suggestion of a password for shared computers, and
-    retrieval on another address a warning.
+    is given. Local files bring a suggestion of a password for shared computers.
+    Without them, retrieval is limited, and the limits are logged. With them, retrieval
+    on another address brings a warning.
     """
     server = app_server.run_app(start=False, **options)
     assert mock_serve.call_args.kwargs.get("address") == address
@@ -559,6 +584,10 @@ def test_run_app_address(mock_serve, options, address, warns, capsys):
     local_files = options.get("enable_local_files", False)
     assert ("Local files are enabled" in out) == local_files
     assert ("On a shared computer, run the app with a password" in out) == local_files
+    assert (
+        "INFO | setup | Online data retrieval is limited: 2 GB per retrieval, 5 GB per "
+        "session, 2 retrievals at once and 30 minutes per retrieval\n" in out
+    ) == limited
     assert ("WARNING | setup | Online data retrieval is enabled" in out) == warns
     server.stop()
 
