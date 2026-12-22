@@ -298,16 +298,7 @@ class SuitabilityModel(EpiModel):
         )
         table_suitability_vals = da_suitability_table.values
         table_temp_vals = da_suitability_table["temperature"].values
-        table_temp_deltas = np.diff(table_temp_vals)
-        if not np.all(
-            np.isclose(table_temp_deltas, table_temp_deltas[0], rtol=1e-3, atol=0)
-        ):
-            raise ValueError(
-                "The suitability table must be defined on a regular grid of "
-                "temperature values.",
-            )
-
-        table_temp_delta = table_temp_deltas[0]
+        table_temp_delta = _grid_step(self.suitability_table, "temperature")
 
         temp_inds = (temperature - table_temp_vals[0]) / table_temp_delta
         temp_inds = temp_inds.round(0).astype(int).clip(0, len(table_temp_vals) - 1)
@@ -352,20 +343,9 @@ class SuitabilityModel(EpiModel):
         )
         table_suitability_vals = da_suitability_table.values
         table_temp_vals = da_suitability_table["temperature"].values
-        table_temp_deltas = np.diff(table_temp_vals)
+        table_temp_delta = _grid_step(self.suitability_table, "temperature")
         table_precip_vals = da_suitability_table["precipitation"].values
-        table_precip_deltas = np.diff(table_precip_vals)
-        if not np.all(
-            np.isclose(table_temp_deltas, table_temp_deltas[0], rtol=1e-3, atol=0)
-        ) or not np.all(
-            np.isclose(table_precip_deltas, table_precip_deltas[0], rtol=1e-3, atol=0)
-        ):
-            raise ValueError(
-                "The suitability table must be defined on a regular grid of ",
-                "temperature and precipitation values.",
-            )
-        table_temp_delta = table_temp_deltas[0]
-        table_precip_delta = table_precip_deltas[0]
+        table_precip_delta = _grid_step(self.suitability_table, "precipitation")
 
         temp_inds = (temperature - table_temp_vals[0]) / table_temp_delta
         temp_inds = temp_inds.round(0).astype(int).clip(0, len(table_temp_vals) - 1)
@@ -543,3 +523,21 @@ class SuitabilityModel(EpiModel):
             suitability_table=suitability_table_new,
             suitability_var_long_name=suitability_var_long_name,
         )
+
+
+def _grid_step(suitability_table: xr.Dataset, dim: str) -> float:
+    # Get the step between a suitability table's temperature or precipitation values,
+    # after checking that they are equally spaced.
+    if dim not in suitability_table.indexes:
+        raise ValueError(f"The suitability table must have {dim} values.")
+    steps = np.diff(suitability_table[dim].values)
+    if (
+        not steps.size
+        or steps[0] == 0
+        or not np.all(np.isclose(steps, steps[0], rtol=1e-3, atol=0))
+    ):
+        raise ValueError(
+            "The suitability table must be defined on a regular grid of at least two "
+            f"{dim} values."
+        )
+    return steps[0]

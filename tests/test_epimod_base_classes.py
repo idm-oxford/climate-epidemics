@@ -5,6 +5,7 @@ The EpiModel and SuitabilityModel classes are tested.
 """
 
 import holoviews as hv
+import numpy as np
 import numpy.testing as npt
 import pytest
 import xarray as xr
@@ -181,12 +182,6 @@ class TestSuitabilityModel:
             "long_name": "Hello",
             "units": "kenobi",
         }
-        # Check that running with a suitability table with non-equally spaced
-        # temperature or precipitation values raises an error.
-        suitability_table1 = suitability_table.assign_coords(temperature=[0, 1, 1.5])
-        model1 = epimod.SuitabilityModel(suitability_table=suitability_table1)
-        with pytest.raises(ValueError):
-            model1.run(ds_clim)
 
     def test_run_temp_precip_table(self):
         """Test the run method with a temp/precip-dependent suitability table."""
@@ -227,12 +222,37 @@ class TestSuitabilityModel:
             "long_name": "hello",
             "units": "there",
         }
-        # Check that running with a suitability table with non-equally spaced
-        # temperature or precipitation values raises an error.
-        suitability_table1 = suitability_table.assign_coords(temperature=[0, 1, 1.5])
-        model1 = epimod.SuitabilityModel(suitability_table=suitability_table1)
-        with pytest.raises(ValueError):
-            model1.run(ds_clim)
+
+    @pytest.mark.parametrize(
+        "dims,dim",
+        [
+            (["temperature"], "temperature"),
+            (["temperature", "precipitation"], "temperature"),
+            (["temperature", "precipitation"], "precipitation"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "vals,message",
+        [
+            (None, "must have {dim} values"),
+            ([0], "regular grid of at least two {dim} values"),
+            ([1, 1, 1], "regular grid of at least two {dim} values"),
+            ([0, 1, 1.5], "regular grid of at least two {dim} values"),
+        ],
+    )
+    def test_run_table_grid_errors(self, dims, dim, vals, message):
+        """Test that running a model needs equally spaced values in its table."""
+        coords = {name: [0, 1, 2] for name in dims} | {dim: vals or [0, 1, 2]}
+        suitability_table = xr.Dataset(
+            {"suitability": (dims, np.ones([len(coords[name]) for name in dims]))},
+            coords=coords,
+        )
+        if vals is None:
+            suitability_table = suitability_table.drop_vars(dim)
+        model = epimod.SuitabilityModel(suitability_table=suitability_table)
+        ds_clim = xr.Dataset({name: ("lat", [0.5, 1]) for name in dims})
+        with pytest.raises(ValueError, match=message.format(dim=dim)):
+            model.run(ds_clim)
 
     def test_plot_suitability_range(self):
         """Test the plot_suitability method with a temperature range."""
