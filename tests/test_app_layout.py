@@ -66,9 +66,13 @@ def test_plot_workspace_shows_generation():
     controller.controls = pn.Row()
     controller.view = pn.Row()
     controller.data_download = pn.widgets.FileDownload()
+    controller.uncertainty_download = pn.widgets.FileDownload()
     controller.display_controls = pn.Card()
     workspace = layout.plot_workspace(controller, "Load data first.")
-    assert workspace[1][2] is controller.data_download
+    assert list(workspace[1][2]) == [
+        controller.data_download,
+        controller.uncertainty_download,
+    ]
     assert workspace[1][3] is controller.display_controls
     prompt = workspace[1][0]
     heading, spinner = prompt[0][1], prompt[0][0]

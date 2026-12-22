@@ -156,7 +156,14 @@ maps (by default a range that leaves out Antarctica on the climate data tab, and
 full range on the suitability tab), ocean and lake masks, or the axis range. **Download
 plot data** saves the data passed to the plotting function, as a CSV table or (for
 maps) a NetCDF file; while the file is made, the button shows that it is busy and
-ignores further clicks.
+ignores further clicks. For variance decompositions, and time series with uncertainty
+bands, **Download uncertainty results** saves the uncertainty by source shown in the
+plot as a CSV table. For a time series, the table gives the limits of the bands, for
+each group plotted separately, as calculated by
+:meth:`~climepi.ClimEpiDatasetAccessor.uncertainty_interval_decomposition`. For a
+variance decomposition, it gives the variance from each source and its fraction of the
+total, as calculated by
+:meth:`~climepi.ClimEpiDatasetAccessor.variance_decomposition`.
 
 Select **Download notebook** to download a Jupyter notebook with the code for the
 climate data, plots, suitability model and model run in your session, so that you can
