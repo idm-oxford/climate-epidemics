@@ -548,7 +548,7 @@ def _check_limits(size: RetrievalSize, limits: RetrievalLimits, kept: int) -> No
             f"This selection needs about {_size_text(largest)}, and the data already "
             f"retrieved in this session take up {_size_text(kept)}. Together they are "
             f"over this app's limit of {_size_text(limits.session_size)} per session. "
-            "Choose a smaller selection, or reload the page to start a new session."
+            "Choose a smaller selection, or remove datasets from the session first."
         )
 
 

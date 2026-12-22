@@ -25,10 +25,10 @@ Without ``enable_local_files`` (or with ``--no-local-files`` on the command line
 below), retrieval is limited to 2 GB per retrieval, 5 GB per session, 2 retrievals at
 once (by all users of the app) and 30 minutes per retrieval, so that it can be offered
 in an app served to others. Data that a session retrieved earlier count towards its
-limit until they are no longer used. Sizes are estimated first and checked again once
-the data are saved, as ISIMIP and GLENS only give the size of compressed files. A
-retrieval that is out of time stops when its current step (e.g. a request to the server)
-ends, so it can run slightly over. With ``enable_local_files``, there are no such
+limit until they are removed from the session (see **Remove dataset** below). Sizes are
+estimated first and checked again once the data are saved, as ISIMIP and GLENS only give
+the size of compressed files. A retrieval that is out of time stops when its current
+step (e.g. a request to the server) ends, so it can run slightly over. With ``enable_local_files``, there are no such
 limits, and app users can download any amount of data to the computer. The app then logs
 a warning if another ``address`` is passed.
 
