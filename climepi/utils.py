@@ -4,6 +4,9 @@ from typing import Hashable
 
 import xarray as xr
 
+# How NetCDF classic and NetCDF-4 (HDF5) files begin.
+_NETCDF_SIGNATURES = (b"CDF", b"\x89HDF\r\n\x1a\n")
+
 
 def add_var_attrs_from_other(
     ds: xr.Dataset, ds_from: xr.Dataset, var: Hashable | list[Hashable] | None = None

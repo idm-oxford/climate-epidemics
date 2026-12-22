@@ -30,9 +30,8 @@ from climepi.app._components import (
 )
 from climepi.app._notebook import ClimateSource
 from climepi.climdata._utils import _drop_string_width_encodings
+from climepi.utils import _NETCDF_SIGNATURES
 
-# How NetCDF classic and NetCDF-4 (HDF5) files begin.
-_NETCDF_SIGNATURES = (b"CDF", b"\x89HDF\r\n\x1a\n")
 _NETCDF_SUFFIXES = (".nc", ".nc4")
 _CSV_SUFFIX = ".csv"
 # Columns of a CSV time series, matched ignoring case and surrounding spaces, and the

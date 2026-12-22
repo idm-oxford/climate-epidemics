@@ -397,15 +397,21 @@ class TestParameterizedSuitabilityModel:
             parameters={}, suitability_function=lambda: None
         )
         for method, parent_method_name, kwargs in zip(
-            [model.run, model.plot_suitability, model.get_max_suitability],
+            [
+                model.run,
+                model.plot_suitability,
+                model.get_max_suitability,
+                model.to_netcdf,
+            ],
             [
                 "climepi.epimod._model_fitting.SuitabilityModel." + x
-                for x in ["run", "plot_suitability", "get_max_suitability"]
+                for x in ["run", "plot_suitability", "get_max_suitability", "to_netcdf"]
             ],
             [
                 {"ds_clim": "some_climate_data"},
                 {},
                 {},
+                {"path": "some_path"},
             ],
             strict=True,
         ):

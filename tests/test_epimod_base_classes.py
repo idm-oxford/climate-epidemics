@@ -4,6 +4,8 @@ Unit tests for model classes in the epimod subpackage.
 The EpiModel and SuitabilityModel classes are tested.
 """
 
+import io
+
 import holoviews as hv
 import numpy as np
 import numpy.testing as npt
@@ -330,6 +332,169 @@ class TestSuitabilityModel:
         model = epimod.SuitabilityModel(suitability_table=suitability_table)
         result = model.get_max_suitability()
         npt.assert_equal(result, 3.5)
+
+    @pytest.mark.parametrize("format", ["NETCDF4", "NETCDF3_64BIT"])
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_netcdf_round_trip(self, tmp_path, format, stream):
+        """Test that a model saved by to_netcdf is loaded by from_file."""
+        suitability_table = xr.Dataset(
+            {
+                "hello": (
+                    ("temperature", "precipitation", "sample"),
+                    np.arange(12.0).reshape(3, 2, 2),
+                    {"long_name": "Hello there"},
+                )
+            },
+            coords={
+                "temperature": [10, 15, 20],
+                "precipitation": [0, 0.5],
+                "sample": [0, 1],
+            },
+        )
+        suitability_table["temperature"].attrs["units"] = "°C"
+        path = tmp_path / "model.nc"
+        epimod.SuitabilityModel(suitability_table=suitability_table).to_netcdf(
+            path, format=format
+        )
+        model = epimod.SuitabilityModel.from_file(
+            io.BytesIO(path.read_bytes()) if stream else path
+        )
+        assert type(model) is epimod.SuitabilityModel
+        xrt.assert_identical(model.suitability_table, suitability_table)
+        assert model._suitability_var_long_name == "Hello there"
+        # The file is not left open, so it can be replaced.
+        model.to_netcdf(path)
+        xrt.assert_identical(
+            epimod.SuitabilityModel.from_file(str(path)).suitability_table,
+            suitability_table,
+        )
+
+    def test_to_netcdf_range(self, tmp_path):
+        """Test that to_netcdf refuses a model without a suitability table."""
+        model = epimod.SuitabilityModel(temperature_range=(15, 30))
+        with pytest.raises(ValueError, match="only available for suitability table"):
+            model.to_netcdf(tmp_path / "model.nc")
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "text,dims,values",
+        [
+            # Rows are sorted, and empty ones left out.
+            (
+                "Temperature , my_risk\n20,0.5\n10,0\n15,1\n,\n",
+                ["temperature"],
+                [0, 1, 0.5],
+            ),
+            (
+                "temperature,my_risk\n10,FALSE\n15,TRUE\n20,FALSE\n,\n",
+                ["temperature"],
+                [False, True, False],
+            ),
+            (
+                "precipitation,temperature,my_risk\n"
+                "0,10,1\n0,15,2\n0,20,3\n0.5,10,4\n0.5,15,5\n0.5,20,6\n",
+                ["temperature", "precipitation"],
+                [[1, 4], [2, 5], [3, 6]],
+            ),
+        ],
+    )
+    def test_from_file_csv(self, tmp_path, text, dims, values, stream):
+        """Test loading a model from a CSV file, from its path or contents."""
+        path = tmp_path / "model.csv"
+        path.write_text(text)
+        model = epimod.SuitabilityModel.from_file(
+            io.BytesIO(text.encode()) if stream else path
+        )
+        coords = {
+            "temperature": (
+                "temperature",
+                [10, 15, 20],
+                {"long_name": "Temperature", "units": "°C"},
+            ),
+            "precipitation": (
+                "precipitation",
+                [0, 0.5],
+                {"long_name": "Precipitation", "units": "mm/day"},
+            ),
+        }
+        expected = xr.Dataset(
+            {"my_risk": (dims, values, {"long_name": "My risk"})},
+            coords={dim: coords[dim] for dim in dims},
+        )
+        xrt.assert_identical(model.suitability_table, expected)
+        assert model.suitability_table["my_risk"].dtype == expected["my_risk"].dtype
+
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "cp1252"])
+    @pytest.mark.parametrize(
+        "header,name",
+        [("Rate at 25 °C (1/day)", "Rate_at_25_C_1_day"), ("%", "suitability")],
+    )
+    def test_from_file_csv_header(self, tmp_path, header, name, encoding):
+        """
+        Test using a CSV column whose name cannot be that of a NetCDF variable.
+
+        The name is kept to label plots, including from a file saved by Excel. The model
+        can be run and saved.
+        """
+        text = f"temperature,{header}\n10,0\n20,0.5\n"
+        model = epimod.SuitabilityModel.from_file(io.BytesIO(text.encode(encoding)))
+        assert list(model.suitability_table.data_vars) == [name]
+        ds_epi = model.run(xr.Dataset({"temperature": ("time", [11, 19])}))
+        npt.assert_equal(ds_epi[name].values, [0, 0.5])
+        assert ds_epi[name].attrs["long_name"] == header
+        ds_epi.to_netcdf(tmp_path / "output.nc")
+        model.to_netcdf(tmp_path / "model.nc")
+        reloaded = epimod.SuitabilityModel.from_file(tmp_path / "model.nc")
+        xrt.assert_identical(reloaded.suitability_table, model.suitability_table)
+
+    def test_netcdf_round_trip_not_finite(self, tmp_path):
+        """Test that a NetCDF file can have missing or infinite suitability values."""
+        suitability_table = xr.Dataset(
+            {"suitability": ("temperature", [0, np.nan, np.inf])},
+            coords={"temperature": [10, 20, 30]},
+        )
+        path = tmp_path / "model.nc"
+        model = epimod.SuitabilityModel(suitability_table=suitability_table)
+        model.to_netcdf(path)
+        xrt.assert_identical(
+            epimod.SuitabilityModel.from_file(path).suitability_table,
+            model.suitability_table,
+        )
+
+    @pytest.mark.parametrize(
+        "contents,message",
+        [
+            (b"", "not a readable NetCDF or CSV file"),
+            (b"a,b\n1,2\n1,2,3\n", "not a readable NetCDF or CSV file"),
+            (b"temperature,a\n10,0,0\n10,5,1\n", "more values than there are column"),
+            (b"\x89PNG\r\n", "must have a temperature column"),
+            (b"a,b\n1,2\n", "must have a temperature column"),
+            (b"temperature\n1\n2\n", "one column of suitability values"),
+            (b"temperature,a,b\n1,2,3\n", "one column of suitability values"),
+            (b"temperature,a\n1,high\n2,low\n", "must be finite numbers"),
+            (b"temperature,a\n1,0.5\n2,\n", "with none empty"),
+            (b"temperature,a\n1,0.5\n2,inf\n", "must be finite numbers"),
+            (b"temperature,a\n", "must be finite numbers"),
+            (b"temperature,a\n1,0\n1,1\n", "one row for each temperature\\."),
+            (
+                b"temperature,precipitation,a\n1,0,0\n1,0,1\n",
+                "one row for each temperature and precipitation\\.",
+            ),
+            (
+                b"temperature,precipitation,a\n1,0,0\n1,1,1\n2,0,1\n",
+                "every combination",
+            ),
+            (b"temperature,a\n1,0\n2,0\n4,1\n", "at least two temperature values"),
+            (
+                b"temperature,precipitation,a\n1,0,0\n2,0,1\n",
+                "at least two precipitation values",
+            ),
+        ],
+    )
+    def test_from_file_errors(self, contents, message):
+        """Test that from_file explains why a file cannot be used."""
+        with pytest.raises(ValueError, match=message):
+            epimod.SuitabilityModel.from_file(io.BytesIO(contents))
 
 
 @pytest.mark.parametrize(
