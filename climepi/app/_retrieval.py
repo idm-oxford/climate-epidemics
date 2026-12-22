@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, gettempdir
 from threading import Event, Lock
 from typing import Any, Callable, Literal, NamedTuple, cast
 
@@ -35,18 +35,28 @@ from climepi.app._components import (
 from climepi.app._downloads import DataExport, ExportData, RetrievedData
 from climepi.app._local_files import FolderField, check_in_root, check_save_folder
 from climepi.app._notebook import RetrievedSource
-from climepi.climdata import _base
-from climepi.climdata._data_request_class import ClimateDataRequest, SubsetPartial
-from climepi.climdata._isimip import SubsetPendingError
+from climepi.climdata import (
+    DATA_SOURCES,
+    ClimateDataRequest,
+    RetrievalSize,
+    SubsetPendingError,
+    get_climate_data_file_names,
+    get_climate_data_request,
+)
+from climepi.climdata._base import ClimateDataSource
+from climepi.climdata._data_request_class import SubsetPartial
 
 _LOG = logging.getLogger(__name__)
-# Plots of larger data may be slow, and retrieving larger subsets from sources opened
-# remotely waits for the user to confirm it.
+# Plots of larger data may be slow, and retrieving larger subsets waits for the user to
+# confirm it.
 _LARGE_SUBSET_BYTES = 2 * 1024**3
 # Seconds between updates of a retrieval's progress in the dialog.
 _PROGRESS_INTERVAL = 0.5
 _NO_COMMON_YEARS = (
     "The selected scenarios have no years in common. Retrieve them separately."
+)
+_CHOOSE_LESS = (
+    "Choose fewer years, scenarios, models or realizations, or a smaller area."
 )
 _SAVE_PLACES = {
     "Temporary folder (removed when the session ends)": "temporary",
@@ -272,14 +282,12 @@ def _prepare_download(
     with contextlib.suppress(AttributeError):
         h5py._errors.silence_errors()
     subset = request.subset.copy()
-    data_source = cast(_base.ClimateDataSource, request.source.data_source)
+    data_source = cast(ClimateDataSource, request.source.data_source)
     # Check the folder before contacting any server. The file names do not depend on
     # the coordinates found for a place.
     saved = False
     if request.folder is not None:
-        file_names = _base.get_climate_data_file_names(
-            data_source, request.frequency, subset
-        )
+        file_names = get_climate_data_file_names(data_source, request.frequency, subset)
         try:
             check_in_root(request.folder, root)
             check_save_folder(request.folder)
@@ -316,25 +324,31 @@ def _prepare_download(
     else:
         save_dir, place = request.folder, f"in {request.folder}"
     try:
-        data_request = _base.get_climate_data_request(
+        data_request = get_climate_data_request(
             data_source,
-            frequency=request.frequency,
-            subset=subset,
-            save_dir=save_dir,
+            request.frequency,
+            subset,
+            save_dir,
             max_subset_wait_time=120,
             progress=progress.report,
         )
         if saved:
             progress.report("Opening the data already saved in the folder...")
-        elif data_request.remote_open_possible:
-            with data_request.get_data(download=False) as data:
-                _check_not_empty(data)
-                _check_size(data.nbytes, save_dir, place, progress)
-                # Save the data opened remotely straight to the save directory, which
-                # is when they are downloaded. get_data would first copy them to a
-                # temporary directory on the system drive.
-                data_request._save_processed_data()
-        with data_request.get_data() as data:
+        else:
+            with contextlib.ExitStack() as stack:
+                if data_request.remote_open_possible:
+                    _check_not_empty(stack.enter_context(data_request.open_remote()))
+                size = data_request.estimate_size()
+                _check_space(size.saved, save_dir, place)
+                if not data_request.remote_open_possible:
+                    # The source files are first downloaded to the system's temporary
+                    # folder, which may be on another drive.
+                    _check_space(
+                        size.download, Path(gettempdir()), "for temporary files"
+                    )
+                _check_size(size, progress)
+                data_request.save()
+        with data_request.open() as data:
             _check_not_empty(data)
             large = data.nbytes > _LARGE_SUBSET_BYTES
     except BaseException:
@@ -348,7 +362,7 @@ def _prepare_download(
         save_dir=None if request.folder is None else str(request.folder),
     )
     return RetrievedData(
-        [save_dir / file_name for file_name in data_request.file_names],
+        data_request.paths,
         request.name,
         source,
         address,
@@ -396,21 +410,29 @@ def _size_text(size: float) -> str:
     return f"{size / 1024**3:.1f} GB"
 
 
-def _check_size(
-    size: int, folder: Path, place: str, progress: _RetrievalProgress
-) -> None:
-    # Refuse data that would not fit in the folder, and ask before saving large data.
+def _check_space(size: int | None, folder: Path, place: str) -> None:
+    # Refuse data that would not fit in a folder, if their size is known.
     free = shutil.disk_usage(folder).free
-    if size > free:
+    if size is not None and size > free:
         raise _SubsetUnavailable(
-            f"This selection is about {_size_text(size)}, more than the "
-            f"{_size_text(free)} free {place}. Choose fewer years or realizations, "
-            "or a smaller area."
+            f"This selection needs about {_size_text(size)}, more than the "
+            f"{_size_text(free)} free {place}. {_CHOOSE_LESS}"
         )
-    if size > _LARGE_SUBSET_BYTES:
+
+
+def _check_size(size: RetrievalSize, progress: _RetrievalProgress) -> None:
+    # Ask before retrieving data that are large, or whose size is unknown.
+    if size.download is None:
         progress.confirm(
-            f"This selection is about {_size_text(size)}, so retrieving it, saving it "
-            "and plotting it in the app may be slow. Continue?"
+            "The source does not give the size of this selection, so retrieving it may "
+            "be slow. Continue?"
+        )
+        return
+    largest = max(size.download, size.saved or 0)
+    if largest > _LARGE_SUBSET_BYTES:
+        progress.confirm(
+            f"This selection needs about {_size_text(largest)}, so retrieving it, and "
+            "plotting it in the app, may be slow. Continue?"
         )
 
 
@@ -444,7 +466,7 @@ class ClimateDownload:
         self._on_open = on_open
         self._allow_folders = allow_folders
         self._root = root
-        self._sources = _base.DATA_SOURCES
+        self._sources = DATA_SOURCES
         self._result: RetrievedData | None = None
         self._progress: _RetrievalProgress | None = None
         self._working = False
