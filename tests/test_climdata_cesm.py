@@ -136,87 +136,6 @@ class TestCESMDataRequest:
                 ),
             )
 
-    def test_download_remote_data(self, tmp_path):
-        """
-        Unit test for the _download_remote_data method of the CESMDataRequest class.
-
-        A dask-backed local dataset stands in for the remote data. The progress of
-        writing it to the temporary file should be reported.
-        """
-        ds = xr.Dataset(
-            data_vars={"chris": xr.DataArray(np.random.rand(6), dims=["ball"])}
-        )
-        progress = MagicMock()
-        request = CESMDataRequest(progress=progress)
-        request._temp_save_dir = tmp_path
-        request._ds = ds.chunk(ball=2)
-        request._download_remote_data()
-        assert request._temp_file_names == ["temp_data.nc"]
-        xrt.assert_identical(xr.load_dataset(tmp_path / "temp_data.nc"), ds)
-        calls = [call.args for call in progress.call_args_list]
-        assert calls[:2] == [("Downloading data...", None), ("Downloading data...", 0)]
-        assert calls[-1] == ("Downloading data...", 1)
-
-    def test_open_temp_data(self):
-        """
-        Unit test for the _open_temp_data method of the CESMDataRequest class.
-
-        Checks that chunking is applied as expected (chunks size 1 for any present of
-        member_id, model, scenario, and location, and a single chunk per file division
-        for time).
-        """
-        time_lb = xr.date_range(
-            start="2001-01-01",
-            periods=12,
-            freq="MS",
-            calendar="noleap",
-            use_cftime=True,
-        )
-        time_rb = xr.date_range(
-            start="2001-02-01",
-            periods=12,
-            freq="MS",
-            calendar="noleap",
-            use_cftime=True,
-        )
-        time_bnds = xr.DataArray(np.array([time_lb, time_rb]).T, dims=("time", "nbnd"))
-        time = time_bnds.mean(dim="nbnd")
-        ds = xr.Dataset(
-            data_vars={
-                "mark": xr.DataArray(np.random.rand(12, 4), dims=["time", "member_id"]),
-            },
-            coords={
-                "time": time,
-                "time_bnds": time_bnds,
-                "member_id": xr.DataArray(
-                    ["id1", "id2", "id3", "id4"], dims="member_id"
-                ),
-            },
-        )
-        ds.time.attrs = {"bounds": "time_bnds"}
-        ds.time.encoding = {"calendar": "noleap", "units": "days since 2000-01-01"}
-        ds["mark"] = ds["mark"].chunk({"time": 1, "member_id": 2})
-
-        with tempfile.TemporaryDirectory() as _temp_dir:
-            temp_save_dir = pathlib.Path(_temp_dir)
-            ds.to_netcdf(temp_save_dir / "temp_data.nc")
-
-            request = CESMDataRequest()
-            request._ds = ds
-            request._temp_save_dir = temp_save_dir
-            request._temp_file_names = ["temp_data.nc"]
-            request._open_temp_data()
-            xrt.assert_identical(request._ds, ds)
-            xrt.assert_identical(request._ds_temp, ds)
-            assert request._ds.chunks.mapping == {
-                "time": (12,),
-                "member_id": (1, 1, 1, 1),
-            }
-            assert (
-                "nbnd" in request._ds_temp.chunks
-            )  # time_bnds chunked in _ds_temp but not in _ds
-            request._ds_temp.close()
-
     @pytest.mark.parametrize("frequency", ["monthly", "yearly"])
     @pytest.mark.parametrize("ds_unprocessed_has_time_bnds", [True, False])
     def test_process_data(self, frequency, ds_unprocessed_has_time_bnds):
@@ -635,17 +554,12 @@ class TestGLENSDataRequest:
         mock_open_local_data,
         single_scenario,
         already_downloaded,
+        tmp_path,
     ):
         """Test the get_data method."""
 
         def _mock_open_local_data(obj, *args, **kwargs):
             if already_downloaded or mock_save_processed_data.call_count:
-                if mock_process_data.call_count < 2:
-                    # If retrieving both scenarios, reset the mock after the first
-                    # scenario so FileNotFound error is raised on second scenario (but
-                    # don't reset after second scenario to avoid interfering with final
-                    # call to _open_local_data)
-                    mock_save_processed_data.reset_mock()
                 obj._ds = MagicMock()
                 return
             raise FileNotFoundError("File not found")
@@ -663,6 +577,7 @@ class TestGLENSDataRequest:
         request = GLENSDataRequest(
             frequency="monthly",
             subset={"scenarios": ["rcp85"]} if single_scenario else None,
+            save_dir=tmp_path,
         )
         with patch.object(tempfile, "mkdtemp", side_effect=_mock_mkdtemp):
             request.get_data()
@@ -678,9 +593,8 @@ class TestGLENSDataRequest:
             assert mock_open_local_data.call_count == 2
             mock_process_data.assert_called_once()
         else:
-            # _open_local_data() should be called once at start, twice for separate
-            # get_data() calls for each of the two scenarios, and again at the end
-            assert mock_open_local_data.call_count == 6
+            # Each scenario is retrieved separately, and all are opened at the end
+            assert mock_open_local_data.call_count == 2
             assert mock_process_data.call_count == 2
 
     @patch.object(xr, "open_mfdataset", autospec=True)
@@ -868,6 +782,33 @@ class TestGLENSDataRequest:
                 message for message, _ in steps
             ] + [f"Formatted data saved to '{tmp_path}'."]
 
+    @pytest.mark.parametrize("force_remake", [False, True])
+    def test_scenario_already_saved(self, force_remake, monkeypatch, tmp_path):
+        """Test that a scenario already saved is only retrieved again if asked to."""
+        saved = []
+
+        def _save_processed_data(request):
+            saved.extend(request.paths)
+            for path in request.paths:
+                path.touch()
+
+        for name, method in [
+            ("_open_local_data", lambda request: setattr(request, "_ds", "opened")),
+            ("_find_remote_data", lambda request: None),
+            ("_download_remote_data", lambda request: None),
+            ("_open_temp_data", lambda request: None),
+            ("_process_data", lambda request: None),
+            ("_save_processed_data", _save_processed_data),
+        ]:
+            monkeypatch.setattr(GLENSDataRequest, name, method)
+        request = GLENSDataRequest(
+            subset={"years": [2020], "realizations": [0]}, save_dir=tmp_path
+        )
+        rcp85_path, sai_path = request.paths
+        rcp85_path.touch()
+        request._save(replace=force_remake)
+        assert saved == ([rcp85_path, sai_path] if force_remake else [sai_path])
+
     def test_find_remote_data_errors(self):
         """Test cases where _find_remote_data should raise an error."""
         with pytest.raises(
@@ -893,14 +834,9 @@ class TestGLENSDataRequest:
         request._subset_remote_data()
         mock_parent_subset.assert_not_called()
 
-    @patch.object(CESMDataRequest, "_download_remote_data", autospec=True)
     @patch.object(pooch, "create", autospec=True)
-    def test_download_remote_data(self, mock_pooch_create, mock_parent_download):
-        """
-        Test the _download_remote_data function.
-
-        The parent method should be overriden if full_download is False.
-        """
+    def test_download_remote_data(self, mock_pooch_create):
+        """Test the _download_remote_data function."""
         progress = MagicMock()
         request = GLENSDataRequest(frequency="daily", progress=progress)
         request._urls = [
@@ -914,7 +850,6 @@ class TestGLENSDataRequest:
             temp_save_dir / name
         )
         request._download_remote_data()
-        mock_parent_download.assert_not_called()
         assert mock_pooch_create.call_count == 3
         # Each file is counted in the progress reported.
         assert [call.args[0] for call in progress.call_args_list] == [
@@ -953,7 +888,9 @@ class TestGLENSDataRequest:
         request = GLENSDataRequest(frequency="daily")
         request._open_temp_data()
         mock_parent_open_temp_data.assert_called_once()
-        assert "preprocess" in mock_parent_open_temp_data.call_args.kwargs
+        kwargs = mock_parent_open_temp_data.call_args.kwargs
+        assert "preprocess" in kwargs
+        assert kwargs["chunks"]["member_id"] == 1
 
     @patch.object(CESMDataRequest, "_subset_remote_data", autospec=True)
     @patch.object(CESMDataRequest, "_process_data", autospec=True)

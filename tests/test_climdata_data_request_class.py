@@ -6,12 +6,15 @@ The ClimateDataRequest class is tested.
 
 import itertools
 import pathlib
+import sys
 import tempfile
+import threading
 from contextlib import nullcontext
 from unittest.mock import MagicMock, call, patch
 
 import dask
 import dask.array as da
+import distributed
 import netCDF4  # noqa (avoids warning https://github.com/pydata/xarray/issues/7259)
 import numpy as np
 import numpy.testing as npt
@@ -23,6 +26,10 @@ import climepi  # noqa
 from climepi.climdata import _utils as climdata_utils
 from climepi.climdata._data_request_class import CACHE_DIR, ClimateDataRequest
 from climepi.testing.fixtures import generate_dataset
+
+
+# Set by a task running on a dask.distributed worker, and by the test to let it finish.
+TASK_STARTED, TASK_RELEASED = threading.Event(), threading.Event()
 
 
 class Canceled(Exception):
@@ -244,127 +251,119 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
     request._save_processed_data = MagicMock()
     request._delete_temporary = MagicMock(side_effect=_delete_temp_side_effect)
 
+    steps = [
+        "_find_remote_data",
+        "_subset_remote_data",
+        "_download_remote_data",
+        "_open_temp_data",
+        "_process_data",
+        "_save_processed_data",
+        "_delete_temporary",
+    ]
+    steps_expected = []
+    messages = [
+        "Finding data on the server...",
+        "Subsetting data...",
+        "Processing data...",
+    ]
     if force_remake and not download:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Cannot force remake"):
             request.get_data(download=download, force_remake=force_remake)
-        call_counts_expected = {
-            "_open_local_data": 0,
-            "_find_remote_data": 0,
-            "_subset_remote_data": 0,
-            "_download_remote_data": 0,
-            "_open_temp_data": 0,
-            "_process_data": 0,
-            "_save_processed_data": 0,
-            "_delete_temporary": 0,
-        }
     elif not local_data_available and not download and not remote_open_possible:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="Set download=True to download the data"):
             request.get_data(download=download, force_remake=force_remake)
-        call_counts_expected = {
-            "_open_local_data": 1,
-            "_find_remote_data": 0,
-            "_subset_remote_data": 0,
-            "_download_remote_data": 0,
-            "_open_temp_data": 0,
-            "_process_data": 0,
-            "_save_processed_data": 0,
-            "_delete_temporary": 0,
-        }
     else:
         result = request.get_data(download=download, force_remake=force_remake)
-        if force_remake:
+        assert result == request._ds
+        if local_data_available and not force_remake:
             assert result == "variation"
-            assert request._ds == "variation"
-            assert request._ds_temp == "deleted"
-            call_counts_expected = {
-                "_open_local_data": 1,
-                "_find_remote_data": 1,
-                "_subset_remote_data": 1,
-                "_download_remote_data": 1,
-                "_open_temp_data": 1,
-                "_process_data": 1,
-                "_save_processed_data": 1,
-                "_delete_temporary": 1,
-            }
-        elif local_data_available:
-            assert result == "variation"
-            assert request._ds == "variation"
-            assert request._ds_temp is None
-            call_counts_expected = {
-                "_open_local_data": 1,
-                "_find_remote_data": 0,
-                "_subset_remote_data": 0,
-                "_download_remote_data": 0,
-                "_open_temp_data": 0,
-                "_process_data": 0,
-                "_save_processed_data": 0,
-                "_delete_temporary": 0,
-            }
-        elif download:
-            assert result == "variation"
-            assert request._ds == "variation"
-            assert request._ds_temp == "deleted"
-            call_counts_expected = {
-                "_open_local_data": 2,
-                "_find_remote_data": 1,
-                "_subset_remote_data": 1,
-                "_download_remote_data": 1,
-                "_open_temp_data": 1,
-                "_process_data": 1,
-                "_save_processed_data": 1,
-                "_delete_temporary": 1,
-            }
-        else:
+        elif not download:
             assert result == "flipper"
-            assert request._ds == "flipper"
-            assert request._ds_temp is None
-            call_counts_expected = {
-                "_open_local_data": 1,
-                "_find_remote_data": 1,
-                "_subset_remote_data": 1,
-                "_download_remote_data": 0,
-                "_open_temp_data": 0,
-                "_process_data": 1,
-                "_save_processed_data": 0,
-                "_delete_temporary": 0,
-            }
-    for method, count_expected in call_counts_expected.items():
-        assert getattr(request, method).call_count == count_expected, (
-            f"Method {method} called {getattr(request, method).call_count} "
-            f"times, expected {count_expected}."
-        )
+            steps_expected = ["_find_remote_data", "_subset_remote_data"]
+            steps_expected.append("_process_data")
+        elif remote_open_possible:
+            # The data are saved without a temporary copy.
+            assert result == "variation"
+            steps_expected = ["_find_remote_data", "_subset_remote_data"]
+            steps_expected += ["_process_data", "_save_processed_data"]
+        else:
+            assert result == "variation"
+            assert request._ds_temp == "deleted"
+            steps_expected = steps
+    for step in steps:
+        assert getattr(request, step).call_count == (step in steps_expected), step
+    # The saved data are looked for first (unless replacing them), and opened at the end.
+    assert request._open_local_data.call_count == (
+        0
+        if force_remake and not download
+        else 1 + ("_save_processed_data" in steps_expected and not force_remake)
+    )
     assert request._temp_save_dir is None
-    if not call_counts_expected["_find_remote_data"]:
+    if not steps_expected:
         assert events == []
-    elif call_counts_expected["_download_remote_data"]:
-        assert events == [
-            "Finding data on the server...",
-            "Subsetting data...",
-            "Processing data...",
+    elif "_open_temp_data" in steps_expected:
+        assert events == [*messages, "_open_temp_data", "_process_data"]
+    else:
+        assert events == [*messages, "_process_data"]
+
+
+def test_steps_not_repeated(tmp_path):
+    """
+    Test that finding, subsetting and processing remote data are not repeated.
+
+    Data opened remotely are saved without opening them again, and data found and
+    subsetted to download are downloaded again without repeating those steps. A step
+    that fails is repeated.
+    """
+    for remote_open_possible in (True, False):
+        request = ClimateDataRequest(save_dir=tmp_path, progress=MagicMock())
+        request.remote_open_possible = remote_open_possible
+        for step in (
+            "_find_remote_data",
+            "_download_remote_data",
             "_open_temp_data",
             "_process_data",
-        ]
-    else:
-        assert events == [
-            "Finding data on the server...",
-            "Subsetting data...",
-            "Processing data...",
-            "_process_data",
-        ]
+            "_save_processed_data",
+        ):
+            setattr(request, step, MagicMock())
+        request._subset_remote_data = MagicMock(side_effect=[TimeoutError, None])
+        with pytest.raises(TimeoutError):
+            request._save(replace=True)
+        request._save_processed_data.assert_not_called()
+        request._process_data.side_effect = lambda request=request: setattr(
+            request, "_ds", "flipper"
+        )
+        request._save(replace=True)
+        request._ds = "variation"
+        request._save(replace=True)
+        assert request._ds == "flipper"
+        assert request._save_processed_data.call_count == 2
+        assert request._subset_remote_data.call_count == 2
+        # Remote data are opened again to repeat the subsetting that failed.
+        assert request._find_remote_data.call_count == 1 + remote_open_possible
+        assert request._process_data.call_count == 2 - remote_open_possible
 
 
-@pytest.mark.parametrize("subset_before_download", [True, False])
-@pytest.mark.parametrize("download", [True, False])
-def test_get_data_console(subset_before_download, download, capsys):
+@pytest.mark.parametrize("mode", ["remote", "save_remote", "download"])
+def test_get_data_console(mode, tmp_path, capsys):
     """
     Test the progress shown in the console by the get_data method by default.
 
     Each step should be printed, followed by where the data were saved (if they were
-    downloaded), with the progress bars of steps closed.
+    saved), with the progress bars of steps closed. Data that are downloaded without
+    subsetting them first do not report that step.
     """
-    request = ClimateDataRequest(save_dir="outside/edge")
-    request.remote_open_possible = True
-    request._subset_before_download = subset_before_download
+    request = ClimateDataRequest(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1],
+        },
+        save_dir=tmp_path,
+    )
+    request.remote_open_possible = mode != "download"
+    request._subset_before_download = mode != "download"
     for method in [
         "_find_remote_data",
         "_subset_remote_data",
@@ -383,27 +382,40 @@ def test_get_data_console(subset_before_download, download, capsys):
     request._save_processed_data = MagicMock(
         side_effect=lambda: request._report_progress("Saving formatted data...", 1)
     )
-    with patch.object(climdata_utils, "tqdm") as mock_tqdm:
+    with (
+        patch.object(climdata_utils, "tqdm") as mock_tqdm,
+        patch.object(tempfile, "mkdtemp", return_value="gully") as mock_mkdtemp,
+    ):
         mock_tqdm.return_value.n = 0
-        request.get_data(download=download)
-    steps = ["Finding data on the server..."]
-    if subset_before_download:
-        steps.append("Subsetting data...")
-    if download:
-        steps.extend(
-            [
+        request.get_data(download=mode != "remote")
+    saved = ["Saving formatted data...", f"Formatted data saved to '{tmp_path}'."]
+    assert (
+        capsys.readouterr().out.splitlines()
+        == {
+            "remote": [
+                "Finding data on the server...",
+                "Subsetting data...",
+                "Processing data...",
+            ],
+            "save_remote": [
+                "Finding data on the server...",
+                "Subsetting data...",
+                "Processing data...",
+                *saved,
+            ],
+            "download": [
+                "Finding data on the server...",
                 "Downloading data...",
                 "Processing data...",
-                "Saving formatted data...",
-                f"Formatted data saved to '{pathlib.Path('outside/edge')}'.",
-            ]
-        )
-        assert mock_tqdm.call_count == 2
-        assert mock_tqdm.return_value.close.call_count == 2
-    else:
-        steps.append("Processing data...")
-        mock_tqdm.assert_not_called()
-    assert capsys.readouterr().out.splitlines() == steps
+                *saved,
+            ],
+        }[mode]
+    )
+    bars = {"remote": 0, "save_remote": 1, "download": 2}[mode]
+    assert mock_tqdm.call_count == bars
+    assert mock_tqdm.return_value.close.call_count == bars
+    # Data opened remotely are saved without a temporary copy.
+    assert mock_mkdtemp.call_count == (mode == "download")
 
 
 @patch("requests.get", autospec=True)
@@ -764,16 +776,15 @@ def test_process_data(location_mode, lon_res_set):
     "climepi.climdata._data_request_class.uuid4", return_value=MagicMock(hex="token")
 )
 @patch.object(pathlib.Path, "replace", autospec=True)
-@patch.object(pathlib.Path, "mkdir", autospec=True)
 @patch.object(xr, "save_mfdataset", autospec=True)
 @pytest.mark.parametrize("named_locations", [True, False])
 def test_save_processed_data(
-    mock_save_mfdataset, mock_mkdir, mock_replace, _, named_locations
+    mock_save_mfdataset, mock_replace, _, named_locations, tmp_path
 ):
     """
     Test the _save_processed_data method of the ClimateDataRequest class.
 
-    Files are written to temporary names unique to the save, and renamed once they are
+    Files are written to a folder unique to the save, and moved out of it once they are
     complete.
     """
     scenarios = ["overcast", "sunny"]
@@ -791,7 +802,8 @@ def test_save_processed_data(
         locations = ["lords", "gabba"]
         ds = ds.climepi.sel_geo(locations)
 
-    save_dir = "outside/edge"
+    save_dir = tmp_path / "outside" / "edge"
+    partial_dir = save_dir / ".climepi-token.part"
     progress = MagicMock()
 
     request = ClimateDataRequest(
@@ -811,9 +823,7 @@ def test_save_processed_data(
 
     request._save_processed_data()
 
-    mock_mkdir.assert_called_once_with(
-        pathlib.Path(save_dir), parents=True, exist_ok=True
-    )
+    assert list(save_dir.iterdir()) == []
     mock_save_mfdataset.return_value.compute.assert_called_once()
     progress.assert_called_once_with("Saving formatted data...", None)
 
@@ -826,10 +836,7 @@ def test_save_processed_data(
                 )
             ],
             [
-                pathlib.Path(
-                    "outside/edge/.broad_monthly_2015_2016_2018_2100_"
-                    f"{ll}_{s}_{m}_{r}.nc.token.part"
-                )
+                partial_dir / f"broad_monthly_2015_2016_2018_2100_{ll}_{s}_{m}_{r}.nc"
                 for s, m, r, ll in itertools.product(
                     scenarios, models, realizations, locations
                 )
@@ -843,18 +850,14 @@ def test_save_processed_data(
                 for s, m, r in itertools.product(scenarios, models, realizations)
             ],
             [
-                pathlib.Path(
-                    "outside/edge/.broad_monthly_2015_2016_2018_2100_all_"
-                    f"{s}_{m}_{r}.nc.token.part"
-                )
+                partial_dir / f"broad_monthly_2015_2016_2018_2100_all_{s}_{m}_{r}.nc"
                 for s, m, r in itertools.product(scenarios, models, realizations)
             ],
             compute=False,
         )
     partial_paths = mock_save_mfdataset.call_args.args[1]
     assert mock_replace.call_args_list == [
-        call(path, path.with_name(path.name[1:].removesuffix(".token.part")))
-        for path in partial_paths
+        call(path, save_dir / path.name) for path in partial_paths
     ]
 
 
@@ -864,7 +867,7 @@ def test_save_processed_data_canceled(unlink_fails, tmp_path):
     Test canceling the _save_processed_data method of the ClimateDataRequest class.
 
     The exception raised by the progress callback should be passed on. Partly written
-    files have temporary names, so later retrievals do not open them even if they
+    files are in a hidden folder, so later retrievals do not open them even if they
     cannot be removed, and are removed where possible.
     """
     ds = generate_dataset(
@@ -894,7 +897,7 @@ def test_save_processed_data_canceled(unlink_fails, tmp_path):
     request._ds = ds
     with (
         patch.object(xr, "save_mfdataset", side_effect=_save_mfdataset),
-        patch.object(pathlib.Path, "unlink", side_effect=PermissionError)
+        patch("os.unlink", side_effect=PermissionError)
         if unlink_fails
         else nullcontext(),
         pytest.raises(Canceled),
@@ -904,12 +907,68 @@ def test_save_processed_data_canceled(unlink_fails, tmp_path):
     assert not list(tmp_path.glob("*.nc"))
 
 
+def _wait_for_release(block):
+    # Wait on a worker until the test lets the task finish.
+    TASK_STARTED.set()
+    assert TASK_RELEASED.wait(30)
+    return block
+
+
+def test_save_processed_data_canceled_distributed(tmp_path):
+    """
+    Test canceling the _save_processed_data method with a dask.distributed client.
+
+    The save should stop without waiting for the tasks running, which should not leave a
+    partial file when they then finish.
+    """
+    ds = generate_dataset(
+        data_var="temperature",
+        extra_dims={"scenario": ["overcast"], "model": ["length"], "realization": [1]},
+    )
+    template = ds.temperature.chunk(time=1)
+    ds["temperature"] = template.copy(
+        data=template.data.map_blocks(_wait_for_release, meta=template.data._meta)
+    )
+
+    def _progress(message, fraction):
+        if TASK_STARTED.is_set():
+            raise Canceled
+
+    request = ClimateDataRequest(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1],
+        },
+        save_dir=tmp_path,
+        progress=_progress,
+    )
+    request._ds = ds
+    TASK_STARTED.clear()
+    TASK_RELEASED.clear()
+    # Workers with several threads open the file again to write each chunk. Closing the
+    # client waits for the tasks running to finish.
+    with distributed.Client(
+        processes=False, n_workers=1, threads_per_worker=2, dashboard_address=None
+    ):
+        try:
+            with pytest.raises(Canceled):
+                request._save_processed_data()
+            assert not TASK_RELEASED.is_set()
+        finally:
+            TASK_RELEASED.set()
+    assert not list(tmp_path.glob("*.nc"))
+    if sys.platform != "win32":  # which cannot remove a file while it is open
+        assert list(tmp_path.iterdir()) == []
+
+
 def test_save_processed_data_rename_fails(tmp_path):
     """
     Test the _save_processed_data method of the ClimateDataRequest class.
 
     If a complete file cannot be renamed (as on Windows, if a file of the same name is
-    open), the files not yet renamed are removed and the error is passed on.
+    open), the files not yet moved are removed and the error is passed on.
     """
     ds = generate_dataset(
         data_var="temperature",

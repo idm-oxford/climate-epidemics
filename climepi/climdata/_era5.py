@@ -9,11 +9,11 @@ import pandas as pd
 import xarray as xr
 
 from climepi._xcdat import center_times
-from climepi.climdata._data_request_class import RemoteDatasetRequest
+from climepi.climdata._data_request_class import ClimateDataRequest
 from climepi.climdata._utils import _standardize_names_and_units
 
 
-class ERA5DataRequest(RemoteDatasetRequest):
+class ERA5DataRequest(ClimateDataRequest):
     """
     Class for accessing and downloading ERA5 reanalysis data.
 

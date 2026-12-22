@@ -3,6 +3,7 @@
 import math
 import pathlib
 import sys
+import threading
 from unittest.mock import MagicMock, patch
 
 import dask
@@ -20,11 +21,15 @@ from climepi import climdata
 from climepi.climdata._utils import (
     _compute_with_progress,
     _ConsoleProgress,
-    _distributed_client_in_use,
+    _distributed_client,
     _fetch_with_progress,
     _PoochProgress,
     _ReportError,
 )
+
+
+# Set by a task running on a dask.distributed worker, and by the test to let it finish.
+TASK_STARTED, TASK_RELEASED = threading.Event(), threading.Event()
 
 
 class Canceled(Exception):
@@ -235,51 +240,77 @@ def test_compute_with_progress_exception(scheduler):
     assert not dask.callbacks.Callback.active
 
 
+def _wait_for_release(value):
+    # Wait on a worker until the test lets the task finish.
+    TASK_STARTED.set()
+    assert TASK_RELEASED.wait(30)
+    return value
+
+
 def test_compute_with_progress_distributed():
     """
     Test _compute_with_progress when a dask.distributed client is in use.
 
-    Clients do not run local callbacks, so the object should be computed without them,
-    reporting only the start and the end. An exception raised by the report at the end
-    is passed on, so that a canceled retrieval keeps no files.
+    Clients do not run local callbacks, so the start should be reported repeatedly until
+    the end. An exception raised by a report should stop the computation at once,
+    without waiting for the running task, and one raised by the computation or by the
+    report at the end should be passed on.
     """
-    obj = MagicMock()
-    report = MagicMock()
-    with patch.object(climdata._utils, "_distributed_client_in_use", return_value=True):
-        result = _compute_with_progress(obj, report)
-        assert result == obj.compute.return_value
-        obj.compute.assert_called_once_with()
-        assert [args.args for args in report.call_args_list] == [(0.0,), (1.0,)]
+    with distributed.Client(
+        processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None
+    ) as client:
+        fractions = []
+        assert (
+            _compute_with_progress(da.ones(10, chunks=5).sum(), fractions.append) == 10
+        )
+        assert fractions[0] == 0 and fractions[-1] == 1
+        with pytest.raises(ZeroDivisionError):
+            _compute_with_progress(dask.delayed(divmod)(1, 0), MagicMock())
 
         def cancel_at_end(fraction):
             if fraction == 1:
                 raise Canceled
 
         with pytest.raises(Canceled):
-            _compute_with_progress(obj, cancel_at_end)
+            _compute_with_progress(dask.delayed(abs)(1), cancel_at_end)
+
+        def cancel_once_started(fraction):
+            if TASK_STARTED.is_set():
+                raise Canceled
+
+        TASK_STARTED.clear()
+        TASK_RELEASED.clear()
+        waiting = dask.delayed(_wait_for_release)(1)
+        try:
+            with pytest.raises(Canceled):
+                _compute_with_progress(waiting, cancel_once_started)
+            assert not TASK_RELEASED.is_set()
+        finally:
+            TASK_RELEASED.set()
+        # The worker is free again once the task running has finished.
+        assert client.submit(abs, -2).result(timeout=30) == 2
 
 
-def test_distributed_client_in_use():
+def test_distributed_client():
     """
-    Test the _distributed_client_in_use function.
+    Test the _distributed_client function.
 
-    Should detect an active dask.distributed client (unless another scheduler is
+    Should find an active dask.distributed client (unless another scheduler is
     configured), without importing distributed if it has not been imported.
     """
-    assert not _distributed_client_in_use()
+    assert _distributed_client() is None
     with distributed.Client(
         processes=False, n_workers=1, threads_per_worker=1, dashboard_address=None
-    ):
-        assert _distributed_client_in_use()
+    ) as client:
+        assert _distributed_client() is client
         with dask.config.set(scheduler="threads"):
-            assert not _distributed_client_in_use()
-        assert _compute_with_progress(da.ones(10, chunks=5).sum(), MagicMock()) == 10
-    assert not _distributed_client_in_use()
+            assert _distributed_client() is None
+    assert _distributed_client() is None
     with (
         patch.dict(sys.modules, {"distributed": None}),
         patch.object(dask.base, "get_scheduler") as mock_get_scheduler,
     ):
-        assert not _distributed_client_in_use()
+        assert _distributed_client() is None
     mock_get_scheduler.assert_not_called()
 
 
