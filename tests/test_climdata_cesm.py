@@ -534,7 +534,7 @@ def test_preprocess_arise_dataset(frequency, scenario):
 class TestGLENSDataRequest:
     """Class for testing the GLENSDataRequest class."""
 
-    @patch.object(GLENSDataRequest, "_open_local_data", autospec=True)
+    @patch.object(GLENSDataRequest, "open", autospec=True)
     @patch.object(GLENSDataRequest, "_find_remote_data", autospec=True)
     @patch.object(GLENSDataRequest, "_subset_remote_data", autospec=True)
     @patch.object(GLENSDataRequest, "_download_remote_data", autospec=True)
@@ -551,20 +551,19 @@ class TestGLENSDataRequest:
         mock_download_remote_data,
         mock_subset_remote_data,
         mock_find_remote_data,
-        mock_open_local_data,
+        mock_open,
         single_scenario,
         already_downloaded,
         tmp_path,
     ):
         """Test the get_data method."""
 
-        def _mock_open_local_data(obj, *args, **kwargs):
+        def _mock_open(obj, *args, **kwargs):
             if already_downloaded or mock_save_processed_data.call_count:
-                obj._ds = MagicMock()
-                return
+                return MagicMock()
             raise FileNotFoundError("File not found")
 
-        mock_open_local_data.side_effect = _mock_open_local_data
+        mock_open.side_effect = _mock_open
 
         # Record the temporary directories created, to check they are removed.
         temp_dirs = []
@@ -587,14 +586,14 @@ class TestGLENSDataRequest:
         assert not any(temp_dir.exists() for temp_dir in temp_dirs)
 
         if already_downloaded:
-            mock_open_local_data.assert_called_once()
+            mock_open.assert_called_once()
             mock_process_data.assert_not_called()
         elif single_scenario:
-            assert mock_open_local_data.call_count == 2
+            assert mock_open.call_count == 2
             mock_process_data.assert_called_once()
         else:
             # Each scenario is retrieved separately, and all are opened at the end
-            assert mock_open_local_data.call_count == 2
+            assert mock_open.call_count == 2
             assert mock_process_data.call_count == 2
 
     @patch.object(xr, "open_mfdataset", autospec=True)
@@ -735,10 +734,10 @@ class TestGLENSDataRequest:
         """
         saved = set()
 
-        def _open_local_data(request, **kwargs):
+        def _open(request, **kwargs):
             if not saved.issuperset(request._subset["scenarios"]):
                 raise FileNotFoundError
-            request._ds = MagicMock()
+            return MagicMock()
 
         def _download_remote_data(request):
             request._report_progress("Downloading file 1 of 1...", 0.5)
@@ -748,7 +747,7 @@ class TestGLENSDataRequest:
             saved.update(request._subset["scenarios"])
 
         for name, method in [
-            ("_open_local_data", _open_local_data),
+            ("open", _open),
             ("_find_remote_data", lambda request: None),
             ("_download_remote_data", _download_remote_data),
             ("_open_temp_data", lambda request: None),
@@ -793,7 +792,6 @@ class TestGLENSDataRequest:
                 path.touch()
 
         for name, method in [
-            ("_open_local_data", lambda request: setattr(request, "_ds", "opened")),
             ("_find_remote_data", lambda request: None),
             ("_download_remote_data", lambda request: None),
             ("_open_temp_data", lambda request: None),
@@ -806,7 +804,8 @@ class TestGLENSDataRequest:
         )
         rcp85_path, sai_path = request.paths
         rcp85_path.touch()
-        request._save(replace=force_remake)
+        monkeypatch.setattr(xr, "open_mfdataset", MagicMock())
+        request.get_data(force_remake=force_remake)
         assert saved == ([rcp85_path, sai_path] if force_remake else [sai_path])
 
     @patch("requests.Session", autospec=True)
@@ -860,7 +859,7 @@ class TestGLENSDataRequest:
         progress.assert_called_with(
             "Scenario sai (2 of 2): Checking file sizes...", 0.5
         )
-        request._save(replace=True)
+        request.save()
         assert found == ["rcp85", "sai"]
 
     def test_find_remote_data_errors(self):

@@ -130,6 +130,31 @@ original global files. This can be practical for large regions or when the
 queue is busy, but even a request for one year can transfer several GB per
 model and scenario. Both methods reuse previously processed data.
 
+The data available from each source are described by the classes in
+``climdata.DATA_SOURCES``. To see how much data a retrieval involves before starting it,
+create a request with :py:meth:`climdata.get_climate_data_request()
+<climepi.climdata.get_climate_data_request()>`, which takes the same options, and
+estimate its size (this does not download the data):
+
+.. code-block:: python
+
+    lens2 = climdata.DATA_SOURCES["lens2"]
+    lens2.available_scenarios  # ["ssp370"]
+    lens2.year_limits(scenarios=["ssp370"], realizations=[0, 1])  # (1850, 2100)
+
+    request = climdata.get_climate_data_request(
+        "lens2",
+        frequency="monthly",
+        subset={"years": [2030], "realizations": [0, 1]},
+    )
+    size = request.estimate_size()  # size.download and size.saved, in bytes
+
+    request.save()  # downloads the data, replacing any saved earlier
+    ds_lens2 = request.open()
+
+The size to download is approximate, and either size is ``None`` if it is not known. For
+GLENS and ISIMIP, the size of the saved data is only known once they are downloaded.
+
 See the documentation for
 :py:meth:`climdata.get_climate_data() <climepi.climdata.get_climate_data()>` for details
 of data sources and subsetting options. Example datasets are also provided (see the

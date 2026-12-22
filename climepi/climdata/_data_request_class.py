@@ -67,8 +67,8 @@ class RetrievalSize(NamedTuple):
         cloud (LENS2, ARISE-SAI and ERA5) are measured uncompressed and without the
         rest of the stored chunks that they are read from.
     saved : int or None
-        Size in bytes of the formatted data (in memory, and about the same once saved),
-        or None if it is unknown before downloading the data (GLENS and ISIMIP).
+        Size in bytes of the formatted data, without the few tens of kB that each file
+        adds, or None if it is unknown before downloading the data (GLENS and ISIMIP).
     """
 
     download: int | None
@@ -77,36 +77,20 @@ class RetrievalSize(NamedTuple):
 
 class ClimateDataRequest:
     """
-    Class for accessing and downloading climate data.
+    Request for a subset of climate data from a data source.
 
-    The `get_data` method controls the process of finding,  downloading and formatting
-    the data. Intended to be subclassed for specific data sources. Subclasses should
-    define the below class attributes, as well as overriding and/or extending the
-    methods as necessary.
+    Create a request with :func:`climepi.climdata.get_climate_data_request`, which
+    chooses the class for the data source. The `get_data` method opens the data, first
+    finding, downloading and formatting them if they are not already saved, and the
+    other methods do so in separate steps. The data are found on the server at most once
+    per request.
 
-    Class attributes
-    ----------------
-    data_source: str
-        Name of the data source (e.g. 'lens2', 'isimip').
-    remote_open_possible: bool
-        Whether it is possible to lazily open the remote data as an xarray dataset (i.e.
-        without first downloading the data), e.g. if the data are stored in a cloud-based
-        file system.
-    available_years: list or array-like of int
-        Available years for which data can be retrieved.
-    available_scenarios: list or array-like of str
-        Available scenarios for which data can be retrieved.
-    optional_scenarios: list or array-like of str
-        Additional scenarios that can be requested but are not retrieved by default.
-    available_models: list or array-like of str
-        Available models for which data can be retrieved.
-    available_realizations: list or array-like of int
-        Available realizations for which data can be retrieved (labeled as integers
-        from 0).
-    lon_res: float
-        Longitude resolution of the data (degrees).
-    lat_res: float
-        Latitude resolution of the data (degrees).
+    The attributes describe the data available from a source, and can be used without
+    making a request, through the classes in ``climepi.climdata.DATA_SOURCES``.
+
+    The class for each data source within climepi is a subclass, which defines these
+    attributes and overrides and/or extends the private methods as necessary. These
+    methods may change, so defining subclasses in other code is not supported.
 
     Parameters
     ----------
@@ -166,8 +150,32 @@ class ClimateDataRequest:
         progress, the fraction of the step completed (between 0 and 1, otherwise
         None). It is called whenever the step changes and repeatedly during long steps.
         An exception raised by the function stops the retrieval (removing temporary
-        files) and is passed on to the caller of `get_data`. If not provided, each
+        files) and is passed on to the caller of the method. If not provided, each
         step is printed, with a progress bar for steps with measurable progress.
+
+    Attributes
+    ----------
+    data_source: str
+        Name of the data source (e.g. 'lens2', 'isimip').
+    remote_open_possible: bool
+        Whether it is possible to lazily open the remote data as an xarray dataset (i.e.
+        without first downloading the data), e.g. if the data are stored in a
+        cloud-based file system.
+    available_years: list or array-like of int
+        Available years for which data can be retrieved.
+    available_scenarios: list or array-like of str
+        Available scenarios for which data can be retrieved.
+    optional_scenarios: list or array-like of str
+        Additional scenarios that can be requested but are not retrieved by default.
+    available_models: list or array-like of str
+        Available models for which data can be retrieved.
+    available_realizations: list or array-like of int
+        Available realizations for which data can be retrieved (labeled as integers
+        from 0).
+    lon_res: float
+        Longitude resolution of the data (degrees).
+    lat_res: float
+        Latitude resolution of the data (degrees).
     """
 
     data_source: str = ""
@@ -232,11 +240,12 @@ class ClimateDataRequest:
         pydantic.TypeAdapter(Subset).validate_python(subset_full)
         self._subset = subset_full
         self._ds: xr.Dataset | None = None
-        # The steps of a retrieval already done, which are not repeated: the processed
-        # dataset opened remotely, or (for data to download) finding and subsetting.
-        self._ds_remote: xr.Dataset | None = None
-        self._remote_size: int | None = None
+        # The steps of a retrieval already done, which are not repeated: finding the
+        # data (and also subsetting and processing data that are opened remotely,
+        # leaving them in the _ds attribute), subsetting data to download, and getting
+        # sizes.
         self._found = False
+        self._remote_size: int | None = None
         self._subsetted = False
         self._size: RetrievalSize | None = None
         self._temp_save_dir: pathlib.Path | None = None
@@ -253,7 +262,7 @@ class ClimateDataRequest:
     @property
     def file_name_da(self) -> xr.DataArray:
         """
-        Get and xarray DataArray defining file names for saving and retrieving the data.
+        Get an xarray DataArray defining file names for saving and retrieving the data.
 
         Defines an xarray DataArray mapping each scenario/model/realization combination
         to a file name for saving and retrieving the corresponding data (without the
@@ -395,26 +404,45 @@ class ClimateDataRequest:
             raise ValueError("Cannot force remake if download is False.")
         if not force_remake:
             try:
-                self._open_local_data(**kwargs)
-                assert self._ds is not None
-                return self._ds
+                return self.open(**kwargs)
             except FileNotFoundError:
                 pass
-        if not self.remote_open_possible and not download:
+        if not download:
+            return self.open_remote()
+        self._save(replace=force_remake)
+        return self.open(**kwargs)
+
+    def open_remote(self) -> xr.Dataset:
+        """
+        Lazily open the processed data without downloading them.
+
+        Only possible if the `remote_open_possible` attribute is True (for LENS2,
+        ARISE-SAI and ERA5 data).
+
+        Returns
+        -------
+        xarray.Dataset
+            Processed data (lazily opened from the remote files). Changing this dataset
+            does not change the data that are saved.
+
+        Raises
+        ------
+        ValueError
+            If the data cannot be opened remotely.
+        """
+        if not self.remote_open_possible:
             raise ValueError(
-                "It is not possible to lazily load the remote data. Set download=True "
-                "to download the data."
+                "It is not possible to lazily load the remote data. Download the data "
+                "instead (with download=True in get_climate_data, or the save method "
+                "of a request)."
             )
-        if download:
-            self._save(replace=force_remake)
-            self._open_local_data(**kwargs)
-        else:
-            try:
-                self._open_remote_data()
-            finally:
-                self._end_progress()
+        try:
+            self._open_remote_data()
+        finally:
+            self._end_progress()
         assert self._ds is not None
-        return self._ds
+        # The copy closes any remote files that the original would.
+        return self._ds.copy(deep=True)
 
     def estimate_size(self) -> RetrievalSize:
         """
@@ -436,19 +464,84 @@ class ClimateDataRequest:
                 self._end_progress()
         return self._size
 
+    def save(self) -> None:
+        """
+        Retrieve the data and save them to the `save_dir` directory.
+
+        Any of the files already saved are replaced (see `get_data` to only retrieve
+        data that are not saved yet).
+        """
+        self._save(replace=True)
+
+    def open(self, **kwargs: Any) -> xr.Dataset:
+        """
+        Lazily open the data from the files saved in the `save_dir` directory.
+
+        Parameters
+        ----------
+        **kwargs
+            Additional keyword arguments to pass to the xarray.open_mfdataset function.
+
+        Returns
+        -------
+        xarray.Dataset
+            Processed data (lazily opened from the saved files).
+
+        Raises
+        ------
+        FileNotFoundError
+            If any of the files is missing.
+        """
+        # Check for missing files without opening any, since HDF5 prints an error trace
+        # when asked to open a missing file.
+        paths = self.paths
+        missing = [path.name for path in paths if not path.exists()]
+        if missing:
+            raise FileNotFoundError(
+                f"Formatted data files not found in '{self._save_dir}': "
+                f"{', '.join(missing)}"
+            )
+        locations = self._subset["locations"]
+        scenarios = self._subset["scenarios"]
+        models = self._subset["models"]
+        realizations = self._subset["realizations"]
+        ds = xr.open_mfdataset(
+            paths,
+            **{
+                "data_vars": "minimal",
+                "chunks": {},
+                "coords": "minimal",  # will become xarray default
+                "compat": "override",  # will become xarray default
+                **kwargs,
+            },
+        )
+        _drop_string_width_encodings(ds)
+        if "time_bnds" in ds:
+            # Load time bounds to avoid errors saving to file (since no encoding set)
+            ds.time_bnds.load()
+        # Ensure that the dataset is ordered as provided in the subsetting options
+        ds = ds.sel(
+            realization=realizations,
+            scenario=scenarios,
+            model=models,
+        )
+        if locations is not None:
+            ds = ds.sel(location=locations)
+        return ds
+
     def _get_size(self) -> RetrievalSize:
         # Find the data, and get the size of the data to download and save.
         if self.remote_open_possible:
             self._open_remote_data()
-            assert self._ds_remote is not None
-            return RetrievalSize(self._remote_size, self._ds_remote.nbytes)
+            assert self._ds is not None
+            return RetrievalSize(self._remote_size, self._ds.nbytes)
         self._find_downloads()
         return RetrievalSize(self._get_download_size(), None)
 
     def _open_remote_data(self) -> None:
         # Lazily open, subset and process the remote data, if this has not already been
         # done, and store the processed dataset in the _ds attribute.
-        if self._ds_remote is None:
+        if not self._found:
             self._report_progress("Finding data on the server...")
             self._find_remote_data()
             self._report_progress("Subsetting data...")
@@ -456,8 +549,7 @@ class ClimateDataRequest:
             self._remote_size = self._get_download_size()
             self._report_progress("Processing data...")
             self._process_data()
-            self._ds_remote = self._ds
-        self._ds = self._ds_remote
+            self._found = True
 
     def _find_downloads(self) -> None:
         # Find the data to download, if this has not already been done.
@@ -525,45 +617,6 @@ class ClimateDataRequest:
             if remaining <= 0:
                 return
             time.sleep(min(remaining, 1))
-
-    def _open_local_data(self, **kwargs: Any) -> None:
-        # Open the data from the local files, and store the dataset in the _ds
-        # attribute. Raise FileNotFoundError without opening any file if any are
-        # missing, since HDF5 prints an error trace when asked to open a missing file.
-        paths = self.paths
-        missing = [path.name for path in paths if not path.exists()]
-        if missing:
-            raise FileNotFoundError(
-                f"Formatted data files not found in '{self._save_dir}': "
-                f"{', '.join(missing)}"
-            )
-        locations = self._subset["locations"]
-        scenarios = self._subset["scenarios"]
-        models = self._subset["models"]
-        realizations = self._subset["realizations"]
-        ds = xr.open_mfdataset(
-            paths,
-            **{
-                "data_vars": "minimal",
-                "chunks": {},
-                "coords": "minimal",  # will become xarray default
-                "compat": "override",  # will become xarray default
-                **kwargs,
-            },
-        )
-        _drop_string_width_encodings(ds)
-        if "time_bnds" in ds:
-            # Load time bounds to avoid errors saving to file (since no encoding set)
-            ds.time_bnds.load()
-        # Ensure that the dataset is ordered as provided in the subsetting options
-        ds = ds.sel(
-            realization=realizations,
-            scenario=scenarios,
-            model=models,
-        )
-        if locations is not None:
-            ds = ds.sel(location=locations)
-        self._ds = ds
 
     def _find_remote_data(self) -> None:
         # Method for finding the data on the remote server to be implemented in

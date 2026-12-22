@@ -1,4 +1,4 @@
-"""Module defining get_climate_data and get_climate_data_file_names functions."""
+"""Module defining the climate data sources and functions for retrieving data."""
 
 import os
 from collections.abc import Callable
@@ -23,6 +23,20 @@ ClimateDataSource = Literal[
     "lens2", "arise", "glens", "isimip", "isimip3a", "isimip4a", "isimip4b", "era5"
 ]
 
+# Class of each supported data source, which describes the data available (e.g.
+# DATA_SOURCES["lens2"].available_scenarios), in the order that the sources are listed
+# to users. Documented in docs/api.rst.
+DATA_SOURCES: dict[str, type[ClimateDataRequest]] = {
+    "lens2": LENS2DataRequest,
+    "arise": ARISEDataRequest,
+    "glens": GLENSDataRequest,
+    "isimip": ISIMIPDataRequest,
+    "isimip3a": ISIMIP3aDataRequest,
+    "isimip4a": ISIMIP4aDataRequest,
+    "isimip4b": ISIMIP4bDataRequest,
+    "era5": ERA5DataRequest,
+}
+
 
 def get_climate_data(
     data_source: ClimateDataSource,
@@ -35,6 +49,7 @@ def get_climate_data(
     max_subset_wait_time: float = 20,
     *,
     subset_method: Literal["remote", "local"] = "remote",
+    progress: Callable[[str, float | None], None] | None = None,
     **kwargs: Any,
 ) -> xr.Dataset:
     """
@@ -242,6 +257,10 @@ def get_climate_data(
         queue. Local subsetting skips the queue and can use several GB of temporary
         disk space per model, scenario and time block. Both methods use the same
         processed cache files. Global requests use the original files.
+    progress : callable, optional
+        Function called with a message naming each step of a retrieval and the fraction
+        of it completed (or None), instead of printing them. An exception raised by the
+        function stops the retrieval. See :class:`~climepi.climdata.ClimateDataRequest`.
     **kwargs
         Additional keyword arguments to pass to :func:`xarray.open_mfdataset` when
         opening downloaded data files.
@@ -251,17 +270,83 @@ def get_climate_data(
     xarray.Dataset
         Formatted climate dataset.
     """
-    request = _get_data_request(
-        data_source=data_source,
-        frequency=frequency,
-        subset=subset,
-        save_dir=save_dir,
+    request = get_climate_data_request(
+        data_source,
+        frequency,
+        subset,
+        save_dir,
         subset_check_interval=subset_check_interval,
         max_subset_wait_time=max_subset_wait_time,
         subset_method=subset_method,
+        progress=progress,
     )
     ds_clim = request.get_data(download=download, force_remake=force_remake, **kwargs)
     return ds_clim
+
+
+def get_climate_data_request(
+    data_source: ClimateDataSource,
+    frequency: Literal["daily", "monthly", "yearly"] = "monthly",
+    subset: SubsetPartial | None = None,
+    save_dir: str | os.PathLike | None = None,
+    *,
+    subset_check_interval: float = 10,
+    max_subset_wait_time: float = 20,
+    subset_method: Literal["remote", "local"] = "remote",
+    progress: Callable[[str, float | None], None] | None = None,
+) -> ClimateDataRequest:
+    """
+    Create a request for climate projection or reanalysis data.
+
+    The request can be used to estimate the size of the data before retrieving them,
+    and to save and open them in separate steps. Creating it does not contact any
+    server. Use :func:`~climepi.climdata.get_climate_data` to retrieve data in one step.
+
+    Parameters
+    ----------
+    data_source : str
+        Data source to retrieve data from. See
+        :func:`~climepi.climdata.get_climate_data` for supported sources.
+    frequency : str, optional
+        Frequency of the data to retrieve. Should be one of 'daily', 'monthly' or
+        'yearly' (default is 'monthly').
+    subset : dict, optional
+        Dictionary of data subsetting options. See
+        :func:`~climepi.climdata.get_climate_data` for details.
+    save_dir : str or pathlib.Path, optional
+        Directory to which downloaded data are saved to and accessed from. If not
+        provided, a directory within the OS cache directory is used.
+    subset_check_interval, max_subset_wait_time, subset_method
+        Options for ISIMIP data only. See :func:`~climepi.climdata.get_climate_data`
+        for details.
+    progress : callable, optional
+        Function called with a message naming each step of a retrieval and the fraction
+        of it completed (or None), instead of printing them. An exception raised by the
+        function stops the retrieval. See :class:`~climepi.climdata.ClimateDataRequest`.
+
+    Returns
+    -------
+    ClimateDataRequest
+        Request for the data.
+    """
+    if data_source not in DATA_SOURCES:
+        raise ValueError(f"Data source '{data_source}' not supported.")
+    kwargs: dict[str, Any] = {}
+    if data_source.startswith("isimip"):
+        kwargs.update(
+            subset_check_interval=subset_check_interval,
+            max_subset_wait_time=max_subset_wait_time,
+            subset_method=subset_method,
+        )
+    elif subset_method != "remote":
+        raise ValueError("subset_method is only available for ISIMIP data sources.")
+    return DATA_SOURCES[data_source](
+        frequency=frequency,
+        subset=subset,
+        save_dir=save_dir,
+        progress=progress,
+        **kwargs,
+    )
 
 
 def get_climate_data_file_names(
@@ -297,50 +382,4 @@ def get_climate_data_file_names(
     list of str
         List of file names of formatted climate data files.
     """
-    request = _get_data_request(
-        data_source=data_source,
-        frequency=frequency,
-        subset=subset,
-    )
-    file_names = request.file_names
-    return file_names
-
-
-def _data_request_classes() -> dict[str, type[ClimateDataRequest]]:
-    # Map each supported data source to its data request class, in the order the
-    # sources are listed to users.
-    return {
-        "lens2": LENS2DataRequest,
-        "arise": ARISEDataRequest,
-        "glens": GLENSDataRequest,
-        "isimip": ISIMIPDataRequest,
-        "isimip3a": ISIMIP3aDataRequest,
-        "isimip4a": ISIMIP4aDataRequest,
-        "isimip4b": ISIMIP4bDataRequest,
-        "era5": ERA5DataRequest,
-    }
-
-
-def _get_data_request(
-    data_source: ClimateDataSource,
-    *args: Any,
-    subset_check_interval: float = 10,
-    max_subset_wait_time: float = 20,
-    subset_method: Literal["remote", "local"] = "remote",
-    progress: Callable[[str, float | None], None] | None = None,
-    **kwargs: Any,
-) -> ClimateDataRequest:
-    # Create a data request for the data source. The progress callback (see
-    # ClimateDataRequest) is passed to the data request of every source.
-    data_request_classes = _data_request_classes()
-    if data_source not in data_request_classes:
-        raise ValueError(f"Data source '{data_source}' not supported.")
-    if data_source.startswith("isimip"):
-        kwargs.update(
-            subset_check_interval=subset_check_interval,
-            max_subset_wait_time=max_subset_wait_time,
-            subset_method=subset_method,
-        )
-    elif subset_method != "remote":
-        raise ValueError("subset_method is only available for ISIMIP data sources.")
-    return data_request_classes[data_source](*args, progress=progress, **kwargs)
+    return get_climate_data_request(data_source, frequency, subset).file_names

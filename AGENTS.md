@@ -8,7 +8,8 @@ climate-sensitive epidemiological models.
 - `climepi/_core.py`: the `.climepi` xarray accessor (temporal averaging, `sel_geo`,
   ensemble statistics, plotting).
 - `climepi/climdata/`: climate data retrieval. Each source subclasses
-  `ClimateDataRequest` (`_data_request_class.py`) and is registered in `_base.py`.
+  `ClimateDataRequest` (`_data_request_class.py`) and is registered in `DATA_SOURCES`
+  in `_base.py`.
   Example datasets are defined in `_examples.py`.
 - `climepi/epimod/`: epidemiological models. `climepi/app/`: the web app.
 - `tests/test_<subpackage>_<module>.py` mirrors the modules.

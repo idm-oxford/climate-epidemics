@@ -316,7 +316,7 @@ def _prepare_download(
     else:
         save_dir, place = request.folder, f"in {request.folder}"
     try:
-        data_request = _base._get_data_request(
+        data_request = _base.get_climate_data_request(
             data_source,
             frequency=request.frequency,
             subset=subset,
@@ -444,7 +444,7 @@ class ClimateDownload:
         self._on_open = on_open
         self._allow_folders = allow_folders
         self._root = root
-        self._sources = _base._data_request_classes()
+        self._sources = _base.DATA_SOURCES
         self._result: RetrievedData | None = None
         self._progress: _RetrievalProgress | None = None
         self._working = False

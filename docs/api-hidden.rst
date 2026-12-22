@@ -15,6 +15,16 @@
    climepi.ClimEpiDatasetAccessor.yearly_average
    climepi.ClimEpiDatasetAccessor.yearly_portion_suitable
 
+   climepi.climdata.ClimateDataRequest.estimate_size
+   climepi.climdata.ClimateDataRequest.get_data
+   climepi.climdata.ClimateDataRequest.open
+   climepi.climdata.ClimateDataRequest.open_remote
+   climepi.climdata.ClimateDataRequest.save
+   climepi.climdata.ClimateDataRequest.year_limits
+   climepi.climdata.ClimateDataRequest.file_name_da
+   climepi.climdata.ClimateDataRequest.file_names
+   climepi.climdata.ClimateDataRequest.paths
+
    climepi.epimod.EpiModel.run
 
    climepi.epimod.SuitabilityModel.run

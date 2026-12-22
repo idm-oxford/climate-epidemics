@@ -219,10 +219,10 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
     request.data_source = data_source
     request.remote_open_possible = remote_open_possible
 
-    def _open_local_data_side_effect():
-        if not local_data_available and request._ds is None:
+    def _open_side_effect():
+        if not local_data_available and not request._save_processed_data.called:
             raise FileNotFoundError
-        request._ds = "variation"
+        return "variation"
 
     def _find_remote_data_side_effect():
         if request.remote_open_possible:
@@ -239,14 +239,15 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
 
     def _process_data_side_effect():
         events.append("_process_data")
-        request._ds = "flipper"
+        request._ds = MagicMock()
+        request._ds.copy.return_value = "flipper"
 
     def _delete_temp_side_effect():
         request._temp_save_dir.rmdir()
         request._temp_save_dir = None
         request._ds_temp = "deleted"
 
-    request._open_local_data = MagicMock(side_effect=_open_local_data_side_effect)
+    request.open = MagicMock(side_effect=_open_side_effect)
     request._find_remote_data = MagicMock(side_effect=_find_remote_data_side_effect)
     request._subset_remote_data = MagicMock(side_effect=_subset_remote_data_side_effect)
     request._get_download_size = MagicMock(return_value=8)
@@ -275,33 +276,28 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
         with pytest.raises(ValueError, match="Cannot force remake"):
             request.get_data(download=download, force_remake=force_remake)
     elif not local_data_available and not download and not remote_open_possible:
-        with pytest.raises(ValueError, match="Set download=True to download the data"):
+        with pytest.raises(ValueError, match="not possible to lazily load"):
             request.get_data(download=download, force_remake=force_remake)
     else:
         result = request.get_data(download=download, force_remake=force_remake)
-        assert result == request._ds
-        if local_data_available and not force_remake:
-            assert result == "variation"
-        elif not download:
-            assert result == "flipper"
-            steps_expected = ["_find_remote_data", "_subset_remote_data"]
-            steps_expected.append("_process_data")
-        elif remote_open_possible:
-            # The data are saved without a temporary copy.
-            assert result == "variation"
-            steps_expected = ["_find_remote_data", "_subset_remote_data"]
-            steps_expected += ["_process_data", "_save_processed_data"]
-        else:
-            assert result == "variation"
+        retrieved = force_remake or not local_data_available
+        assert result == ("variation" if download or not retrieved else "flipper")
+        if retrieved and not remote_open_possible:
             assert request._ds_temp == "deleted"
             steps_expected = steps
+        elif retrieved:
+            # Data opened remotely are saved without a temporary copy.
+            steps_expected = [
+                "_find_remote_data",
+                "_subset_remote_data",
+                "_process_data",
+                *(["_save_processed_data"] if download else []),
+            ]
     for step in steps:
         assert getattr(request, step).call_count == (step in steps_expected), step
-    # The saved data are looked for first (unless replacing them), and opened at the end.
-    assert request._open_local_data.call_count == (
-        0
-        if force_remake and not download
-        else 1 + ("_save_processed_data" in steps_expected and not force_remake)
+    # Saved data are looked for first (unless replacing them), and opened once saved.
+    assert request.open.call_count == (
+        (not force_remake) + ("_save_processed_data" in steps_expected)
     )
     assert request._temp_save_dir is None
     if not steps_expected:
@@ -310,6 +306,91 @@ def test_get_data(remote_open_possible, download, local_data_available, force_re
         assert events == [*messages, "_open_temp_data", "_process_data"]
     else:
         assert events == [*messages, "_process_data"]
+
+
+def test_save_and_open(tmp_path):
+    """
+    Test retrieving data with separate steps, from opening them remotely to the end.
+
+    The remote data should be found once. Files already saved should be replaced by the
+    save method, but not by the get_data method, which opens them.
+    """
+    ds = generate_dataset(
+        extra_dims={"scenario": ["overcast"], "model": ["length"], "realization": [1]}
+    )
+    request = ClimateDataRequest(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1],
+        },
+        save_dir=tmp_path,
+    )
+    with pytest.raises(ValueError, match="not possible to lazily load"):
+        request.open_remote()
+    request.remote_open_possible = True
+    request._find_remote_data = MagicMock(
+        side_effect=lambda: setattr(
+            request, "_ds", ds.assign(temperature=ds.temperature.chunk())
+        )
+    )
+    request._subset_remote_data = MagicMock()
+    with request.open_remote() as remote:
+        npt.assert_equal(remote.temperature.values, ds.temperature.values)
+        assert remote.nbytes == request.estimate_size().saved
+        [path] = request.paths
+        assert path == tmp_path / request.file_names[0]
+        with pytest.raises(FileNotFoundError):
+            request.open()
+        path.write_text("old data")
+        request.save()
+        with request.open() as saved:
+            xrt.assert_identical(saved, remote)
+    request._find_remote_data.assert_called_once()
+    modified = path.stat().st_mtime_ns
+    request.get_data().close()
+    assert path.stat().st_mtime_ns == modified
+
+
+def test_open_remote_copy(tmp_path):
+    """
+    Test that the open_remote method returns a separate dataset.
+
+    Changing or closing it should not change the data saved, but closing it should close
+    the remote files.
+    """
+    ds = generate_dataset(
+        extra_dims={"scenario": ["overcast"], "model": ["length"], "realization": [1]}
+    )
+    expected = ds.copy(deep=True)
+    request = ClimateDataRequest(
+        subset={
+            "years": [2015],
+            "scenarios": ["overcast"],
+            "models": ["length"],
+            "realizations": [1],
+        },
+        save_dir=tmp_path,
+    )
+    request.remote_open_possible = True
+    request._find_remote_data = MagicMock(
+        side_effect=lambda: setattr(request, "_ds", ds)
+    )
+    request._subset_remote_data = MagicMock()
+    request._process_data = MagicMock()
+    close = MagicMock()
+    ds.set_close(close)
+    with request.open_remote() as remote:
+        remote["temperature"][:] = 0
+        remote["temperature"].attrs["units"] = "K"
+        remote["extra"] = 1
+        close.assert_not_called()
+    close.assert_called_once()
+    request.save()
+    with request.open() as saved:
+        xrt.assert_identical(saved.temperature.compute(), expected.temperature)
+        assert "extra" not in saved
 
 
 def test_steps_not_repeated(tmp_path):
@@ -334,14 +415,13 @@ def test_steps_not_repeated(tmp_path):
             setattr(request, step, MagicMock())
         request._subset_remote_data = MagicMock(side_effect=[TimeoutError, None])
         with pytest.raises(TimeoutError):
-            request._save(replace=True)
+            request.save()
         request._save_processed_data.assert_not_called()
         request._process_data.side_effect = lambda request=request: setattr(
             request, "_ds", "flipper"
         )
-        request._save(replace=True)
-        request._ds = "variation"
-        request._save(replace=True)
+        request.save()
+        request.save()
         assert request._ds == "flipper"
         assert request._save_processed_data.call_count == 2
         assert request._subset_remote_data.call_count == 2
@@ -386,7 +466,7 @@ def test_estimate_size(tmp_path, capsys):
     size = request.estimate_size()
     assert size == RetrievalSize(download=ds.nbytes, saved=ds.isel(time=[0]).nbytes)
     assert request.estimate_size() is size
-    request._save(replace=True)
+    request.save()
     request._find_remote_data.assert_called_once()
     assert capsys.readouterr().out.splitlines()[:3] == [
         "Finding data on the server...",
@@ -434,12 +514,12 @@ def test_get_data_console(mode, tmp_path, capsys):
     ]:
         setattr(request, method, MagicMock())
     # The saved data are opened at the end of a download
-    request._open_local_data = MagicMock(side_effect=[FileNotFoundError, None])
+    request.open = MagicMock(side_effect=[FileNotFoundError, None])
     request._download_remote_data = MagicMock(
         side_effect=lambda: request._report_progress("Downloading data...", 0.5)
     )
     request._process_data = MagicMock(
-        side_effect=lambda: setattr(request, "_ds", "flipper")
+        side_effect=lambda: setattr(request, "_ds", MagicMock())
     )
     request._save_processed_data = MagicMock(
         side_effect=lambda: request._report_progress("Saving formatted data...", 1)
@@ -574,8 +654,8 @@ def test_download_file(mock_get, tmp_path):
     ]
 
 
-def test_open_local_data(tmp_path):
-    """Test the _open_local_data method of the ClimateDataRequest class."""
+def test_open(tmp_path):
+    """Test the open method of the ClimateDataRequest class."""
     scenarios = ["overcast", "sunny"]
     models = ["bouncer", "inswinger", "length"]
     realizations = np.arange(1, 3)
@@ -629,9 +709,8 @@ def test_open_local_data(tmp_path):
         (tmp_path / file_name).touch()
 
     with patch("xarray.open_mfdataset", _mock_xr_open_mfdataset):
-        request._open_local_data()
+        ds_out = request.open()
 
-    ds_out = request._ds
     xrt.assert_identical(ds_out, ds_in)
     assert "dtype" not in ds_out["model"].encoding
 
@@ -645,9 +724,9 @@ def test_open_local_data(tmp_path):
 
 
 @patch("xarray.open_mfdataset", autospec=True)
-def test_open_local_data_missing_files(mock_xr_open_mfdataset, tmp_path):
+def test_open_missing_files(mock_xr_open_mfdataset, tmp_path):
     """
-    Test the _open_local_data method of the ClimateDataRequest class without files.
+    Test the open method of the ClimateDataRequest class without files.
 
     A FileNotFoundError naming the missing files should be raised without trying to
     open any file (HDF5 would print an error trace for a missing file).
@@ -665,9 +744,8 @@ def test_open_local_data_missing_files(mock_xr_open_mfdataset, tmp_path):
     saved, missing = request.file_names
     (tmp_path / saved).touch()
     with pytest.raises(FileNotFoundError, match=f": {missing}$"):
-        request._open_local_data()
+        request.open()
     mock_xr_open_mfdataset.assert_not_called()
-    assert request._ds is None
 
 
 def test_find_remote_data():
