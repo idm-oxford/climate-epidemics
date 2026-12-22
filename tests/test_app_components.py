@@ -414,6 +414,20 @@ def test_checklist_options():
 
 
 @pytest.mark.parametrize(
+    "items,expected",
+    [
+        (["a"], "a"),
+        (["a", "b"], "a and b"),
+        (["a", "b", "c", "d", "e"], "a, b, c, d and e"),
+        (["a", "b", "c", "d", "e", "f", "g"], "a, b, c, d, e and 2 more"),
+    ],
+)
+def test_listed(items, expected):
+    """Test listing the first few of several items."""
+    assert app_components.listed(items) == expected
+
+
+@pytest.mark.parametrize(
     "after,expected",
     [
         (["2000", "2001", "2002"], ""),

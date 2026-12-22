@@ -19,6 +19,7 @@ import climepi  # noqa
 import climepi.app._controller as app_controller
 from climepi.app._code import literal_code
 import climepi.app._downloads as app_downloads
+import climepi.app._local_files as app_local_files
 from climepi import epimod
 from climepi.app._downloads import RetrievedData
 from climepi.app._local_files import NetcdfSource
@@ -76,6 +77,11 @@ def _retrieved(dataset, name, source=None):
     files = RetrievedData([], name, source or _retrieved_source(name))
     files.open_dataset = lambda: dataset
     return files
+
+
+def _refuse_to_compute(*_args, **_kwargs):
+    # A Dask scheduler for operations that should not compute anything.
+    raise AssertionError("Data were computed")
 
 
 def _ignore(_error):
@@ -905,6 +911,74 @@ class TestController:
             "second",
         ]
 
+    def test_climate_summary(self, tmp_path):
+        """
+        Test that data loaded are summarized, with a warning if models cannot use them.
+
+        The coordinates of a point are read as its files are opened, and showing the
+        summary computes nothing. It is hidden once the option selected is not in use.
+        """
+        path = tmp_path / "point.nc"
+        ds = generate_dataset(data_var="temperature", frequency="monthly")
+        point = ds.sel(lat=[90], lon=[0], method="nearest").rename(temperature="tas")
+        point = point.stack(location=["lat", "lon"], create_index=False)
+        point.assign_coords(location=["Pole"]).to_netcdf(path)
+        controller = app_controller.Controller(enable_local_files=True)
+        shown = controller.data_controls[0][-1]
+        try:
+            assert not shown.visible
+            controller._load_local_climate(
+                lambda: (app_local_files.open_netcdf([path]), LOCAL), "point", _ignore
+            )
+            opened = controller._ds_clim
+            assert opened.lat.chunks is None and opened.tas.chunks is not None
+            controller.clim_data_option = "Example dataset"
+            assert not shown.visible
+            controller.clim_data_option = "Local: point"
+            with dask.config.set(scheduler=_refuse_to_compute):
+                controller.param.trigger("clim_data_load_initiator")
+            assert shown.visible
+            warning, summary = shown
+            assert warning.value.startswith("These data have no variable named temp")
+            assert "<dd>Pole (90.00° N, 0.00° E)</dd>" in summary.object
+            controller._load_local_climate(lambda: (ds, LOCAL), "other", _ignore)
+            assert warning.value == "" and "grid" in summary.object
+        finally:
+            controller.close()
+
+    def test_climate_summary_failure(self):
+        """Test that data that cannot be summarized leave the data in use as they are."""
+        closed = []
+        current, refused = (
+            generate_dataset(data_var="temperature", frequency="monthly")
+            for _ in range(2)
+        )
+        current.set_close(lambda: closed.append("current"))
+        refused.set_close(lambda: closed.append("refused"))
+        controller = app_controller.Controller(enable_local_files=True)
+        plots = controller.clim_plot_controller
+        try:
+            controller._load_local_climate(lambda: (current, LOCAL), "current", _ignore)
+            summary = controller.clim_data_summary
+            with (
+                patch.object(
+                    app_controller, "summarize_climate", side_effect=OSError("lost")
+                ),
+                pytest.raises(OSError, match="lost"),
+            ):
+                controller._load_local_climate(
+                    lambda: (refused, LOCAL), "refused", _ignore
+                )
+            assert closed == ["refused"]
+            assert controller._ds_clim is current and plots._ds_base is current
+            assert _plotting_label(plots) == "Plotting: current"
+            assert controller.clim_data_loaded
+            assert controller.clim_data_status == "Data loaded: current"
+            assert controller.clim_data_summary == summary
+            assert list(controller._own_climate) == ["Local: current"]
+        finally:
+            controller.close()
+
     @patch("climepi.app._controller.epimod.get_example_model", autospec=True)
     def test_use_yearly_download(self, mock_get_example_model):
         """A retrieved yearly subset can run a model with its supported output."""
@@ -1456,6 +1530,43 @@ def test_local_files_root(_, tmp_path):
     finally:
         controller.close()
     files.retire()
+
+
+@patch("climepi.app._controller.epimod.get_example_model", autospec=True)
+def test_unreadable_coordinates_release_files(_, tmp_path):
+    """
+    Test that retrieved files are released if their coordinates cannot be read.
+
+    This applies when the files are first opened, and when they are opened again after
+    an export.
+    """
+    controller = app_controller.Controller(
+        enable_climate_download=True, enable_local_files=True
+    )
+    first, exported = _retrieved_files("first"), _retrieved_files("exported")
+    load = xr.DataArray.load
+
+    def fail_for_latitude(array):
+        # Fail once the files are open, whose time bounds are read as they are opened.
+        if array.name == "lat":
+            raise OSError("lost")
+        return load(array)
+
+    failure = patch.object(xr.DataArray, "load", new=fail_for_latitude)
+    try:
+        with failure, pytest.raises(OSError, match="lost"):
+            controller._use_retrieved_climate(first, _ignore)
+        assert first._users == 0 and controller._own_climate == {}
+        first.retire()
+        assert not first.paths[0].exists()
+
+        controller._use_retrieved_climate(exported, _ignore)
+        assert exported._users == 1
+        with failure, pytest.raises(OSError, match="lost"):
+            controller._export_retrieved(exported, tmp_path, _ignore)
+        assert exported._users == 0
+    finally:
+        controller.close()
 
 
 @patch("climepi.app._controller.epimod.get_example_model", autospec=True)

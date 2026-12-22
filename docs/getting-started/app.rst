@@ -127,6 +127,12 @@ The app reads the files where they are and does not copy or change them. Retriev
 local data stay available under **Climate data option** until you remove them or the
 session ends. The hosted app offers the example datasets.
 
+Once data are loaded, the app summarizes them under **Climate data**, so that you can
+check them before running a model: the variables and their units, the period and temporal
+resolution, the area (for a point, the coordinates of the grid cell in the data), and
+the scenarios, models and realizations. It warns you if there is no ``temperature``
+variable, or if temperature or precipitation are in other units than °C and mm/day.
+
 To remove retrieved or local data from the session, select them under **Climate data
 option**, then **Remove dataset**. If the data are in use, their plots and model output
 are cleared too. Retrieved data in the temporary folder are deleted, which frees disk

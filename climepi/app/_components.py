@@ -4,7 +4,7 @@ import asyncio
 import html
 import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 
@@ -21,8 +21,8 @@ _LOGGER = logging.getLogger(__name__)
 # DragSelect, shipped with the app so that pages load no code from elsewhere (see
 # _vendor/dragselect/README.md), as a path relative to this module.
 _DRAG_SELECT = "_vendor/dragselect/ds.esm.min.js"
-# Notes on incomplete periods left out name this many of them.
-_MAX_LISTED_PERIODS = 5
+# Lists in messages name this many items.
+_MAX_LISTED = 5
 
 HEADING_CSS = """
     h2 {
@@ -54,6 +54,13 @@ LINK_CSS = """
         color: var(--climepi-accent, #1759a6);
         font-weight: 600;
     }
+"""
+
+# The summary of the climate data loaded, a list of terms and descriptions.
+SUMMARY_CSS = """
+    dl { margin: 0; }
+    dt { font-weight: 600; }
+    dd { margin: 0 0 4px; }
 """
 
 # Fields locked while an operation runs are grayed out, rather than shown in the theme
@@ -289,6 +296,13 @@ def control_section(title: str, *controls: Any, **layout: Any) -> pn.Column:
     )
 
 
+def listed(items: Sequence[str]) -> str:
+    """List the first few items, and how many more there are, e.g. "a, b and c"."""
+    if len(items) > _MAX_LISTED:
+        items = [*items[:_MAX_LISTED], f"{len(items) - _MAX_LISTED} more"]
+    return " and ".join([", ".join(items[:-1]), items[-1]] if items[1:] else items)
+
+
 def incomplete_periods_note(before: Iterable[str], after: Iterable[str]) -> str:
     """
     Say which periods were left out of averages because the data do not cover them.
@@ -308,11 +322,7 @@ def incomplete_periods_note(before: Iterable[str], after: Iterable[str]) -> str:
     left_out = sorted(set(before) - set(after))
     if not left_out:
         return ""
-    if len(left_out) > _MAX_LISTED_PERIODS:
-        more = len(left_out) - _MAX_LISTED_PERIODS
-        left_out = [*left_out[:_MAX_LISTED_PERIODS], f"{more} more"]
-    listed = ", ".join(left_out[:-1]) + " and " if len(left_out) > 1 else ""
-    return f"Left out {listed}{left_out[-1]}, which the data do not fully cover."
+    return f"Left out {listed(left_out)}, which the data do not fully cover."
 
 
 def explain_incomplete(exc: ValueError) -> ValueError:

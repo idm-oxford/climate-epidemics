@@ -22,6 +22,7 @@ from climepi.app._background import SessionTask
 from climepi.app._components import (
     CONTROL_HELP,
     LINK_CSS,
+    SUMMARY_CSS,
     StatusMessage,
     control_section,
     example_label,
@@ -40,8 +41,15 @@ from climepi.app._notebook import (
     ModelSpec,
     session_notebook,
 )
-from climepi.app._plotting import _PlotController
+from climepi.app._plotting import _get_scope_dict, _PlotController
 from climepi.app._retrieval import ClimateDownload
+from climepi.app._summary import (
+    KELVIN_UNITS,
+    climate_warning,
+    load_point,
+    summarize_climate,
+    units_key,
+)
 
 _EXAMPLE_LOAD_LOCK = Lock()
 _EXAMPLE_DATA = "Example dataset"
@@ -50,10 +58,6 @@ _EXAMPLE_DATA = "Example dataset"
 _RETRIEVED_DATA = "Retrieved"
 _LOCAL_DATA = "Local"
 _YEARLY_PORTION = "Suitable portion of each year"
-# Units of temperature in kelvin, written lowercase without spaces or underscores. The
-# app does not convert units, so models refuse temperature in kelvin rather than reading
-# it as °C.
-_KELVIN_UNITS = {"k", "kelvin", "kelvins", "degk", "degreek", "degreesk"}
 _SUITABILITY = "Suitability values"
 
 
@@ -148,6 +152,9 @@ class Controller(param.Parameterized):
     clim_data_remove_initiator = param.Event(default=False, precedence=-1)
     clim_data_loaded = param.Boolean(default=False, precedence=-1)
     clim_data_status = param.String(default="Data not loaded", precedence=1)
+    # What the data loaded contain (as HTML), and why models may not be able to use them.
+    clim_data_summary = param.String(precedence=1)
+    clim_data_warning = param.String(precedence=1)
     epi_model_option = param.ObjectSelector(
         default="Example model",
         objects=["Example model", "Custom temperature-dependent suitability model"],
@@ -305,12 +312,32 @@ class Controller(param.Parameterized):
             climate_section.extend(
                 [source_divider(), *(dialog.button for dialog in dialogs)]
             )
-        climate_section.append(
-            StatusMessage(
-                value=self.param.clim_data_status,
-                margin=(6, 0, 0, 0),
-                sizing_mode="stretch_width",
-            )
+        climate_section.extend(
+            [
+                StatusMessage(
+                    value=self.param.clim_data_status,
+                    margin=(6, 0, 0, 0),
+                    sizing_mode="stretch_width",
+                ),
+                pn.Column(
+                    StatusMessage(
+                        value=self.param.clim_data_warning,
+                        tone="warning",
+                        margin=(6, 0, 0, 0),
+                        sizing_mode="stretch_width",
+                    ),
+                    pn.pane.HTML(
+                        self.param.clim_data_summary,
+                        margin=(6, 0, 0, 0),
+                        styles=CONTROL_HELP,
+                        stylesheets=[SUMMARY_CSS],
+                        sizing_mode="stretch_width",
+                    ),
+                    visible=self.param.clim_data_loaded,
+                    margin=0,
+                    sizing_mode="stretch_width",
+                ),
+            ]
         )
         return pn.Column(
             climate_section,
@@ -402,6 +429,11 @@ class Controller(param.Parameterized):
         previous_status = self.clim_data_status
         self.clim_data_status = "Loading data..."
 
+        def work() -> tuple[xr.Dataset, ClimateSource]:
+            ds_clim, source = open_dataset()
+            # Read the coordinates shown here, rather than while other sessions wait.
+            return load_point(ds_clim), source
+
         def apply(result: tuple[xr.Dataset, ClimateSource]) -> None:
             ds_clim, source = result
             if self._clim_revision != revision:
@@ -437,12 +469,15 @@ class Controller(param.Parameterized):
         def discard(result: tuple[xr.Dataset, ClimateSource]) -> None:
             result[0].close()
 
-        self._task.run(open_dataset, apply, fail, discard=discard)
+        self._task.run(work, apply, fail, discard=discard)
 
     def _set_climate_dataset(
         self, ds_clim: xr.Dataset, *, name: str, source: ClimateSource
     ) -> None:
-        # Initializing the plot controls validates the dataset before it is adopted.
+        # Validate and summarize the dataset before any of it is adopted, since the
+        # caller closes a dataset that is refused.
+        scope = _get_scope_dict(ds_clim)
+        summary, warning = summarize_climate(ds_clim, scope), climate_warning(ds_clim)
         self.clim_plot_controller.initialize(ds_clim, name=name)
         self.epi_plot_controller.initialize()
         self._clear_epi_output()
@@ -450,16 +485,12 @@ class Controller(param.Parameterized):
         previous, self._ds_clim = self._ds_clim, ds_clim
         self._clim_name = name
         self._close_if_unused(previous)
-        plot_scope = self.clim_plot_controller.scope
-        if (
-            plot_scope is not None
-            and plot_scope["temporal"] != "yearly"
-            and ds_clim.sizes["time"] > 1
-        ):
+        if scope["temporal"] != "yearly" and ds_clim.sizes["time"] > 1:
             self.param.epi_output_choice.objects = [_YEARLY_PORTION, _SUITABILITY]
         else:
             self.epi_output_choice = _SUITABILITY
             self.param.epi_output_choice.objects = [_SUITABILITY]
+        self.clim_data_summary, self.clim_data_warning = summary, warning
         self.clim_data_status = f"Data loaded: {name}"
         self.clim_data_loaded = True
         self._revert_epi_model_run_status()
@@ -511,7 +542,9 @@ class Controller(param.Parameterized):
                     )
                 except Exception as exc:
                     error = exc
-                return {option: files.open_dataset() for option in owners}, error
+                return {
+                    option: load_point(files.open_dataset()) for option in owners
+                }, error
 
         def apply(result: tuple[dict[str, xr.Dataset], Exception | None]) -> None:
             reopened, error = result
@@ -686,7 +719,8 @@ class Controller(param.Parameterized):
             )
             return
         units = str(ds_clim["temperature"].attrs.get("units", ""))
-        if units.lower().replace(" ", "").replace("_", "") in _KELVIN_UNITS:
+        if units_key(units) in KELVIN_UNITS:
+            # The app does not convert units, so refuse kelvin rather than read it as °C.
             self.epi_model_status = (
                 "Need to convert temperature to °C: the climate data's temperature is "
                 f"in {units}"

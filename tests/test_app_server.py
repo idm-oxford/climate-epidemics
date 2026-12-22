@@ -873,6 +873,7 @@ def test_open_local_files(port, page, tmp_path, limited):
     The dialog starts in the folder that local files are limited to, if any.
     """
     ds = generate_dataset(data_var=["temperature", "precipitation"])
+    ds["temperature"].attrs["units"] = "K"
     bounds = ["time_bnds", "lat_bnds", "lon_bnds"]
     folder = tmp_path / "london"
     folder.mkdir()
@@ -903,6 +904,11 @@ def test_open_local_files(port, page, tmp_path, limited):
         expect(page.get_by_role("button", name="Choose folder")).to_be_hidden()
         controller = next(iter(pn.state.cache["controllers"].values()))
         assert set(controller._ds_clim.data_vars) >= {"temperature", "precipitation"}
+        # The data are summarized, with a warning that models would not take kelvin.
+        expect(
+            page.get_by_text("2000 to 2002, yearly (3 time steps)", exact=True)
+        ).to_be_visible()
+        expect(page.get_by_text("Convert temperature to °C")).to_be_visible()
         # Only the session's own data can be removed, which leaves their files.
         remove = page.get_by_role("button", name="Remove dataset")
         expect(page.get_by_text("Plotting: london", exact=True)).to_be_visible()
@@ -913,6 +919,7 @@ def test_open_local_files(port, page, tmp_path, limited):
         expect(remove).to_be_hidden()
         expect(page.get_by_label("Climate data option")).to_be_hidden()
         expect(page.get_by_text("Plotting: london", exact=True)).to_be_hidden()
+        expect(page.get_by_text("Convert temperature to °C")).to_be_hidden()
     assert sorted(path.name for path in folder.iterdir()) == [
         "README.txt",
         "precipitation.nc",
