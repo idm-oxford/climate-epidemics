@@ -21,7 +21,7 @@ from panel.io.resources import component_resource_path
 from panel.widgets.base import CompositeWidget
 
 from climepi._core import _IncompletePeriodsError
-from climepi._geocoding import geocode
+from climepi._geocoding import PlaceSearchTurnedOff, geocode
 
 _LOGGER = logging.getLogger(__name__)
 # DragSelect, shipped with the app so that pages load no code from elsewhere (see
@@ -401,17 +401,20 @@ def find_place(name: str) -> Location:
     except GeopyError as exc:
         # Some of these errors are also ValueErrors, so handle them first.
         _LOGGER.warning("Place search failed: %s", exc)
-        blocked = isinstance(
+        if isinstance(exc, PlaceSearchTurnedOff):
+            message = "The place search is turned off. Enter coordinates"
+        elif isinstance(
             exc, (GeocoderAuthenticationFailure, GeocoderInsufficientPrivileges)
-        )
-        reason = (
-            "The place search service is refusing requests. Try again in a few hours"
-            if blocked
-            else "The place search is unavailable. Try again later"
-        )
-        raise PlaceSearchUnavailable(
-            f'{reason}, or enter coordinates, e.g. "51.75, -1.26".'
-        ) from exc
+        ):
+            message = (
+                "The place search service is refusing requests. Try again in a few "
+                "hours, or enter coordinates"
+            )
+        else:
+            message = (
+                "The place search is unavailable. Try again later, or enter coordinates"
+            )
+        raise PlaceSearchUnavailable(f'{message}, e.g. "51.75, -1.26".') from exc
     except ValueError as exc:
         raise ValueError(
             "Place not found. Try a more specific name, or enter coordinates, e.g. "

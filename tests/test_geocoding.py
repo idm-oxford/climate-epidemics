@@ -1,6 +1,10 @@
 """Unit tests for the _geocoding module of the climepi package."""
 
+import gc
 import re
+import threading
+import weakref
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch
 
@@ -12,10 +16,9 @@ from geopy.exc import (
     GeocoderAuthenticationFailure,
     GeocoderInsufficientPrivileges,
     GeocoderRateLimited,
-    GeocoderServiceError,
     GeocoderTimedOut,
+    GeocoderUnavailable,
 )
-from geopy.extra.rate_limiter import RateLimiter
 from geopy.geocoders import Nominatim
 
 import climepi._geocoding as geocoding
@@ -29,8 +32,8 @@ _nominatim_geocode = Nominatim.geocode
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
     """Forget earlier searches, and do not wait between requests."""
-    monkeypatch.setattr(geocoding, "_geocode", None)
-    monkeypatch.setattr(geocoding, "_refusal", None)
+    monkeypatch.setattr(geocoding, "_services", {})
+    monkeypatch.setattr(geocoding, "_hosted", None)
     monkeypatch.setattr(geocoding, "_MIN_DELAY", 0)
     monkeypatch.setattr(geocoding, "_hosted_url", lambda: geocoding._DEFAULT_URL)
     monkeypatch.delenv("CLIMEPI_NOMINATIM_URL", raising=False)
@@ -48,18 +51,68 @@ def search():
         yield mock
 
 
-def test_initialize_geocode(monkeypatch):
+@pytest.fixture
+def clock(monkeypatch):
+    """Set the time by hand."""
+    clock = MagicMock(return_value=1000)
+    monkeypatch.setattr(geocoding, "time", SimpleNamespace(monotonic=clock))
+    return clock
+
+
+@pytest.fixture
+def server(monkeypatch):
+    """Send requests to a local server, which counts them and gives set responses."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            server.paths.append(self.path)
+            if server.status is None:
+                return  # Close the connection without responding.
+            self.send_response(server.status)
+            self.send_header("Retry-After", "1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.paths = []
+        url = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setenv("CLIMEPI_NOMINATIM_URL", url)
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        with patch.object(Nominatim, "geocode", _nominatim_geocode):
+            yield server
+        server.shutdown()
+        thread.join()
+
+
+@pytest.mark.parametrize(
+    "status,error",
+    [
+        (403, GeocoderInsufficientPrivileges),
+        (429, GeocoderRateLimited),
+        (503, GeocoderTimedOut),
+        (None, GeocoderUnavailable),
+    ],
+)
+def test_requests_not_repeated(server, status, error):
+    """Test that a failed search sends one request, at every level of the libraries."""
+    server.status = status
+    with pytest.raises(error):
+        geocoding.geocode("Lords")
+    assert len(server.paths) == 1
+
+
+def test_service(monkeypatch):
     """Test that requests are spaced out, and identify climepi and its version."""
     monkeypatch.undo()
-    monkeypatch.setattr(geocoding, "_geocode", None)
-    monkeypatch.setattr(geocoding, "_hosted_url", lambda: geocoding._DEFAULT_URL)
+    monkeypatch.setattr(geocoding, "_services", {})
     with patch.object(geocoding, "Nominatim", wraps=Nominatim) as geocoder:
-        geocoding._initialize_geocode()
-        limiter = geocoding._geocode
-        geocoding._initialize_geocode()
-    assert isinstance(limiter, RateLimiter)
-    assert geocoding._geocode is limiter
-    assert limiter.min_delay_seconds == 1.5
+        service = geocoding._get_service(geocoding._DEFAULT_URL)
+        assert geocoding._get_service(geocoding._DEFAULT_URL) is service
+    assert service._limiter.min_delay_seconds == 1.5
     geocoder.assert_called_once()
     kwargs = geocoder.call_args.kwargs
     assert (kwargs["scheme"], kwargs["domain"]) == (
@@ -142,10 +195,8 @@ def test_geocode_unresolved_query(search):
         (GeocoderRateLimited("Status code 429", retry_after=600), 600),
     ],
 )
-def test_geocode_refused(search, monkeypatch, error, pause):
+def test_geocode_refused(search, clock, error, pause):
     """Test that no requests are sent for some time after one is refused."""
-    clock = MagicMock(return_value=1000)
-    monkeypatch.setattr(geocoding, "time", SimpleNamespace(monotonic=clock))
     search.side_effect = error
     with pytest.raises(type(error), match="^Status code"):
         geocoding.geocode("Lords")
@@ -158,6 +209,65 @@ def test_geocode_refused(search, monkeypatch, error, pause):
     clock.return_value += 1
     search.side_effect = None
     assert geocoding.geocode("Lords").address == "Lord's, London"
+
+
+def test_geocode_refused_while_waiting(search):
+    """Test that a search waiting for its turn is stopped if another is refused."""
+    service = geocoding._get_service(geocoding._DEFAULT_URL)
+    limiter = service._limiter
+
+    def wait(query, **kwargs):
+        service._pause(60, GeocoderRateLimited("Status code 429"))
+        return limiter(query, **kwargs)
+
+    service._limiter = wait
+    with pytest.raises(GeocoderRateLimited, match="Not searching for 'Lords'"):
+        geocoding.geocode("Lords")
+    search.assert_not_called()
+
+
+def test_geocode_refused_without_waiting(search):
+    """Test that searches during a pause do not wait for their turn."""
+    search.side_effect = GeocoderInsufficientPrivileges("Status code 403")
+    with pytest.raises(GeocoderInsufficientPrivileges):
+        geocoding.geocode("Lords")
+    service = geocoding._get_service(geocoding._DEFAULT_URL)
+    with (
+        patch.object(service, "_limiter") as limiter,
+        pytest.raises(GeocoderInsufficientPrivileges, match="Not searching"),
+    ):
+        geocoding.geocode("Gabba")
+    limiter.assert_not_called()
+
+
+def test_geocode_refused_twice(clock):
+    """Test that a pause is not cut short by a request that was refused later."""
+    service = geocoding._get_service(geocoding._DEFAULT_URL)
+    service._pause(100, GeocoderInsufficientPrivileges("Status code 403"))
+    service._pause(60, GeocoderRateLimited("Status code 429"))
+    clock.return_value += 99
+    with pytest.raises(GeocoderInsufficientPrivileges, match="Status code 403"):
+        geocoding.geocode("Lords")
+    service._pause(60, GeocoderRateLimited("Status code 429"))
+    clock.return_value += 59
+    with pytest.raises(GeocoderRateLimited, match="Status code 429"):
+        geocoding.geocode("Lords")
+
+
+def test_geocode_refused_memory(search):
+    """Test that a refusal does not keep the data of calling functions in memory."""
+    search.side_effect = GeocoderInsufficientPrivileges("Status code 403")
+
+    def call():
+        data = MagicMock()
+        with pytest.raises(GeocoderInsufficientPrivileges):
+            geocoding.geocode("Lords")
+        return weakref.ref(data)
+
+    data = call()
+    search.side_effect = None
+    gc.collect()
+    assert data() is None
 
 
 def test_geocode_unavailable(search):
@@ -173,11 +283,13 @@ def test_geocode_unavailable(search):
 @pytest.mark.parametrize("variable", ["off", " OFF ", None])
 def test_geocode_off(search, monkeypatch, variable):
     """Test turning place search off, for one computer or for all."""
+    geocoding.geocode("Lords")
+    search.reset_mock()
     if variable is None:
         monkeypatch.setattr(geocoding, "_hosted_url", lambda: None)
     else:
         monkeypatch.setenv("CLIMEPI_NOMINATIM_URL", variable)
-    with pytest.raises(GeocoderServiceError, match="turned off"):
+    with pytest.raises(geocoding.PlaceSearchTurnedOff, match="turned off"):
         geocoding.geocode("Lords")
     search.assert_not_called()
 
@@ -188,6 +300,23 @@ def test_geocode_other_service(search, monkeypatch):
     geocoding.geocode("Lords")
     geocoder = search.call_args.args[0]
     assert geocoder.api == "http://localhost:8080/nominatim/search"
+
+
+def test_geocode_switch_service(search, monkeypatch):
+    """Test that places and refusals of one service do not apply to another."""
+    first = geocoding.geocode("Lords")
+    search.side_effect = GeocoderInsufficientPrivileges("Status code 403")
+    with pytest.raises(GeocoderInsufficientPrivileges):
+        geocoding.geocode("Gabba")
+    monkeypatch.setenv("CLIMEPI_NOMINATIM_URL", "https://example.org")
+    other = Location("Lord's, elsewhere", (1, 2), {})
+    search.side_effect = [other]
+    assert geocoding.geocode("Lords") == other
+    # Saved places are separate too.
+    monkeypatch.delenv("CLIMEPI_NOMINATIM_URL")
+    geocoding._search.cache_clear()
+    assert geocoding.geocode("Lords") == first
+    assert search.call_count == 3
 
 
 @pytest.mark.parametrize("url", ["nominatim.example.org", "ftp://example.org"])
@@ -220,12 +349,32 @@ def test_hosted_url(settings, expected):
     get.assert_called_once_with(geocoding._SETTINGS_URL, timeout=3)
 
 
-def test_hosted_url_unavailable():
+@pytest.mark.parametrize("url", ["https://example.org", None])
+def test_hosted_url_read_again(clock, url):
+    """Test that settings are read again in time, and kept if they cannot be."""
+    with patch.object(geocoding.requests, "get", autospec=True) as get:
+        get.return_value.json.return_value = {"nominatim_url": url}
+        assert _hosted_url() == url
+        clock.return_value += geocoding._SETTINGS_LIFETIME - 1
+        assert _hosted_url() == url
+        get.assert_called_once()
+        clock.return_value += 1
+        get.side_effect = requests.ConnectionError("Offline")
+        assert _hosted_url() == url
+        assert get.call_count == 2
+        clock.return_value += geocoding._SETTINGS_LIFETIME
+        get.side_effect = None
+        get.return_value.json.return_value = {"nominatim_url": "https://example.com/"}
+        assert _hosted_url() == "https://example.com"
+
+
+def test_hosted_url_unavailable(monkeypatch):
     """Test that the default service is used if the settings file cannot be read."""
     with patch.object(
         geocoding.requests, "get", side_effect=requests.ConnectionError("Offline")
     ):
         assert _hosted_url() == geocoding._DEFAULT_URL
+    monkeypatch.setattr(geocoding, "_hosted", None)
     with patch.object(geocoding.requests, "get", autospec=True) as get:
         get.return_value.raise_for_status.side_effect = requests.HTTPError("404")
         assert _hosted_url() == geocoding._DEFAULT_URL

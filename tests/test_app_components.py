@@ -18,6 +18,7 @@ from geopy.exc import (
 from panel.io.state import set_curdoc
 
 from climepi._core import _IncompletePeriodsError
+from climepi._geocoding import PlaceSearchTurnedOff
 from climepi.app import _components as app_components
 
 
@@ -148,6 +149,7 @@ def test_place_finder_found(run_async):
         # Also a ValueError, but not because no place was found.
         (GeocoderQueryError("Bad request"), "The place search is unavailable"),
         (GeocoderInsufficientPrivileges("403"), "is refusing requests"),
+        (PlaceSearchTurnedOff("Off"), "is turned off. Enter coordinates, e.g."),
         (RuntimeError("Bug"), "The place search is unavailable"),
     ],
 )

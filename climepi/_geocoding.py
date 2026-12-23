@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -23,6 +23,7 @@ from uuid import uuid4
 # Lazy imports (PEP 810) on Python 3.15+; no-op on earlier versions.
 __lazy_modules__ = [
     "geopy",
+    "geopy.adapters",
     "geopy.exc",
     "geopy.extra.rate_limiter",
     "geopy.geocoders",
@@ -33,6 +34,7 @@ __lazy_modules__ = [
 import pooch
 import requests
 from geopy import Location
+from geopy.adapters import RequestsAdapter
 from geopy.exc import (
     ConfigurationError,
     GeocoderAuthenticationFailure,
@@ -58,12 +60,20 @@ _MIN_DELAY = 1.5
 # lifted after some hours of inactivity.
 _BLOCKED_PAUSE = 3 * 60 * 60
 _RATE_LIMITED_PAUSE = 60
+# How long the project's settings are used before they are read again, in seconds. This
+# is no longer than the pause after a block, so that they are read again after one.
+_SETTINGS_LIFETIME = _BLOCKED_PAUSE
 
-_geocode: None | RateLimiter = None
-_geocode_lock = threading.Lock()
-# When requests can be sent again after a refusal (in time.monotonic() seconds), and the
-# error to raise until then.
-_refusal: tuple[float, GeocoderServiceError] | None = None
+_lock = threading.Lock()
+# The URL last read from the project's settings file (None if place search is turned
+# off), and when to read it again (in time.monotonic() seconds).
+_hosted: tuple[str | None, float] | None = None
+# The services used so far, by URL.
+_services: dict[str, "_Service"] = {}
+
+
+class PlaceSearchTurnedOff(GeocoderServiceError):
+    """Error raised if searching for places by name is turned off."""
 
 
 @lru_cache(maxsize=1)
@@ -77,88 +87,119 @@ def _check_url(url: Any, schemes: tuple[str, ...]) -> str:
     parsed = urlparse(url) if isinstance(url, str) else None
     if parsed is None or parsed.scheme not in schemes or not parsed.netloc:
         raise ValueError(f"Not a valid {' or '.join(schemes)} URL: {url!r}.")
-    return url
+    return url.rstrip("/")
 
 
 def _hosted_url() -> str | None:
     # Get the URL of the service from the project's settings file (None if place search
-    # is turned off), or the default if the file cannot be read.
-    try:
-        response = requests.get(_SETTINGS_URL, timeout=3)
-        response.raise_for_status()
-        url = response.json()["nominatim_url"]
-        return None if url is None else _check_url(url, ("https",))
-    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-        _LOGGER.info("Using the default geocoding service: %s", exc)
-        return _DEFAULT_URL
+    # is turned off). If the file cannot be read, keep to what it said before, or use
+    # the default if it has not been read.
+    global _hosted
+    with _lock:
+        if _hosted is not None and time.monotonic() < _hosted[1]:
+            return _hosted[0]
+        url = _DEFAULT_URL if _hosted is None else _hosted[0]
+        try:
+            response = requests.get(_SETTINGS_URL, timeout=3)
+            response.raise_for_status()
+            setting = response.json()["nominatim_url"]
+            url = None if setting is None else _check_url(setting, ("https",))
+        except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+            _LOGGER.info("Could not read the geocoding service to use: %s", exc)
+        _hosted = (url, time.monotonic() + _SETTINGS_LIFETIME)
+        return url
 
 
-def _service_url() -> str | None:
-    # Get the URL of the Nominatim service to use, or None if place search is turned
-    # off. The environment variable takes precedence over the project's settings file.
+def _service_url() -> str:
+    # Get the URL of the Nominatim service to use, or raise an error if place search is
+    # turned off. The environment variable takes precedence over the settings file.
     url = os.environ.get(_URL_VARIABLE, "").strip()
     if not url:
-        return _hosted_url()
-    if url.lower() == "off":
-        return None
-    try:
-        return _check_url(url, ("https", "http"))
-    except ValueError as exc:
-        raise ConfigurationError(f"{_URL_VARIABLE} is not valid. {exc}") from exc
+        service_url = _hosted_url()
+    elif url.lower() == "off":
+        service_url = None
+    else:
+        try:
+            service_url = _check_url(url, ("https", "http"))
+        except ValueError as exc:
+            raise ConfigurationError(f"{_URL_VARIABLE} is not valid. {exc}") from exc
+    if service_url is None:
+        raise PlaceSearchTurnedOff(
+            "Searching for places by name is turned off. Provide coordinates instead."
+        )
+    return service_url
 
 
-def _initialize_geocode() -> None:
-    global _geocode
-    with _geocode_lock:
-        if _geocode is not None:
-            return
-        url = _service_url()
-        if url is None:
-            raise GeocoderServiceError(
-                "Searching for places by name is turned off. Provide coordinates "
-                "instead."
-            )
+class _Service:
+    """A Nominatim service, with requests spaced out, and paused if it refuses one."""
+
+    def __init__(self, url: str) -> None:
         scheme, domain = url.split("://", 1)
-        geocoder = Nominatim(
+        # Failed requests are not repeated, as that could prolong a block. Both the
+        # adapter and the rate limiter would do so by default.
+        self._geocoder = Nominatim(
             user_agent=f"climepi/{_version.get_version_dict()['version']} "
             f"(+{_REPOSITORY_URL})",
             scheme=scheme,
             domain=domain,
             timeout=10,
+            adapter_factory=partial(RequestsAdapter, max_retries=0),
         )
-
-        def request(query: str, **kwargs: Any) -> Location | None:
-            # Send a request, unless the service has recently refused one. This is
-            # checked once a request's turn comes, to stop those already waiting.
-            global _refusal
-            if _refusal is not None and time.monotonic() < _refusal[0]:
-                error = _refusal[1]
-                raise type(error)(
-                    f"Not searching for {query!r}, as the geocoding service recently "
-                    f"refused a request ({error}). Try again later, or provide "
-                    "coordinates."
-                )
-            try:
-                return geocoder.geocode(query, **kwargs)
-            except (
-                GeocoderAuthenticationFailure,
-                GeocoderInsufficientPrivileges,
-            ) as exc:
-                _refusal = (time.monotonic() + _BLOCKED_PAUSE, exc)
-                raise
-            except GeocoderRateLimited as exc:
-                pause = max(exc.retry_after or 0, _RATE_LIMITED_PAUSE)
-                _refusal = (time.monotonic() + pause, exc)
-                raise
-
-        # Failed requests are not repeated, as that could prolong a block, and errors
-        # are raised: by default, they are returned as if no place was found.
-        _geocode = RateLimiter(
-            request,
+        # Errors are raised: by default, they are returned as if no place was found.
+        self._limiter = RateLimiter(
+            self._request,
             min_delay_seconds=_MIN_DELAY,
             max_retries=0,
             swallow_exceptions=False,
         )
+        self._lock = threading.Lock()
+        # When requests can be sent again after a refusal (in time.monotonic() seconds),
+        # and the type and message of the error to raise until then. The error itself
+        # would keep the data of the functions it was raised through in memory.
+        self._refusal: tuple[float, type[GeocoderServiceError], str] | None = None
+
+    def geocode(self, query: str, **kwargs: Any) -> Location | None:
+        """Find a place, once earlier requests have been sent."""
+        self._check_refusal(query)
+        return self._limiter(query, **kwargs)
+
+    def _request(self, query: str, **kwargs: Any) -> Location | None:
+        # Send a request, unless one was refused while this one waited for its turn.
+        self._check_refusal(query)
+        try:
+            return self._geocoder.geocode(query, **kwargs)
+        except (GeocoderAuthenticationFailure, GeocoderInsufficientPrivileges) as exc:
+            self._pause(_BLOCKED_PAUSE, exc)
+            raise
+        except GeocoderRateLimited as exc:
+            self._pause(max(exc.retry_after or 0, _RATE_LIMITED_PAUSE), exc)
+            raise
+
+    def _check_refusal(self, query: str) -> None:
+        # Raise an error if the service has recently refused a request.
+        refusal = self._refusal
+        if refusal is not None and time.monotonic() < refusal[0]:
+            _, error, message = refusal
+            raise error(
+                f"Not searching for {query!r}, as the geocoding service recently "
+                f"refused a request ({message}). Try again later, or provide "
+                "coordinates."
+            )
+
+    def _pause(self, seconds: float, exc: GeocoderServiceError) -> None:
+        # Send no requests for some time, or until a longer pause already set ends.
+        until = time.monotonic() + seconds
+        with self._lock:
+            if self._refusal is None or until > self._refusal[0]:
+                self._refusal = (until, type(exc), str(exc))
+
+
+def _get_service(url: str) -> _Service:
+    # Get the service with the given URL, shared by all threads.
+    with _lock:
+        if url not in _services:
+            _services[url] = _Service(url)
+        return _services[url]
 
 
 def _read_place(path: Path) -> Location | None:
@@ -193,17 +234,16 @@ def _save_place(path: Path, query: str, place: Location) -> None:
 
 
 @lru_cache(maxsize=1000, typed=True)
-def _search(query: str, **kwargs: Any) -> Location | None:
-    # Find a place, among those saved earlier or else with the geocoding service.
+def _search(url: str, query: str, /, **kwargs: Any) -> Location | None:
+    # Find a place, among those saved earlier or else with the service at the given URL.
+    # Places are saved separately for each service, as their results can differ.
     # Searches that find no place are remembered in memory only (as OpenStreetMap may
     # add it), and those that fail are not remembered.
-    key = repr((query, sorted(kwargs.items())))
+    key = repr((url, query, sorted(kwargs.items())))
     path = _cache_dir() / f"{hashlib.sha256(key.encode()).hexdigest()}.json"
     place = _read_place(path)
     if place is None:
-        _initialize_geocode()
-        assert _geocode is not None, "Geocode service is not initialized."
-        place = _geocode(query, **kwargs)
+        place = _get_service(url).geocode(query, **kwargs)
         if place is not None:
             _save_place(path, query, place)
     return place
@@ -251,7 +291,7 @@ def geocode(query: str, **kwargs: Any) -> Location:
             "geocode() always returns a single Location; "
             "'exactly_one=False' is not supported."
         )
-    place = _search(query, **kwargs)
+    place = _search(_service_url(), query, **kwargs)
     if place is None:
         raise ValueError(f"Could not geocode query {query!r}.")
     return place

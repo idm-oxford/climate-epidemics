@@ -141,8 +141,8 @@ climepi:
   cases, provide coordinates, or use another service (see below).
 - climepi leaves at least 1.5 seconds between requests from the same process. It saves
   each place found in the ``places`` folder of its cache directory
-  (``pooch.os_cache("climepi")``), and does not request it again. Delete the folder to
-  look places up again.
+  (``pooch.os_cache("climepi")``), and does not request it from the same service again.
+  Delete the folder to look places up again.
 - If the service refuses a request, climepi sends no more for three hours (or, if
   requests were too frequent, for at least a minute) unless Python is restarted. Provide
   coordinates in the meantime.
@@ -150,10 +150,11 @@ climepi:
 The project can change the service that climepi uses, or turn place names off, at
 OpenStreetMap's request. To do so without a new release, climepi reads `a settings file
 <https://idm-oxford.github.io/climate-epidemics/place-search.json>`_ from the project's
-website before the first request. To choose the service yourself, set the
-``CLIMEPI_NOMINATIM_URL`` environment variable to the address of another Nominatim
-service, such as `your own <https://nominatim.org/release-docs/latest/admin/Installation/>`_,
-or to ``off`` to turn place names off. The settings file is then not read.
+website before looking up a place, at most once every three hours. To choose the service
+yourself, set the ``CLIMEPI_NOMINATIM_URL`` environment variable to the address of
+another Nominatim service, such as `your own
+<https://nominatim.org/release-docs/latest/admin/Installation/>`_, or to ``off`` to turn
+place names off. The settings file is then not read.
 
 ISIMIP subsets are prepared by the repository before download by default.
 Set ``subset_method="local"`` to skip the subsetting queue and download the
