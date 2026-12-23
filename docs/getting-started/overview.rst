@@ -154,7 +154,9 @@ website before looking up a place, at most once every three hours. To choose the
 yourself, set the ``CLIMEPI_NOMINATIM_URL`` environment variable to the address of
 another Nominatim service, such as `your own
 <https://nominatim.org/release-docs/latest/admin/Installation/>`_, or to ``off`` to turn
-place names off. The settings file is then not read.
+place names off. The settings file is then not read. On a computer without internet
+access, setting it to ``https://nominatim.openstreetmap.org`` avoids a possible wait of
+several seconds for the settings file before using places already saved.
 
 ISIMIP subsets are prepared by the repository before download by default.
 Set ``subset_method="local"`` to skip the subsetting queue and download the

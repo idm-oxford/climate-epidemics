@@ -80,6 +80,8 @@ def server(monkeypatch):
         server.paths = []
         url = f"http://127.0.0.1:{server.server_port}"
         monkeypatch.setenv("CLIMEPI_NOMINATIM_URL", url)
+        # Do not use the computer's proxy, if any.
+        monkeypatch.setattr("geopy.adapters.getproxies", dict)
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
         with patch.object(Nominatim, "geocode", _nominatim_geocode):

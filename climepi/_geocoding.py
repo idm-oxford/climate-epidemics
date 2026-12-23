@@ -223,14 +223,14 @@ def _save_place(path: Path, query: str, place: Location) -> None:
         "longitude": place.longitude,
         "raw": place.raw,
     }
-    partial = path.with_name(f"{path.stem}-{uuid4().hex}.tmp")
+    temporary = path.with_name(f"{path.stem}-{uuid4().hex}.tmp")
     with contextlib.suppress(OSError):
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            partial.write_text(json.dumps(contents), encoding="utf-8")
-            partial.replace(path)
+            temporary.write_text(json.dumps(contents), encoding="utf-8")
+            temporary.replace(path)
         finally:
-            partial.unlink(missing_ok=True)
+            temporary.unlink(missing_ok=True)
 
 
 @lru_cache(maxsize=1000, typed=True)
