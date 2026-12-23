@@ -28,6 +28,8 @@ from climepi._ensemble_stats import (
 )
 from climepi.app._components import (
     CONTROL_HELP,
+    LINK_CSS,
+    OPENSTREETMAP_CREDIT,
     Checklist,
     explain_incomplete,
     incomplete_periods_note,
@@ -194,8 +196,9 @@ def _check_in_grid(grid: xr.Dataset, cell: xr.Dataset, point: Any) -> None:
     lat_gap = abs(point.latitude - cell.lat.item())
     lon_gap = abs((point.longitude - cell.lon.item() + 180) % 360 - 180)
     if lat_gap > _grid_reach(grid, "lat") or lon_gap > _grid_reach(grid, "lon"):
+        place = point.address or format_point(point.latitude, point.longitude)
         raise ValueError(
-            f"The place found ({point.address}) is outside the area of these data."
+            f"The place found ({place}) is outside the area of these data."
         )
 
 
@@ -303,7 +306,8 @@ class _Plotter:
         self._scope = _get_scope_dict(ds_in)
         self._ds = ds_in
         self._prepared = False
-        # Full address found when a typed location is geocoded.
+        # Full address found when a typed location is geocoded (empty if coordinates are
+        # typed).
         self._address = ""
         # Coordinates of the grid cell plotted for a typed location.
         self._cell = ""
@@ -429,19 +433,23 @@ class _Plotter:
         )
         _style_plot_widgets(pane.widget_box)
         view = cast(pn.viewable.Viewable, pane.layout)
-        notes = [self._incomplete] if self._incomplete else []
+        # Show the match for a typed location, and the grid cell plotted for it, so a
+        # user can check that it is the intended place.
+        notes = []
         if self._address:
-            # Show the match, and the grid cell plotted for it, so a user can check
-            # that it is the intended place.
-            notes[:0] = [
-                f"Location found: {self._address}",
-                f"Grid cell plotted: {self._cell}",
-            ]
+            notes.append(
+                f"Location found: {html.escape(self._address)} ({OPENSTREETMAP_CREDIT})"
+            )
+        if self._cell:
+            notes.append(f"Grid cell plotted: {html.escape(self._cell)}")
+        if self._incomplete:
+            notes.append(html.escape(self._incomplete))
         if notes:
             caption = pn.pane.HTML(
-                "<br>".join(html.escape(note) for note in notes),
+                "<br>".join(notes),
                 margin=(8, 0, 0, 0),
                 styles=CONTROL_HELP,
+                stylesheets=[LINK_CSS],
                 sizing_mode="stretch_width",
             )
             view = pn.Column(view, caption, margin=0, sizing_mode="stretch_width")
@@ -1025,8 +1033,7 @@ class _PlotController(param.Parameterized):
         )
         self._location_finder = PlaceFinder(
             label="Location",
-            description="Geocoding uses OpenStreetMap "
-            "(https://openstreetmap.org/copyright).",
+            description="A place name, or a latitude and longitude, e.g. 51.75, -1.26.",
             margin=(6, 0),
             sizing_mode="stretch_width",
         )

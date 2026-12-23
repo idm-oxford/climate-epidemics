@@ -10,17 +10,30 @@ from urllib.parse import urlparse
 
 import panel as pn
 import param
+from geopy import Location
+from geopy.exc import (
+    GeocoderAuthenticationFailure,
+    GeocoderInsufficientPrivileges,
+    GeopyError,
+)
 from panel.custom import JSComponent
 from panel.io.resources import component_resource_path
 from panel.widgets.base import CompositeWidget
 
 from climepi._core import _IncompletePeriodsError
-from climepi._geocoding import geocode
+from climepi._geocoding import PlaceSearchTurnedOff, geocode
 
 _LOGGER = logging.getLogger(__name__)
 # DragSelect, shipped with the app so that pages load no code from elsewhere (see
 # _vendor/dragselect/README.md), as a path relative to this module.
 _DRAG_SELECT = "_vendor/dragselect/ds.esm.min.js"
+# Credit shown wherever places found by name are, as OpenStreetMap's license requires.
+OPENSTREETMAP_CREDIT = (
+    '<a href="https://www.openstreetmap.org/copyright" target="_blank" '
+    'rel="noopener">© OpenStreetMap contributors</a>'
+)
+# Coordinates entered in place of a place name, as latitude and longitude.
+_COORDINATES = re.compile(r"([+-]?\d+(?:\.\d*)?)\s*,\s*([+-]?\d+(?:\.\d*)?)")
 # Lists in messages name this many items.
 _MAX_LISTED = 5
 
@@ -348,29 +361,65 @@ def explain_incomplete(exc: ValueError) -> ValueError:
     )
 
 
-def find_place(name: str) -> Any:
+class PlaceSearchUnavailable(RuntimeError):
+    """Error raised if places cannot be searched for, with a message for app users."""
+
+
+def find_place(name: str) -> Location:
     """
-    Find a place by name, with its address in English.
+    Find a place by name, with its address in English, or by its coordinates.
 
     Parameters
     ----------
     name : str
-        The place name.
+        The place name, or a latitude and longitude in degrees, e.g. "51.75, -1.26",
+        which are read without searching for a place.
 
     Returns
     -------
     geopy.Location
-        The place found.
+        The place found. Its address is empty if coordinates are given.
 
     Raises
     ------
     ValueError
-        If no place is found.
+        If no place is found, or the coordinates are out of range.
+    PlaceSearchUnavailable
+        If the search fails, e.g. because the geocoding service is unavailable.
     """
+    coordinates = _COORDINATES.fullmatch(name.strip())
+    if coordinates is not None:
+        latitude, longitude = map(float, coordinates.groups())
+        if abs(latitude) > 90 or abs(longitude) > 180:
+            raise ValueError(
+                "Enter coordinates as a latitude from -90 to 90, then a longitude from "
+                "-180 to 180."
+            )
+        return Location("", (latitude, longitude), {})
     try:
         return geocode(name, language="en")
+    except GeopyError as exc:
+        # Some of these errors are also ValueErrors, so handle them first.
+        _LOGGER.warning("Place search failed: %s", exc)
+        if isinstance(exc, PlaceSearchTurnedOff):
+            message = "The place search is turned off. Enter coordinates"
+        elif isinstance(
+            exc, (GeocoderAuthenticationFailure, GeocoderInsufficientPrivileges)
+        ):
+            message = (
+                "The place search service is refusing requests. Try again in a few "
+                "hours, or enter coordinates"
+            )
+        else:
+            message = (
+                "The place search is unavailable. Try again later, or enter coordinates"
+            )
+        raise PlaceSearchUnavailable(f'{message}, e.g. "51.75, -1.26".') from exc
     except ValueError as exc:
-        raise ValueError("Place not found. Try a more specific name.") from exc
+        raise ValueError(
+            "Place not found. Try a more specific name, or enter coordinates, e.g. "
+            '"51.75, -1.26".'
+        ) from exc
 
 
 def format_latitude(latitude: float) -> str:
@@ -405,7 +454,9 @@ class PlaceFinder(CompositeWidget):
     Enter a place name and look it up, to check which place the name finds.
 
     Looking up a name shows the address and coordinates found, with a link to a map,
-    before the name is used for data.
+    before the name is used for data. Names are only looked up on request, as
+    OpenStreetMap does not allow searching while a name is typed. Coordinates can be
+    entered instead of a name (see `find_place`).
     """
 
     value = param.String(default="", doc="The place name entered.")
@@ -452,9 +503,17 @@ class PlaceFinder(CompositeWidget):
             stylesheets=[LINK_CSS],
             sizing_mode="stretch_width",
         )
+        self._credit = pn.pane.HTML(
+            f"Place search {OPENSTREETMAP_CREDIT}",
+            margin=(4, 0, 0, 0),
+            styles=CONTROL_HELP,
+            stylesheets=[LINK_CSS],
+            sizing_mode="stretch_width",
+        )
         self._composite[:] = [
             pn.Row(self._input, self._button, margin=0, sizing_mode="stretch_width"),
             self._result,
+            self._credit,
         ]
 
     @param.depends("disabled", watch=True)
@@ -492,8 +551,8 @@ class PlaceFinder(CompositeWidget):
         self._update_disabled()
         try:
             point = await asyncio.to_thread(find_place, query)
-        except ValueError as exc:
-            message = str(exc)
+        except (ValueError, PlaceSearchUnavailable) as exc:
+            message = html.escape(str(exc))
         except Exception:
             _LOGGER.exception("Place search failed")
             message = "The place search is unavailable. Try again later."
@@ -503,9 +562,11 @@ class PlaceFinder(CompositeWidget):
                 f"https://www.openstreetmap.org/?mlat={latitude:.5f}&mlon="
                 f"{longitude:.5f}#map=10/{latitude:.5f}/{longitude:.5f}"
             )
+            place = format_point(latitude, longitude)
+            if point.address:
+                place = f"{html.escape(point.address)} ({place})"
             message = (
-                f"Found: {html.escape(point.address)} "
-                f"({format_point(latitude, longitude)}) · "
+                f"Found: {place} · "
                 f'<a href="{url}" target="_blank" rel="noopener">View on map</a>'
             )
         finally:

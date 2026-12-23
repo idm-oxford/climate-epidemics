@@ -77,7 +77,11 @@ year fields), and a point, place name, or bounding box. Longitudes run from -180
 west longitude above its east one (e.g. 170 and -170). You can also select scenarios,
 models, and realizations where applicable. Select **Find** next to a place name to see
 the address and coordinates found, with a link to a map, before retrieving data (each
-place field finds one place at a time). While data are retrieved, the app shows each
+place field finds one place at a time). You can also enter a latitude and longitude, such
+as ``51.75, -1.26``, in a place field, for example if the place search is unavailable.
+Place names are sent to OpenStreetMap, whose usage policy applies: see
+:ref:`Place names <Place names>`, which also explains how to use another service, or turn
+the place search off, in an app served to others. While data are retrieved, the app shows each
 step with the time taken and, where it can be measured, how much of the step is done;
 select **Cancel** to stop at the next step.
 

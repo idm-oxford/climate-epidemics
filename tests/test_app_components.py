@@ -10,9 +10,15 @@ from unittest.mock import PropertyMock, patch
 
 import param
 import pytest
+from geopy.exc import (
+    GeocoderInsufficientPrivileges,
+    GeocoderQueryError,
+    GeocoderUnavailable,
+)
 from panel.io.state import set_curdoc
 
 from climepi._core import _IncompletePeriodsError
+from climepi._geocoding import PlaceSearchTurnedOff
 from climepi.app import _components as app_components
 
 
@@ -139,7 +145,12 @@ def test_place_finder_found(run_async):
     "error,message",
     [
         (ValueError("Could not geocode"), "Place not found"),
-        (RuntimeError("Service down"), "The place search is unavailable"),
+        (GeocoderUnavailable("Service down"), "The place search is unavailable"),
+        # Also a ValueError, but not because no place was found.
+        (GeocoderQueryError("Bad request"), "The place search is unavailable"),
+        (GeocoderInsufficientPrivileges("403"), "is refusing requests"),
+        (PlaceSearchTurnedOff("Off"), "is turned off. Enter coordinates, e.g."),
+        (RuntimeError("Bug"), "The place search is unavailable"),
     ],
 )
 def test_place_finder_errors(error, message, run_async):
@@ -150,6 +161,49 @@ def test_place_finder_errors(error, message, run_async):
         run_async(finder._find())
     assert message in finder._result.object
     assert not finder._button.loading
+
+
+def test_place_finder_coordinates(run_async):
+    """Test that coordinates entered are used without searching for a place."""
+    finder = app_components.PlaceFinder(label="Place name")
+    _type_place(finder, "51.752, -1.2577")
+    with patch.object(app_components, "geocode") as geocode:
+        run_async(finder._find())
+    geocode.assert_not_called()
+    assert finder._result.object.startswith("Found: 51.75° N, 1.26° W · <a href=")
+
+
+def test_place_finder_credit():
+    """Test that OpenStreetMap is always credited."""
+    finder = app_components.PlaceFinder(label="Place name")
+    assert finder._credit in finder._composite.objects
+    assert finder._credit.visible
+    assert "https://www.openstreetmap.org/copyright" in finder._credit.object
+    assert "© OpenStreetMap contributors" in finder._credit.object
+
+
+@pytest.mark.parametrize(
+    "name,latitude,longitude",
+    [("51.75, -1.26", 51.75, -1.26), (" -90,+180 ", -90, 180), ("5.,0", 5, 0)],
+)
+def test_find_place_coordinates(name, latitude, longitude):
+    """Test reading a latitude and longitude entered in place of a name."""
+    with patch.object(app_components, "geocode") as geocode:
+        place = app_components.find_place(name)
+    geocode.assert_not_called()
+    assert (place.latitude, place.longitude) == (latitude, longitude)
+    assert place.address == ""
+
+
+@pytest.mark.parametrize("name", ["90.1, 0", "0, -180.5", "151.2, -33.9"])
+def test_find_place_coordinates_out_of_range(name):
+    """Test that coordinates out of range are refused, not searched for."""
+    with (
+        patch.object(app_components, "geocode") as geocode,
+        pytest.raises(ValueError, match="latitude from -90 to 90"),
+    ):
+        app_components.find_place(name)
+    geocode.assert_not_called()
 
 
 def test_place_finder_empty_and_stale(run_async):
