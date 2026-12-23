@@ -27,13 +27,14 @@ redirect_from:
         A full-page version of the app is available
         <a href="https://will-s-hart-climepi-web-app.hf.space">
             here</a>.
-        Note that the web app is only intended for exploratory purposes and is not able
-        to handle multiple users simultaneously. For more advanced usage, consider
+        The hosted app is intended for exploring the example datasets and is designed
+        for one user at a time. To retrieve climate data for your own years and
+        locations, or to open your own data files, see
         <a href="https://climate-epidemics.readthedocs.io/en/stable/getting-started/app.html">
-            running the app locally</a>
-        or using the accompanying Python package (see the Python package
+            how to run the app locally</a>.
+        For scripted analysis, see the Python package
         <a href="https://climate-epidemics.readthedocs.io/en/stable">
-            documentation</a>).
+            documentation</a>.
     </p>
     <p>
         If you notice any bugs or would like a new feature implemented, or have any
