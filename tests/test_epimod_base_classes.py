@@ -631,6 +631,34 @@ def test_reduce(
     )
 
 
+@pytest.mark.parametrize(
+    "kwargs,units_expected",
+    [
+        ({"stat": "mean"}, "per day"),
+        ({"stat": "mean", "rescale": True}, None),
+        ({"suitability_threshold": 0.5}, None),
+        ({"suitability_threshold": 0.5, "stat": "mean"}, None),
+    ],
+)
+def test_reduce_units(kwargs, units_expected):
+    """Test that the reduce method only keeps units that still apply."""
+    suitability_table = xr.Dataset(
+        {
+            "suitability": (
+                ("temperature", "sample"),
+                [[0, 1], [2, 3]],
+                {"long_name": "Suitability", "units": "per day"},
+            ),
+        },
+        coords={"temperature": range(2)},
+    )
+    model = epimod.SuitabilityModel(suitability_table=suitability_table)
+    result = model.reduce(**kwargs).suitability_table
+    assert result.suitability.attrs.get("units") == units_expected
+    assert result.suitability.attrs["long_name"] == "Suitability"
+    assert model.suitability_table.suitability.attrs["units"] == "per day"
+
+
 def test_reduce_errors():
     """Test reduce method raises errors for invalid inputs."""
     suitability_table = xr.Dataset(

@@ -353,6 +353,14 @@ def test_save_and_open(tmp_path):
     assert path.stat().st_mtime_ns == modified
 
 
+def test_subset_unknown_keys():
+    """Test that unknown keys in the subset passed to a request raise an error."""
+    with pytest.raises(
+        ValueError, match=r"Unknown keys in subset: \['lon', 'lat'\].*'lons', 'lats'"
+    ):
+        ClimateDataRequest(subset={"locations": ["gabba"], "lon": [153], "lat": [-27]})
+
+
 def test_subset_copied():
     """Test that changing the subset passed to a request does not change the request."""
     subset = {"years": [2015], "scenarios": ["overcast"]}
