@@ -612,6 +612,48 @@ class TestParameterizedSuitabilityModel:
                 suitability_function=lambda: None,
             ).construct_suitability_table(temperature_vals=[])
 
+    @pytest.mark.parametrize(
+        "suitability_function,attrs_expected",
+        [
+            (lambda trait, linear: trait * linear, {"long_name": "Suitability"}),
+            (lambda trait, linear: trait, {"long_name": "Suitability"}),
+            (lambda trait, linear: linear, {"long_name": "Suitability"}),
+            (
+                lambda trait, linear: (1 / trait).assign_attrs(units="per day"),
+                {"long_name": "Suitability", "units": "per day"},
+            ),
+        ],
+    )
+    @patch("climepi.epimod._model_fitting.get_posterior_temperature_response")
+    def test_construct_suitability_table_attrs(
+        self, mock_get_posterior_response, suitability_function, attrs_expected
+    ):
+        """
+        Test the attributes of the table made by construct_suitability_table.
+
+        The suitability should not take the attributes of the parameters, but should
+        keep any that the suitability function assigns.
+        """
+        temperature_attrs = {"long_name": "Temperature", "units": "°C"}
+        mock_get_posterior_response.return_value = xr.DataArray(
+            [[1, 2], [3, 4]],
+            coords={
+                "temperature": ("temperature", [10, 20], temperature_attrs),
+                "sample": [0, 1],
+            },
+            attrs={"long_name": "Incubation period", "units": "days"},
+        )
+        model = epimod.ParameterizedSuitabilityModel(
+            parameters={
+                "trait": {"curve_type": "briere", "idata": "trait_idata"},
+                "linear": lambda temperature: 0.1 * temperature,
+            },
+            suitability_function=suitability_function,
+        )
+        suitability_table = model.construct_suitability_table(temperature_vals=[10, 20])
+        assert suitability_table.suitability.attrs == attrs_expected
+        assert suitability_table.temperature.attrs == temperature_attrs
+
 
 def test_get_posterior_min_optimal_max_temperature():
     """Test the get_posterior_min_optimal_max_temperature method."""

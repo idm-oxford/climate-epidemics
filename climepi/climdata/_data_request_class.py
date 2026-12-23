@@ -241,6 +241,12 @@ class ClimateDataRequest:
             "lat_range": None,
         }
         if subset is not None:
+            unknown_keys = [key for key in subset if key not in subset_full]
+            if unknown_keys:
+                raise ValueError(
+                    f"Unknown keys in subset: {unknown_keys}. The available keys are "
+                    f"{list(subset_full)}."
+                )
             # Copy the subset, as changing it later must not change this request.
             subset_full.update(copy.deepcopy(subset))
         pydantic.TypeAdapter(Subset).validate_python(subset_full)

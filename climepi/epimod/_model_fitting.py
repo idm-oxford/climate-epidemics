@@ -293,6 +293,12 @@ class ParameterizedSuitabilityModel(SuitabilityModel):
                 raise ValueError(
                     f"Invalid parameter entry for '{parameter_name}': {parameter_entry}"
                 )
+        # Drop the attributes of the parameters (e.g. units), which xarray may otherwise
+        # carry over to the suitability.
+        parameter_vals = {
+            name: val.drop_attrs(deep=False) if isinstance(val, xr.DataArray) else val
+            for name, val in parameter_vals.items()
+        }
         suitability_table = (
             self._suitability_function(**parameter_vals)
             .assign_attrs(long_name=self._suitability_var_long_name)
