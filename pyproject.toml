@@ -27,6 +27,7 @@ platforms = ["linux-64", "osx-arm64", "osx-64", "win-64"]
 [tool.pixi.dependencies]
 arviz-base = "*"
 bottleneck = "*"
+cryptography = "*" # encrypts connections to the app's Dask cluster (--dask-distributed)
 dask = "*"
 datashader = "*"                 #dependency of hvplot but not always installed automatically
 flox = "*"
