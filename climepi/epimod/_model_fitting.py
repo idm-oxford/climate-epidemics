@@ -13,7 +13,7 @@ import pytensor.tensor as pt
 import xarray as xr
 from numpy.typing import ArrayLike, NDArray
 
-from climepi.epimod._base_classes import SuitabilityModel
+from climepi.epimod._base_classes import _TABLE_COORD_ATTRS, SuitabilityModel
 
 
 class ParameterizedSuitabilityModel(SuitabilityModel):
@@ -293,17 +293,23 @@ class ParameterizedSuitabilityModel(SuitabilityModel):
                 raise ValueError(
                     f"Invalid parameter entry for '{parameter_name}': {parameter_entry}"
                 )
-        # Drop the attributes of the parameters (e.g. units), which xarray may otherwise
-        # carry over to the suitability.
-        parameter_vals = {
-            name: val.drop_attrs(deep=False) if isinstance(val, xr.DataArray) else val
-            for name, val in parameter_vals.items()
-        }
+        # Remove the attributes of the parameters and their coordinates (e.g. units),
+        # which xarray may otherwise carry over to the suitability. Shallow copies are
+        # used as drop_attrs copies the data, which can be large.
+        for parameter_name, parameter_val in parameter_vals.items():
+            if isinstance(parameter_val, xr.DataArray):
+                parameter_val = parameter_val.copy(deep=False)
+                parameter_val.attrs = {}
+                for coord in _TABLE_COORD_ATTRS.keys() & parameter_val.coords.keys():
+                    parameter_val[coord].attrs = {}
+                parameter_vals[parameter_name] = parameter_val
         suitability_table = (
             self._suitability_function(**parameter_vals)
             .assign_attrs(long_name=self._suitability_var_long_name)
             .to_dataset(name=self._suitability_var_name)
         )
+        for coord in _TABLE_COORD_ATTRS.keys() & suitability_table.coords.keys():
+            suitability_table[coord].attrs = dict(_TABLE_COORD_ATTRS[coord])
         self.suitability_table = suitability_table
         return suitability_table.copy()
 

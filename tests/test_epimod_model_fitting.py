@@ -615,11 +615,18 @@ class TestParameterizedSuitabilityModel:
     @pytest.mark.parametrize(
         "suitability_function,attrs_expected",
         [
-            (lambda trait, linear: trait * linear, {"long_name": "Suitability"}),
-            (lambda trait, linear: trait, {"long_name": "Suitability"}),
-            (lambda trait, linear: linear, {"long_name": "Suitability"}),
+            (lambda trait, wet: 2 * trait, {"long_name": "Suitability"}),
+            (lambda trait, wet: wet, {"long_name": "Suitability"}),
             (
-                lambda trait, linear: (1 / trait).assign_attrs(units="per day"),
+                lambda trait, wet: trait * (trait.temperature > 10),
+                {"long_name": "Suitability"},
+            ),
+            (
+                lambda trait, wet: wet * (wet.precipitation > 1),
+                {"long_name": "Suitability"},
+            ),
+            (
+                lambda trait, wet: (1 / trait).assign_attrs(units="per day"),
                 {"long_name": "Suitability", "units": "per day"},
             ),
         ],
@@ -631,14 +638,17 @@ class TestParameterizedSuitabilityModel:
         """
         Test the attributes of the table made by construct_suitability_table.
 
-        The suitability should not take the attributes of the parameters, but should
-        keep any that the suitability function assigns.
+        The suitability should not take the attributes of the parameters or of their
+        coordinates, but should keep any that the suitability function assigns.
         """
-        temperature_attrs = {"long_name": "Temperature", "units": "°C"}
+        coord_attrs = {
+            "temperature": {"long_name": "Temperature", "units": "°C"},
+            "precipitation": {"long_name": "Precipitation", "units": "mm/day"},
+        }
         mock_get_posterior_response.return_value = xr.DataArray(
             [[1, 2], [3, 4]],
             coords={
-                "temperature": ("temperature", [10, 20], temperature_attrs),
+                "temperature": ("temperature", [10, 20], coord_attrs["temperature"]),
                 "sample": [0, 1],
             },
             attrs={"long_name": "Incubation period", "units": "days"},
@@ -646,13 +656,16 @@ class TestParameterizedSuitabilityModel:
         model = epimod.ParameterizedSuitabilityModel(
             parameters={
                 "trait": {"curve_type": "briere", "idata": "trait_idata"},
-                "linear": lambda temperature: 0.1 * temperature,
+                "wet": lambda temperature, precipitation: 1.0 * precipitation,
             },
             suitability_function=suitability_function,
         )
-        suitability_table = model.construct_suitability_table(temperature_vals=[10, 20])
+        suitability_table = model.construct_suitability_table(
+            temperature_vals=[10, 20], precipitation_vals=[1, 2]
+        )
         assert suitability_table.suitability.attrs == attrs_expected
-        assert suitability_table.temperature.attrs == temperature_attrs
+        for coord in suitability_table.coords.keys() & coord_attrs.keys():
+            assert suitability_table[coord].attrs == coord_attrs[coord]
 
 
 def test_get_posterior_min_optimal_max_temperature():

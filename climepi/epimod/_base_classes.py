@@ -20,7 +20,8 @@ from numpy.typing import ArrayLike
 
 from climepi.utils import _NETCDF_SIGNATURES, add_bnds_from_other
 
-# Coordinates of suitability tables, and their attributes in tables read from CSV files.
+# Coordinates of suitability tables, and their attributes in tables read from CSV files
+# or constructed from fitted parameters.
 _TABLE_COORD_ATTRS = {
     "temperature": {"long_name": "Temperature", "units": "°C"},
     "precipitation": {"long_name": "Precipitation", "units": "mm/day"},
@@ -581,6 +582,9 @@ class SuitabilityModel(EpiModel):
                 da_suitability = da_suitability / da_scale_by.max()
             else:
                 da_suitability = da_suitability / da_suitability.max()
+        if suitability_threshold is not None or rescale:
+            # The values are no longer in the units of the original suitability.
+            da_suitability.attrs.pop("units", None)
         suitability_table_new = da_suitability.to_dataset(name=suitability_var_name)
         if (
             da_suitability.dtype == bool
